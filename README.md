@@ -21,14 +21,16 @@ On a machine with internet:
 
 ```
 ./openjail build
-./openjail export -o openjail.tar.gz        # add --with-project (and -C DIR) to include a project's own image
+./openjail export                           # add --with-project (and -C DIR) to include a project's own image
 ```
 
-Copy `openjail.tar.gz` and the `openjail` script to the offline machine (Docker and Python 3.11+ needed), then:
+`export` writes one file, `openjail-bundle.tar`: the `openjail` script, a short README and the image archive.
+Copy it to the offline machine (Docker and Python 3.11+ needed), then:
 
 ```
-./openjail import openjail.tar.gz
-cd ~/some/project && ./openjail run
+tar xf openjail-bundle.tar && cd openjail-bundle
+./openjail import images.tar.gz
+cd ~/some/project && /path/to/openjail-bundle/openjail run
 ```
 
 With `--with-project`, run `import` from the project directory (or with `-C DIR`) so the image is re-tagged for it,
@@ -47,8 +49,8 @@ openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
-openjail export [-o FILE] [--with-project]   # image(s) -> one .tar.gz for an air-gapped host
-openjail import FILE          # docker load (+ re-tag the project image for this jail dir)
+openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
+openjail import images.tar.gz  # docker load (+ re-tag the project image for this jail dir)
 openjail list [-a]
 openjail exec COMMAND...      # run a command in the running container (scripts, no TTY needed)
 openjail bash|stop [container]

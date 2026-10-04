@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -349,8 +351,29 @@ def cmd_gc(a):
         print(("removed " if r.returncode == 0 else "in use, kept ") + t)
 
 
+OFFLINE_README = """# openjail offline bundle
+
+Runs opencode v2 in a hardened per-project Docker container. This bundle holds everything needed on a machine
+without internet or registry: the `openjail` script and the Docker image(s) in `images.tar.gz`.
+
+Needs: Docker (your user must be able to run it) and Python 3.11+.
+
+```
+tar xf openjail-bundle.tar && cd openjail-bundle
+./openjail import images.tar.gz                  # loads the image(s) into Docker
+ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
+cd ~/some/project && openjail run                # starts the container and opens the TUI here
+```
+
+`openjail stop` ends the container, `openjail --help` lists the other commands.
+
+If the bundle was made with `--with-project`, run `import` from the project directory (or with `-C DIR`) so the project
+image is re-tagged for it, and keep the project's `config/` identical to the original: otherwise openjail tries to
+rebuild the image, which needs the network.
+"""
+
 def cmd_export(a):
-    """Write the base image (all its tags) and optionally the project image to one gzipped docker archive."""
+    """One tar for an offline host: this script, a short README and the docker image archive."""
     global PRJ
     out = subprocess.run(["docker", "image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
                          capture_output=True, text=True, check=True).stdout.split("\n")
@@ -364,13 +387,34 @@ def cmd_export(a):
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
     print("exporting: " + " ".join(base), file=sys.stderr)
-    p = subprocess.Popen(["docker", "save", *base], stdout=subprocess.PIPE)
-    with gzip.open(a.output, "wb") as f:
-        shutil.copyfileobj(p.stdout, f)
-    if p.wait():
-        Path(a.output).unlink(missing_ok=True)
-        sys.exit("docker save failed")
-    print(f"{a.output} ({Path(a.output).stat().st_size >> 20} MiB)")
+    out_path = Path(a.output).resolve()
+    tmp = out_path.with_name(out_path.name + ".images.part")
+    try:
+        p = subprocess.Popen(["docker", "save", *base], stdout=subprocess.PIPE)
+        with gzip.open(tmp, "wb") as f:
+            shutil.copyfileobj(p.stdout, f)
+        if p.wait():
+            sys.exit("docker save failed")
+        root = "openjail-bundle"
+        with tarfile.open(out_path, "w") as tar:  # plain tar: the image archive inside is already gzipped
+            readme = OFFLINE_README.encode()
+            ti = tarfile.TarInfo(f"{root}/README.md")
+            ti.size, ti.mtime, ti.mode = len(readme), int(time.time()), 0o644
+            tar.addfile(ti, io.BytesIO(readme))
+
+            def plain(ti, mode):
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = ""
+                ti.mode = mode
+                return ti
+            tar.add(Path(__file__).resolve(), arcname=f"{root}/openjail", filter=lambda t: plain(t, 0o755))
+            tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=lambda t: plain(t, 0o644))
+    except BaseException:
+        out_path.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"{out_path} ({out_path.stat().st_size >> 20} MiB)")
 
 
 def cmd_import(a):
@@ -449,7 +493,7 @@ def main():
     add("gc", cmd_gc, "clean this project's /tmp volume and old project image tags").add_argument(
         "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
-    sp.add_argument("-o", "--output", default="openjail-bundle.tar.gz")
+    sp.add_argument("-o", "--output", default="openjail-bundle.tar")
     sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image")
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
