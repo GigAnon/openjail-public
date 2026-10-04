@@ -187,6 +187,23 @@ def identity_mounts(uid, gid):
     return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
 
 
+def fingerprint():
+    toml = PRJ.jail / "config" / "openjail.toml" if PRJ.jail else None
+    text = toml.read_text() if toml else ""
+    return hashlib.sha1(f"{PRJ.workspace}\0{text}".encode()).hexdigest()[:10]
+
+
+def check_fingerprint(name):
+    """A running container keeps the config it started with; say so when the project config has moved on."""
+    if DRY:
+        return
+    fp = subprocess.run(["docker", "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
+                        capture_output=True, text=True).stdout.strip()
+    if fp != fingerprint():
+        print(f"warning: {name} was started with a different workspace/config; "
+              "`openjail stop` to apply the current one", file=sys.stderr)
+
+
 def project_containers():
     if DRY:
         return []
@@ -208,6 +225,7 @@ def run_args(a, role, detach=False):
     r = ["run", "--rm", "--init", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}",
+         "--label", f"openjail.fp={fingerprint()}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true",
          "--add-host", "host.docker.internal:host-gateway",
@@ -244,6 +262,7 @@ def cmd_opencode(a):
     if running:  # one container per project: its state (sessions, service.json) is shared
         if a.env or a.gpu or a.config_dir:
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
+        check_fingerprint(running[0])
         return exec_opencode(running[0], a.rest)
     go([*run_args(a, "tui"), a.image, "opencode", *a.rest])
 
@@ -252,6 +271,7 @@ def start_server(a):
     running = project_containers()
     if running:
         print(f"already running: {running[0]}")
+        check_fingerprint(running[0])
         return running[0]
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
@@ -265,7 +285,9 @@ def cmd_serve(a):
 
 
 def cmd_join(a):
-    exec_opencode(pick(a.name), [])
+    name = pick(a.name)
+    check_fingerprint(name)
+    exec_opencode(name, [])
 
 
 def cmd_run(a):
