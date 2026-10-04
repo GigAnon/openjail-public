@@ -2,6 +2,7 @@
 """openjail: run opencode v2 in a hardened, per-project container."""
 import argparse
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -34,8 +35,14 @@ def fetch(url):
         return r.read()
 
 
+def latest_version():
+    # same endpoint the official installer uses
+    meta = json.loads(fetch("https://opencode.ai/update/api/latest/cli/npm"))
+    return meta["version"].lstrip("v")
+
+
 def cmd_build(a):
-    v = a.version
+    v = a.version or latest_version()
     print(f"opencode {v}")
     with tempfile.TemporaryDirectory() as ctx:
         ctx = Path(ctx)
@@ -145,7 +152,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     s = p.add_subparsers(dest="cmd", required=True)
     b = s.add_parser("build", help="fetch opencode, build the image")
-    b.add_argument("--version", required=True, metavar="X.Y.Z")
+    b.add_argument("--version", metavar="X.Y.Z", help="default: latest")
     b.set_defaults(f=cmd_build)
     o = s.add_parser("opencode", help="run opencode here; options after it go to opencode")
     o.set_defaults(f=cmd_opencode)
