@@ -6,6 +6,7 @@ Run opencode v2 in a hardened per-project Docker container. Stdlib-only Python, 
 ./openjail build [--version X.Y.Z]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
 ./explore.sh probe           # answers the open design questions, paste the output back
 cd /path/to/project
+openjail init [DIR]           # create config/ and workspace/
 openjail [opts] opencode [opencode args]
 openjail serve               # detached container + opencode background service (no-op if running)
 openjail join [container]    # TUI attached to that service
@@ -14,7 +15,7 @@ openjail list [-a]
 openjail bash|stop [container]
 ```
 
-Global options go before the subcommand: `-C DIR` (project directory, default cwd), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
+Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
 
 ## What it does
 
@@ -32,15 +33,36 @@ one; `opencode` otherwise starts an ephemeral container that lives as long as it
 persistent one (`sleep infinity` as PID 1, then `opencode service start`); stop it with `openjail stop`.
 Before each start, empty entries in `~/.config/opencode` (stubs of earlier read-only mounts) are removed.
 
-## Per-project extension (`<project>/.openjail/`)
+## Jail dir: per-project configuration
 
-- `env`: `KEY=VALUE` lines, passed to the container (`HOME` and `USER` are managed by openjail).
-  Later layers win: `.openjail/env`, then `-e`.
-- `Dockerfile`: builds the project's own image, rebuilt silently when anything in `.openjail/` (except `env`) or the
-  base image changes. Start it with `ARG BASE` / `FROM ${BASE}`; the build context is `.openjail/`.
-- The directory is mounted read-only at `/workspace/.openjail`.
-- Privileged settings (GPU, extra mounts, devices) are deliberately not read from the project: it is writable
-  by the agent and may come from a clone. They will live in user-level config.
+```
+myproject/               # found by walking up from the current directory (or -C)
+├── config/              # never mounted into the container
+│   ├── openjail.toml
+│   └── Dockerfile       # optional; build context is config/
+└── workspace/           # mounted at /workspace (a plain directory)
+```
+
+`openjail init [DIR]` creates it. Run openjail anywhere under the jail dir: the container is per jail dir, and
+opencode starts in the matching subdirectory of `/workspace`. Without a `config/openjail.toml` above the current
+directory, that directory itself is the workspace and only command-line flags apply.
+
+```toml
+gpu = "amd"
+config_dir = "~/.config/opencode"      # host opencode config root (default); relative = under config/
+[env]
+HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
+[[mounts]]
+src = "~/models"
+dst = "/models"                        # read-only unless rw = true
+```
+
+Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` builds the project's own image,
+silently, whenever it or the base image changes: start it with `ARG BASE` / `FROM ${BASE}`.
+
+Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a repository cloned into `workspace/`
+cannot ship config. Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
+repository). Env values are visible to the agent inside the container: no secrets.
 
 ## Not in this slice
 

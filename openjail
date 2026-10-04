@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -19,7 +20,7 @@ IMAGE = "openjail/opencode"
 HOME = "/home/opencode"
 BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
 DRY = False
-PROJECT = None
+PRJ = None
 RESERVED_ENV = {"HOME", "USER"}
 
 
@@ -62,10 +63,6 @@ def cmd_build(a):
     docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
 
 
-def proj():
-    return PROJECT or proj()
-
-
 def slug(p):
     return re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-") or "proj"
 
@@ -74,9 +71,49 @@ def phash(p):
     return hashlib.sha1(str(p).encode()).hexdigest()[:8]
 
 
+TEMPLATE = """# openjail project config. This directory is never mounted into the container.
+# gpu = "amd"
+# config_dir = "~/.config/opencode"   # host opencode config root (this is the default)
+# [env]
+# HIP_VISIBLE_DEVICES = "1"
+# [[mounts]]
+# src = "~/models"
+# dst = "/models"                      # read-only unless rw = true
+"""
+
+
+class Project:
+    """A jail dir (<root>/config/openjail.toml + <root>/workspace/), found by walking up; else the plain
+    directory itself is the workspace and there is no project config."""
+
+    def __init__(self, start):
+        start = start.resolve()
+        self.jail = next((d for d in (start, *start.parents) if (d / "config" / "openjail.toml").is_file()), None)
+        self.cfg, self.workdir = {}, "/workspace"
+        if not self.jail:
+            self.root = self.workspace = start
+        else:
+            self.root = self.jail
+            self.cfg = tomllib.loads((self.jail / "config" / "openjail.toml").read_text())
+            self.workspace = (self.jail / "workspace").resolve()
+            if not self.workspace.is_dir():
+                sys.exit(f"{self.jail}/workspace is not a directory (openjail init creates it)")
+            if (self.jail / ".git").exists():
+                print(f"warning: {self.jail} is a git repository; was this jail dir cloned? config/ is trusted",
+                      file=sys.stderr)
+            if start == self.workspace or self.workspace in start.parents:
+                self.workdir = "/workspace" + ("/" + start.relative_to(self.workspace).as_posix()
+                                                 if start != self.workspace else "")
+        self.hash = phash(self.root)
+        self.name = slug(self.root)
+
+
 def config_mounts(a):
-    explicit = a.config_dir or os.environ.get("OPENJAIL_CONFIG_DIR")
-    root = Path(explicit or "~/.config/opencode").expanduser().resolve()
+    explicit = a.config_dir or os.environ.get("OPENJAIL_CONFIG_DIR") or PRJ.cfg.get("config_dir")
+    root = Path(explicit or "~/.config/opencode").expanduser()
+    if not root.is_absolute() and PRJ.jail:
+        root = PRJ.jail / "config" / root
+    root = root.resolve()
     if not root.is_dir():
         if explicit:
             sys.exit(f"config dir not found: {root}")
@@ -87,25 +124,27 @@ def config_mounts(a):
     return out
 
 
+def extra_mounts():
+    out = []
+    for m in PRJ.cfg.get("mounts", []):
+        src = Path(m["src"]).expanduser()
+        if not src.exists():
+            sys.exit(f"mount source not found: {src}")
+        out += ["-v", f"{src.resolve()}:{m['dst']}" + ("" if m.get("rw") else ":ro")]
+    return out
+
+
 def gpu_args(kind):
     if not kind:
         return []
     if kind != "amd":
-        sys.exit("only --gpu amd is supported")
+        sys.exit("only gpu = amd is supported")
     devs = [Path("/dev/kfd"), *Path("/dev/dri").glob("renderD*"), *Path("/dev/dri").glob("card*")]
     gids = {p.stat().st_gid for p in devs if p.exists()} - {0}
     r = ["--device", "/dev/kfd", "--device", "/dev/dri"]
     for g in sorted(gids):
         r += ["--group-add", str(g)]
     return r
-
-
-def project_containers(ph):
-    if DRY:
-        return []
-    out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={ph}", "--format", "{{.Names}}"],
-                         capture_output=True, text=True, check=True).stdout
-    return out.split()
 
 
 def env_args(items):
@@ -118,27 +157,19 @@ def env_args(items):
     return r
 
 
-def project_env():
-    f = proj() / ".openjail" / "env"
-    if not f.is_file():
-        return []
-    lines = (ln.strip() for ln in f.read_text().splitlines())
-    return [ln for ln in lines if ln and not ln.startswith("#") and "=" in ln]
-
-
 def image_for(a):
-    """The project's own image if it has .openjail/Dockerfile (rebuilt when its inputs change)."""
-    d = proj() / ".openjail"
-    if not (d / "Dockerfile").is_file():
+    """The project's own image if config/Dockerfile exists (rebuilt when its inputs change)."""
+    d = PRJ.jail / "config" if PRJ.jail else None
+    if not d or not (d / "Dockerfile").is_file():
         return a.image
     h = hashlib.sha1()
     if not DRY:
         h.update(subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", a.image],
                                 capture_output=True, text=True, check=True).stdout.encode())
     for p in sorted(d.rglob("*")):
-        if p.is_file() and p != d / "env":
+        if p.is_file() and p != d / "openjail.toml":
             h.update(str(p.relative_to(d)).encode() + p.read_bytes())
-    tag = f"openjail-proj-{phash(proj())}:{h.hexdigest()[:10]}"
+    tag = f"openjail-proj-{PRJ.hash}:{h.hexdigest()[:10]}"
     if DRY or subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
         docker("build", "--build-arg", f"BASE={a.image}", "-t", tag, str(d), check=True)
     return tag
@@ -156,30 +187,35 @@ def identity_mounts(uid, gid):
     return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
 
 
+def project_containers():
+    if DRY:
+        return []
+    out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={PRJ.hash}", "--format", "{{.Names}}"],
+                         capture_output=True, text=True, check=True).stdout
+    return out.split()
+
+
 def run_args(a, role, detach=False):
-    cwd = proj()
-    ph = phash(cwd)
-    a.image = image_for(a)
-    name = f"openjail-{slug(cwd)}-{secrets.token_hex(2)}"
-    home_vol, tmp_vol = f"openjail-home-{ph}", f"openjail-tmp-{ph}"
+    name = f"openjail-{PRJ.name}-{secrets.token_hex(2)}"
+    home_vol, tmp_vol = f"openjail-home-{PRJ.hash}", f"openjail-tmp-{PRJ.hash}"
     uid = f"{os.getuid()}:{os.getgid()}"
+    a.image = image_for(a)
     # Make the nested mountpoints below $HOME user-owned, and drop the empty stubs that earlier
     # read-only config mounts left behind (only safe while no container of this project runs).
     docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "sh", "-c",
            "mkdir -p ~/.config/opencode ~/.local/share ~/.local/state ~/.cache && "
            "find ~/.config/opencode -mindepth 1 -maxdepth 1 -empty -delete", check=True)
     r = ["run", "--rm", "--init", "--name", name,
-         "--label", "openjail=1", "--label", f"openjail.project={ph}",
-         "--label", f"openjail.role={role}", "--label", f"openjail.path={cwd}",
+         "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
+         "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true",
          "--add-host", "host.docker.internal:host-gateway",
-         "-e", f"HOME={HOME}", "-w", "/workspace",
-         "-v", f"{cwd}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
-    r += identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + gpu_args(a.gpu)
-    if (cwd / ".openjail").is_dir():  # the agent must not be able to edit its own next launch
-        r += ["-v", f"{cwd / '.openjail'}:/workspace/.openjail:ro"]
-    r += env_args([*project_env(), *a.env])
+         "-e", f"HOME={HOME}", "-w", PRJ.workdir,
+         "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
+    r += identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + extra_mounts()
+    r += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
+    r += env_args([*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env])
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
@@ -191,20 +227,20 @@ def go(args):
 
 
 def exec_opencode(name, rest):
-    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", "/workspace", name, "opencode", *rest])
+    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, "opencode", *rest])
 
 
 def pick(name):
     if name:
         return name
-    running = project_containers(phash(proj()))
+    running = project_containers()
     if len(running) != 1:
         sys.exit("name needed; running for this project: " + (", ".join(running) or "none"))
     return running[0]
 
 
 def cmd_opencode(a):
-    running = project_containers(phash(proj()))
+    running = project_containers()
     if running:  # one container per project: its state (sessions, service.json) is shared
         if a.env or a.gpu or a.config_dir:
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
@@ -213,7 +249,7 @@ def cmd_opencode(a):
 
 
 def start_server(a):
-    running = project_containers(phash(proj()))
+    running = project_containers()
     if running:
         print(f"already running: {running[0]}")
         return running[0]
@@ -240,41 +276,51 @@ def cmd_stop(a):
     docker("stop", pick(a.name), check=True)
 
 
+def cmd_bash(a):
+    go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
+
+
+def cmd_init(a):
+    root = Path(a.dir or a.project or ".").expanduser().resolve()
+    (root / "config").mkdir(parents=True, exist_ok=True)
+    (root / "workspace").mkdir(exist_ok=True)
+    toml = root / "config" / "openjail.toml"
+    if not toml.exists():
+        toml.write_text(TEMPLATE)
+    print(f"jail dir: {root}\n  config/openjail.toml  (never mounted)\n  workspace/            (mounted at /workspace)")
+
+
 def cmd_list(a):
     docker("ps", *(["-a"] if a.all else []), "--filter", "label=openjail=1", "--format",
            'table {{.Names}}\t{{.Label "openjail.role"}}\t{{.Label "openjail.path"}}\t{{.Status}}')
 
 
-def cmd_bash(a):
-    go(["exec", "-it", pick(a.name), "bash"])
-
-
 def main():
-    global DRY, PROJECT
+    global DRY, PRJ
     p = argparse.ArgumentParser(prog="openjail", description=__doc__)
     p.add_argument("-C", "--project", metavar="DIR", help="project directory (default: current directory)")
-    p.add_argument("--config-dir", help="host dir with opencode config (default: $OPENJAIL_CONFIG_DIR or ~/.config/opencode)")
-    p.add_argument("--gpu", help="amd")
+    p.add_argument("--config-dir", help="host dir with opencode config (default: $OPENJAIL_CONFIG_DIR, toml, ~/.config/opencode)")
+    p.add_argument("--gpu", help="amd (overrides the toml)")
     p.add_argument("-e", "--env", action="append", default=[], metavar="K[=V]")
     p.add_argument("--image", default=f"{IMAGE}:latest")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     s = p.add_subparsers(dest="cmd", required=True)
-    b = s.add_parser("build", help="fetch opencode, build the image")
-    b.add_argument("--version", metavar="X.Y.Z", help="default: latest")
-    b.set_defaults(f=cmd_build)
-    o = s.add_parser("opencode", help="run opencode here; options after it go to opencode")
-    o.set_defaults(f=cmd_opencode)
-    l = s.add_parser("list", help="list openjail containers")
-    l.add_argument("-a", "--all", action="store_true")
-    l.set_defaults(f=cmd_list)
-    for n, f, h in (("bash", cmd_bash, "shell in a running container"),
-                    ("join", cmd_join, "opencode TUI attached to the running container's service"),
-                    ("stop", cmd_stop, "stop a container")):
-        sp = s.add_parser(n, help=h)
-        sp.add_argument("name", nargs="?")
-        sp.set_defaults(f=f)
-    s.add_parser("serve", help="start this project's container and opencode service").set_defaults(f=cmd_serve)
-    s.add_parser("run", help="serve + join").set_defaults(f=cmd_run)
+
+    def add(name, f, help, project=True, **kw):
+        sp = s.add_parser(name, help=help)
+        sp.set_defaults(f=f, needs_project=project)
+        return sp
+
+    add("build", cmd_build, "fetch opencode, build the image", project=False).add_argument(
+        "--version", metavar="X.Y.Z", help="default: latest")
+    add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
+    add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
+    add("serve", cmd_serve, "start this project's container and opencode service")
+    add("join", cmd_join, "opencode TUI attached to the running container's service").add_argument("name", nargs="?")
+    add("run", cmd_run, "serve + join")
+    add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
+    add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
+    add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
     if "opencode" in argv:  # everything after it belongs to opencode, --help included
         i = argv.index("opencode")
@@ -282,10 +328,11 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
-    if a.project:
-        PROJECT = Path(a.project).expanduser().resolve()
-        if not PROJECT.is_dir():
-            sys.exit(f"project directory not found: {PROJECT}")
+    if a.needs_project:
+        start = Path(a.project).expanduser() if a.project else Path.cwd()
+        if not start.is_dir():
+            sys.exit(f"project directory not found: {start}")
+        PRJ = Project(start)
     a.f(a)
 
 
