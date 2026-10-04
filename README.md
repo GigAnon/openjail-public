@@ -14,6 +14,8 @@ openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # opencode service restart only: agents/skills edits, container kept
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
+openjail export [-o FILE] [--with-project]   # image(s) -> one .tar.gz for an air-gapped host
+openjail import FILE          # docker load (+ re-tag the project image for this jail dir)
 openjail list [-a]
 openjail bash|stop [container]
 ```
@@ -75,9 +77,18 @@ repository). Env values are visible to the agent inside the container: no secret
 
 ## Not in this slice
 
-User-level config file (privileged per-project settings), `export`/`import`. `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
+User-level config file (privileged per-project settings). `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
 
 ## Unverified
 
 - Latest-version discovery uses the installer's endpoint (`opencode.ai/update/api/latest/cli/npm`); not run from the dev sandbox.
 - Tarball layout (the build takes the file named `opencode` wherever it is).
+
+## Air-gapped hosts
+
+On a connected host: `openjail build`, then `openjail export` (base image, all its tags) or
+`openjail -C <jail> export --with-project` (adds the image built from `config/Dockerfile`; it is built first if needed).
+Copy the archive and this repo (only `openjail` is needed) to the target; there, with Docker installed:
+`openjail import openjail-bundle.tar.gz`, then use it as usual. Run `import` with `-C <jail>` (or inside it) to
+re-tag the project image: its tag embeds a hash of the jail dir's path, so a different path would otherwise rebuild
+it, which needs the network. Keep `config/` identical on both sides: the tag also hashes its files and the base image.

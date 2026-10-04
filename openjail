@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """openjail: run opencode v2 in a hardened, per-project container."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -336,6 +337,46 @@ def cmd_gc(a):
         print(("removed " if r.returncode == 0 else "in use, kept ") + t)
 
 
+def cmd_export(a):
+    """Write the base image (all its tags) and optionally the project image to one gzipped docker archive."""
+    global PRJ
+    out = subprocess.run(["docker", "image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
+                         capture_output=True, text=True, check=True).stdout.split("\n")
+    want = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", a.image],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    ids = {l.split()[0]: l.split()[1] for l in out if l.strip()}
+    base = [t for t, i in ids.items() if want.split(":")[-1].startswith(i)] or [a.image]
+    if a.with_project:
+        PRJ = Project(Path(a.project).expanduser() if a.project else Path.cwd())
+        if not PRJ.jail or not (PRJ.jail / "config" / "Dockerfile").is_file():
+            sys.exit("--project: no config/Dockerfile in this project")
+        base.append(image_for(a))
+    print("exporting: " + " ".join(base), file=sys.stderr)
+    p = subprocess.Popen(["docker", "save", *base], stdout=subprocess.PIPE)
+    with gzip.open(a.output, "wb") as f:
+        shutil.copyfileobj(p.stdout, f)
+    if p.wait():
+        Path(a.output).unlink(missing_ok=True)
+        sys.exit("docker save failed")
+    print(f"{a.output} ({Path(a.output).stat().st_size >> 20} MiB)")
+
+
+def cmd_import(a):
+    """docker load; project images are re-tagged to this project's path hash (the tag embeds it)."""
+    docker("load", "-i", a.file, check=True)
+    if DRY:
+        return
+    if not PRJ.jail:
+        return print("loaded. (run inside a jail dir, or use -C, to re-tag a project image for it)")
+    out = subprocess.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
+                         capture_output=True, text=True, check=True).stdout.split()
+    for t in out:
+        repo, tag = t.rsplit(":", 1)
+        if repo.startswith("openjail-proj-") and repo != f"openjail-proj-{PRJ.hash}":
+            docker("tag", t, f"openjail-proj-{PRJ.hash}:{tag}", check=True)
+            print(f"tagged openjail-proj-{PRJ.hash}:{tag}")
+
+
 def cmd_bash(a):
     go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
 
@@ -383,6 +424,10 @@ def main():
     add("reload-opencode", cmd_restart, "restart the opencode service in the container (agents/skills edits); keeps the container").add_argument("name", nargs="?")
     add("gc", cmd_gc, "clean this project's /tmp volume and old project image tags").add_argument(
         "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
+    sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
+    sp.add_argument("-o", "--output", default="openjail-bundle.tar.gz")
+    sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image")
+    add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
