@@ -12,6 +12,7 @@ openjail serve               # detached container + opencode background service 
 openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
+openjail reload-opencode [name]  # opencode service restart only: agents/skills edits, container kept
 openjail list [-a]
 openjail bash|stop [container]
 ```
@@ -60,7 +61,8 @@ dst = "/models"                        # read-only unless rw = true
 
 A running container keeps the config it started with: `run`, `join` and `opencode` only attach. Use
 `openjail reload` after editing the toml, the Dockerfile or the opencode config root (openjail warns when
-they changed). Single files such as `opencode.jsonc` are bind-mounted, and an editor that replaces the file
+they changed). `openjail reload-opencode` is the lighter option when opencode itself is stale (agents, skills): it only
+runs `opencode service restart`, no new mounts, so it cannot pick up toml or Dockerfile changes. Single files such as `opencode.jsonc` are bind-mounted, and an editor that replaces the file
 leaves the container on the old one until the next start. Full examples are in `examples/config/`.
 
 Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` builds the project's own image,

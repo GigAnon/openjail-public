@@ -318,6 +318,10 @@ def cmd_reload(a):
     start_server(a)
 
 
+def cmd_restart(a):
+    docker("exec", pick(a.name), "opencode", "service", "restart", check=True)
+
+
 def cmd_bash(a):
     go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
 
@@ -362,6 +366,7 @@ def main():
     add("run", cmd_run, "serve + join")
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
+    add("reload-opencode", cmd_restart, "restart the opencode service in the container (agents/skills edits); keeps the container").add_argument("name", nargs="?")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
