@@ -14,7 +14,7 @@ openjail list [-a]
 openjail bash|stop [container]
 ```
 
-Global options go before the subcommand: `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
+Global options go before the subcommand: `-C DIR` (project directory, default cwd), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
 
 ## What it does
 
@@ -32,9 +32,19 @@ one; `opencode` otherwise starts an ephemeral container that lives as long as it
 persistent one (`sleep infinity` as PID 1, then `opencode service start`); stop it with `openjail stop`.
 Before each start, empty entries in `~/.config/opencode` (stubs of earlier read-only mounts) are removed.
 
+## Per-project extension (`<project>/.openjail/`)
+
+- `env`: `KEY=VALUE` lines, passed to the container (`HOME` and `USER` are managed by openjail).
+  Later layers win: `.openjail/env`, then `-e`.
+- `Dockerfile`: builds the project's own image, rebuilt silently when anything in `.openjail/` (except `env`) or the
+  base image changes. Start it with `ARG BASE` / `FROM ${BASE}`; the build context is `.openjail/`.
+- The directory is mounted read-only at `/workspace/.openjail`.
+- Privileged settings (GPU, extra mounts, devices) are deliberately not read from the project: it is writable
+  by the agent and may come from a clone. They will live in user-level config.
+
 ## Not in this slice
 
-Project layer (`.openjail/Dockerfile`), per-project env, `export`/`import`, `gc`.
+User-level config file (privileged per-project settings), `export`/`import`, `gc`.
 
 ## Unverified
 

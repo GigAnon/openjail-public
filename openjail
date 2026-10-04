@@ -19,6 +19,8 @@ IMAGE = "openjail/opencode"
 HOME = "/home/opencode"
 BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
 DRY = False
+PROJECT = None
+RESERVED_ENV = {"HOME", "USER"}
 
 
 def docker(*a, **kw):
@@ -58,6 +60,10 @@ def cmd_build(a):
         docker("build", "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
                "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
     docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
+
+
+def proj():
+    return PROJECT or proj()
 
 
 def slug(p):
@@ -102,6 +108,42 @@ def project_containers(ph):
     return out.split()
 
 
+def env_args(items):
+    r = []
+    for e in items:
+        if e.split("=", 1)[0] in RESERVED_ENV:
+            print(f"ignoring {e.split('=', 1)[0]}: managed by openjail", file=sys.stderr)
+        else:
+            r += ["-e", e]
+    return r
+
+
+def project_env():
+    f = proj() / ".openjail" / "env"
+    if not f.is_file():
+        return []
+    lines = (ln.strip() for ln in f.read_text().splitlines())
+    return [ln for ln in lines if ln and not ln.startswith("#") and "=" in ln]
+
+
+def image_for(a):
+    """The project's own image if it has .openjail/Dockerfile (rebuilt when its inputs change)."""
+    d = proj() / ".openjail"
+    if not (d / "Dockerfile").is_file():
+        return a.image
+    h = hashlib.sha1()
+    if not DRY:
+        h.update(subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", a.image],
+                                capture_output=True, text=True, check=True).stdout.encode())
+    for p in sorted(d.rglob("*")):
+        if p.is_file() and p != d / "env":
+            h.update(str(p.relative_to(d)).encode() + p.read_bytes())
+    tag = f"openjail-proj-{phash(proj())}:{h.hexdigest()[:10]}"
+    if DRY or subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+        docker("build", "--build-arg", f"BASE={a.image}", "-t", tag, str(d), check=True)
+    return tag
+
+
 def identity_mounts(uid, gid):
     """A name for the host uid inside the container (the rootfs is read-only, so mount generated files)."""
     d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
@@ -115,8 +157,9 @@ def identity_mounts(uid, gid):
 
 
 def run_args(a, role, detach=False):
-    cwd = Path.cwd().resolve()
+    cwd = proj()
     ph = phash(cwd)
+    a.image = image_for(a)
     name = f"openjail-{slug(cwd)}-{secrets.token_hex(2)}"
     home_vol, tmp_vol = f"openjail-home-{ph}", f"openjail-tmp-{ph}"
     uid = f"{os.getuid()}:{os.getgid()}"
@@ -134,8 +177,9 @@ def run_args(a, role, detach=False):
          "-e", f"HOME={HOME}", "-w", "/workspace",
          "-v", f"{cwd}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
     r += identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + gpu_args(a.gpu)
-    for e in a.env:
-        r += ["-e", e]
+    if (cwd / ".openjail").is_dir():  # the agent must not be able to edit its own next launch
+        r += ["-v", f"{cwd / '.openjail'}:/workspace/.openjail:ro"]
+    r += env_args([*project_env(), *a.env])
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
@@ -153,14 +197,14 @@ def exec_opencode(name, rest):
 def pick(name):
     if name:
         return name
-    running = project_containers(phash(Path.cwd().resolve()))
+    running = project_containers(phash(proj()))
     if len(running) != 1:
         sys.exit("name needed; running for this project: " + (", ".join(running) or "none"))
     return running[0]
 
 
 def cmd_opencode(a):
-    running = project_containers(phash(Path.cwd().resolve()))
+    running = project_containers(phash(proj()))
     if running:  # one container per project: its state (sessions, service.json) is shared
         if a.env or a.gpu or a.config_dir:
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
@@ -169,7 +213,7 @@ def cmd_opencode(a):
 
 
 def start_server(a):
-    running = project_containers(phash(Path.cwd().resolve()))
+    running = project_containers(phash(proj()))
     if running:
         print(f"already running: {running[0]}")
         return running[0]
@@ -206,8 +250,9 @@ def cmd_bash(a):
 
 
 def main():
-    global DRY
+    global DRY, PROJECT
     p = argparse.ArgumentParser(prog="openjail", description=__doc__)
+    p.add_argument("-C", "--project", metavar="DIR", help="project directory (default: current directory)")
     p.add_argument("--config-dir", help="host dir with opencode config (default: $OPENJAIL_CONFIG_DIR or ~/.config/opencode)")
     p.add_argument("--gpu", help="amd")
     p.add_argument("-e", "--env", action="append", default=[], metavar="K[=V]")
@@ -237,6 +282,10 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
+    if a.project:
+        PROJECT = Path(a.project).expanduser().resolve()
+        if not PROJECT.is_dir():
+            sys.exit(f"project directory not found: {PROJECT}")
     a.f(a)
 
 
