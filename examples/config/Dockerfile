@@ -2,7 +2,7 @@
 # The build context is config/. The image is rebuilt automatically when this file, anything next to it
 # (except openjail.toml) or the base image changes. Build on a connected host if you need the air-gap bundle.
 
-ARG BASE
+ARG BASE=openjail/opencode:latest
 FROM ${BASE}
 
 # The build runs as root. At runtime the container runs as your host uid with a read-only root filesystem.

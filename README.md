@@ -64,7 +64,7 @@ they changed). Single files such as `opencode.jsonc` are bind-mounted, and an ed
 leaves the container on the old one until the next start. Full examples are in `examples/config/`.
 
 Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` builds the project's own image,
-silently, whenever it or the base image changes: start it with `ARG BASE` / `FROM ${BASE}`.
+silently, whenever it or the base image changes: start it with `ARG BASE=openjail/opencode:latest` / `FROM ${BASE}` (the default only silences a Docker lint warning; openjail always passes `BASE`).
 
 Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a repository cloned into `workspace/`
 cannot ship config. Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
