@@ -18,6 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 IMAGE = "openjail/opencode"
+PLUGIN_DIRS = ("plugin", "plugins")
 HOME = "/home/opencode"
 BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
 DRY = False
@@ -119,6 +120,13 @@ def config_root(a):
         if explicit:
             sys.exit(f"config dir not found: {root}")
         return None
+    # Entries are mounted when the container starts: pre-create the plugin folders so a later install
+    # (e.g. another tool) is visible without a reload.
+    for d in PLUGIN_DIRS:
+        try:
+            (root / d).mkdir(exist_ok=True) if not DRY else None
+        except OSError:
+            pass
     return root
 
 
@@ -384,12 +392,16 @@ def cmd_import(a):
 def cmd_exec(a):
     if not a.rest:
         sys.exit("usage: openjail exec COMMAND [ARGS...]")
+    name = pick(None)
+    check_fingerprint(a, name)
     go(["exec", *(["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]), "-w", PRJ.workdir,
-        pick(None), *a.rest])
+        name, *a.rest])
 
 
 def cmd_bash(a):
-    go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
+    name = pick(a.name)
+    check_fingerprint(a, name)
+    go(["exec", "-it", "-w", PRJ.workdir, name, "bash"])
 
 
 def cmd_init(a):

@@ -96,7 +96,7 @@ src = "~/models"
 dst = "/models"                        # read-only unless rw = true
 ```
 
-A running container keeps the config it started with: `run`, `join` and `opencode` only attach. Use
+The config root's `plugin/` and `plugins/` folders are created if missing, so they are always mounted. A running container keeps the config it started with: `run`, `join` and `opencode` only attach. Use
 `openjail reload` after editing the toml, the Dockerfile or the opencode config root (openjail warns when
 they changed). `openjail reload-opencode` is the lighter option when opencode itself is stale (agents, skills): it only
 runs `opencode reload`, no new mounts, so it cannot pick up toml or Dockerfile changes. Single files such as `opencode.jsonc` are bind-mounted, and an editor that replaces the file
