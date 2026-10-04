@@ -15,6 +15,25 @@ cd ~/some/project && openjail run                # starts the container and open
 
 Your `~/.config/opencode` (providers, agents) is used read-only if it exists. `openjail stop` ends the container.
 
+## Offline image
+
+On a machine with internet:
+
+```
+./openjail build
+./openjail export -o openjail.tar.gz        # add --with-project (and -C DIR) to include a project's own image
+```
+
+Copy `openjail.tar.gz` and the `openjail` script to the offline machine (Docker and Python 3.11+ needed), then:
+
+```
+./openjail import openjail.tar.gz
+cd ~/some/project && ./openjail run
+```
+
+With `--with-project`, run `import` from the project directory (or with `-C DIR`) so the image is re-tagged for it,
+and keep its `config/` unchanged: otherwise openjail would try to rebuild the image, which needs the network.
+
 ## Commands
 
 ```
@@ -92,12 +111,3 @@ repository). Env values are visible to the agent inside the container: no secret
 ## Limits
 
 No user-level config file for privileged per-project settings. `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
-
-## Air-gapped hosts
-
-On a connected host: `openjail build`, then `openjail export` (base image, all its tags) or
-`openjail -C <jail> export --with-project` (adds the image built from `config/Dockerfile`; it is built first if needed).
-Copy the archive and this repo (only `openjail` is needed) to the target; there, with Docker installed:
-`openjail import openjail-bundle.tar.gz`, then use it as usual. Run `import` with `-C <jail>` (or inside it) to
-re-tag the project image: its tag embeds a hash of the jail dir's path, so a different path would otherwise rebuild
-it, which needs the network. Keep `config/` identical on both sides: the tag also hashes its files and the base image.
