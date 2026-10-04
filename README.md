@@ -50,6 +50,7 @@ openjail gc [--days N]        # delete /tmp files older than N days (7), drop su
 openjail export [-o FILE] [--with-project]   # image(s) -> one .tar.gz for an air-gapped host
 openjail import FILE          # docker load (+ re-tag the project image for this jail dir)
 openjail list [-a]
+openjail exec COMMAND...      # run a command in the running container (scripts, no TTY needed)
 openjail bash|stop [container]
 ```
 
@@ -105,7 +106,7 @@ Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` bui
 silently, whenever it or the base image changes: start it with `ARG BASE=openjail/opencode:latest` / `FROM ${BASE}` (the default only silences a Docker lint warning; openjail always passes `BASE`).
 
 Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a repository cloned into `workspace/`
-cannot ship config. Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
+cannot ship openjail config (it still can ship opencode's own project config: `opencode.json*`, `.opencode/`). Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
 repository). Env values are visible to the agent inside the container: no secrets.
 
 ## Limits

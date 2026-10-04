@@ -200,6 +200,8 @@ def fingerprint(a):
     h = hashlib.sha1(f"{PRJ.workspace}\0{toml.read_text() if toml else ''}".encode())
     root = config_root(a)
     for e in sorted(root.iterdir()) if root else []:
+        if e.name.startswith("."):  # installer manifests, .gitignore: not config
+            continue
         h.update(e.name.encode())
         if e.is_file() and e.stat().st_size < 1_000_000:
             h.update(e.read_bytes())
@@ -266,6 +268,8 @@ def exec_opencode(name, rest):
 def pick(name):
     if name:
         return name
+    if DRY:
+        return "<container>"
     running = project_containers()
     if len(running) != 1:
         sys.exit("name needed; running for this project: " + (", ".join(running) or "none"))
@@ -377,6 +381,13 @@ def cmd_import(a):
             print(f"tagged openjail-proj-{PRJ.hash}:{tag}")
 
 
+def cmd_exec(a):
+    if not a.rest:
+        sys.exit("usage: openjail exec COMMAND [ARGS...]")
+    go(["exec", *(["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]), "-w", PRJ.workdir,
+        pick(None), *a.rest])
+
+
 def cmd_bash(a):
     go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
 
@@ -419,6 +430,7 @@ def main():
     add("serve", cmd_serve, "start this project's container and opencode service")
     add("join", cmd_join, "opencode TUI attached to the running container's service").add_argument("name", nargs="?")
     add("run", cmd_run, "serve + join")
+    add("exec", cmd_exec, "run a command in the project's running container; everything after exec is the command")
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
     add("reload-opencode", cmd_restart, "restart the opencode service in the container (agents/skills edits); keeps the container").add_argument("name", nargs="?")
@@ -431,8 +443,9 @@ def main():
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
-    if "opencode" in argv:  # everything after it belongs to opencode, --help included
-        i = argv.index("opencode")
+    words = [i for i, w in enumerate(argv) if w in ("opencode", "exec")]
+    if words:  # everything after it belongs to opencode (or the command), --help included
+        i = words[0]
         argv, rest = argv[: i + 1], argv[i + 1:]
     a = p.parse_args(argv)
     a.rest = rest
