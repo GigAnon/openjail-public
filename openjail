@@ -324,7 +324,7 @@ def cmd_reload(a):
 
 
 def cmd_restart(a):
-    docker("exec", pick(a.name), "opencode", "service", "restart", check=True)
+    docker("exec", pick(a.name), "opencode", "reload", check=True)
 
 
 def cmd_gc(a):
@@ -433,7 +433,7 @@ def main():
     add("exec", cmd_exec, "run a command in the project's running container; everything after exec is the command")
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
-    add("reload-opencode", cmd_restart, "restart the opencode service in the container (agents/skills edits); keeps the container").add_argument("name", nargs="?")
+    add("reload-opencode", cmd_restart, "opencode reload in the container (config, agents, skills edits); keeps the container").add_argument("name", nargs="?")
     add("gc", cmd_gc, "clean this project's /tmp volume and old project image tags").add_argument(
         "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
