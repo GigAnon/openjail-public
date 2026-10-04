@@ -2,9 +2,23 @@
 
 Run opencode v2 in a hardened per-project Docker container. Stdlib-only Python, single file.
 
+## Quick start
+
+Needs Docker (your user must be able to run it), Python 3.11+ and internet for the first build.
+
+```
+git clone https://github.com/GigAnon/openjail && cd openjail
+./openjail build                                 # downloads the latest opencode, builds the image
+ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
+cd ~/some/project && openjail run                # starts the container and opens the TUI here
+```
+
+Your `~/.config/opencode` (providers, agents) is used read-only if it exists. `openjail stop` ends the container.
+
+## Commands
+
 ```
 ./openjail build [--version X.Y.Z]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
-./explore.sh probe           # answers the open design questions, paste the output back
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
 openjail [opts] opencode [opencode args]
@@ -75,14 +89,9 @@ Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a r
 cannot ship config. Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
 repository). Env values are visible to the agent inside the container: no secrets.
 
-## Not in this slice
+## Limits
 
-User-level config file (privileged per-project settings). `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
-
-## Unverified
-
-- Latest-version discovery uses the installer's endpoint (`opencode.ai/update/api/latest/cli/npm`); not run from the dev sandbox.
-- Tarball layout (the build takes the file named `opencode` wherever it is).
+No user-level config file for privileged per-project settings. `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
 
 ## Air-gapped hosts
 
