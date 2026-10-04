@@ -94,8 +94,24 @@ for polish (estimates, not measured).
   openjail does for opencode.
 - No background service model: start a sleeping container and exec `claude` into it.
 - Managed settings file baked into the image (`disableRemoteControl`, optionally others).
-- Install: the docs fetched show the npm route (Node); openjail's rule is no node/npm in the image.
-  A native installer is believed to exist: **unverified**, the main unknown.
+- Install: **no node/npm needed.** Claude Code ships as a native binary (the npm package only wraps the
+  same binary; the installed `claude` does not invoke Node). Three ways, in order of fit:
+  1. Signed apt repo (Debian 13 base): add `/etc/apt/keyrings/claude-code.asc` from
+     `https://downloads.claude.ai/keys/claude-code.asc`, check the fingerprint
+     `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, add the `stable` (or `latest`) repo line,
+     `apt install claude-code`. System path, no auto-update through Claude Code, matches a read-only
+     rootfs and a pinned image. Needs `curl` and `gnupg` at build time.
+  2. Direct download in `build`, like opencode: `https://downloads.claude.ai/claude-code-releases/<ver>/`
+     publishes a `manifest.json` (SHA256 per platform) and `manifest.json.sig`; verify the signature
+     (releases from 2.1.89 on), then the binary checksum. Linux binaries are not individually code-signed,
+     so the manifest signature is the integrity check. The manifest's platform key names were not
+     checked (**unverified**).
+  3. `curl -fsSL https://claude.ai/install.sh | bash` (optionally `-s stable` or a version): installs
+     under `~/.local/share/claude/versions/` with a launcher at `~/.local/bin/claude`. In a jail `$HOME`
+     is the per-project volume, so this would land in state, not the image. Not recommended.
+  Disable self-update in the baked managed settings (`DISABLE_UPDATES`, which also blocks `claude update`;
+  `DISABLE_AUTOUPDATER` alone does not). Requirements: x64 or arm64, 4 GB+ RAM, Debian 10+/Ubuntu 20.04+/
+  Alpine 3.19+; ripgrep is normally bundled (the image already has it).
 
 ## Cloud and local sessions
 
@@ -111,7 +127,9 @@ for polish (estimates, not measured).
 
 ## Open questions
 
-- Native Claude Code install without node/npm?
+- Manifest platform key names for the direct-download route (the apt route avoids the question).
+- Whether `DISABLE_UPDATES` in managed settings (or the image env) is enough to keep a read-only rootfs
+  from producing update errors.
 - Does `disableRemoteControl` in `/etc/claude-code/managed-settings.json` behave as expected?
 - Does Remote Control run correctly from a container with the full login in the volume?
 - Egress restriction without `NET_ADMIN` (host-side proxy or network policy?).
@@ -119,6 +137,7 @@ for polish (estimates, not measured).
 
 ## Sources (read 2026-10-04)
 
+- https://code.claude.com/docs/en/setup
 - https://code.claude.com/docs/en/authentication
 - https://code.claude.com/docs/en/devcontainer
 - https://code.claude.com/docs/en/claude-code-on-the-web
