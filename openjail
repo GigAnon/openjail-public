@@ -108,7 +108,7 @@ class Project:
         self.name = slug(self.root)
 
 
-def config_mounts(a):
+def config_root(a):
     explicit = a.config_dir or os.environ.get("OPENJAIL_CONFIG_DIR") or PRJ.cfg.get("config_dir")
     root = Path(explicit or "~/.config/opencode").expanduser()
     if not root.is_absolute() and PRJ.jail:
@@ -117,9 +117,14 @@ def config_mounts(a):
     if not root.is_dir():
         if explicit:
             sys.exit(f"config dir not found: {root}")
-        return []
+        return None
+    return root
+
+
+def config_mounts(a):
+    root = config_root(a)
     out = []
-    for e in sorted(root.iterdir()):  # each entry ro; the rest of ~/.config/opencode stays writable
+    for e in sorted(root.iterdir()) if root else []:  # each entry ro; the rest of ~/.config/opencode stays writable
         out += ["-v", f"{e.resolve()}:{HOME}/.config/opencode/{e.name}:ro"]
     return out
 
@@ -187,21 +192,28 @@ def identity_mounts(uid, gid):
     return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
 
 
-def fingerprint():
+def fingerprint(a):
+    """What a container is started from: workspace, toml, and the opencode config root (entry names plus
+    the contents of its top-level files; directories are mounted live, so their contents are not hashed)."""
     toml = PRJ.jail / "config" / "openjail.toml" if PRJ.jail else None
-    text = toml.read_text() if toml else ""
-    return hashlib.sha1(f"{PRJ.workspace}\0{text}".encode()).hexdigest()[:10]
+    h = hashlib.sha1(f"{PRJ.workspace}\0{toml.read_text() if toml else ''}".encode())
+    root = config_root(a)
+    for e in sorted(root.iterdir()) if root else []:
+        h.update(e.name.encode())
+        if e.is_file() and e.stat().st_size < 1_000_000:
+            h.update(e.read_bytes())
+    return h.hexdigest()[:10]
 
 
-def check_fingerprint(name):
+def check_fingerprint(a, name):
     """A running container keeps the config it started with; say so when the project config has moved on."""
     if DRY:
         return
     fp = subprocess.run(["docker", "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
                         capture_output=True, text=True).stdout.strip()
-    if fp != fingerprint():
+    if fp != fingerprint(a):
         print(f"warning: {name} was started with a different workspace/config; "
-              "`openjail stop` to apply the current one", file=sys.stderr)
+              "`openjail reload` to apply the current one", file=sys.stderr)
 
 
 def project_containers():
@@ -228,7 +240,7 @@ def run_args(a, role, detach=False):
     r = ["run", "--rm", "--init", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}",
-         "--label", f"openjail.fp={fingerprint()}",
+         "--label", f"openjail.fp={fingerprint(a)}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true",
          "--add-host", "host.docker.internal:host-gateway",
@@ -264,7 +276,7 @@ def cmd_opencode(a):
     if running:  # one container per project: its state (sessions, service.json) is shared
         if a.env or a.gpu or a.config_dir:
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
-        check_fingerprint(running[0])
+        check_fingerprint(a, running[0])
         return exec_opencode(running[0], a.rest)
     go([*run_args(a, "tui"), a.image, "opencode", *a.rest])
 
@@ -273,7 +285,7 @@ def start_server(a):
     running = project_containers()
     if running:
         print(f"already running: {running[0]}")
-        check_fingerprint(running[0])
+        check_fingerprint(a, running[0])
         return running[0]
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
@@ -288,7 +300,7 @@ def cmd_serve(a):
 
 def cmd_join(a):
     name = pick(a.name)
-    check_fingerprint(name)
+    check_fingerprint(a, name)
     exec_opencode(name, [])
 
 
@@ -298,6 +310,12 @@ def cmd_run(a):
 
 def cmd_stop(a):
     docker("stop", pick(a.name), check=True)
+
+
+def cmd_reload(a):
+    for name in project_containers():
+        docker("stop", name, check=True)
+    start_server(a)
 
 
 def cmd_bash(a):
@@ -343,6 +361,7 @@ def main():
     add("join", cmd_join, "opencode TUI attached to the running container's service").add_argument("name", nargs="?")
     add("run", cmd_run, "serve + join")
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
+    add("reload", cmd_reload, "stop this project's container and serve again with the current config")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []

@@ -1,0 +1,11 @@
+# Copy to <jail dir>/config/openjail.toml. This directory is never mounted into the container.
+gpu = "amd"
+config_dir = "~/.config/opencode"        # host opencode config root (default); relative = under config/
+
+[env]
+HIP_VISIBLE_DEVICES = "1"                # HOME and USER are managed by openjail
+OLLAMA_HOST = "http://host.docker.internal:11434"
+
+[[mounts]]
+src = "~/ai-workspace/diffusers/models"
+dst = "/diffusers-models"                # read-only unless rw = true

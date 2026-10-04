@@ -1,0 +1,2 @@
+# one requirement per line
+numpy
