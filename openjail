@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""openjail: run opencode v2 in a hardened, per-project container."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+IMAGE = "openjail/opencode"
+HOME = "/home/opencode"
+BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
+# Unverified guesses, tried in order; `explore.sh discover` shows which one works.
+VERSION_SOURCES = [
+    ("npm", "https://registry.npmjs.org/opencode-ai/latest", lambda t: json.loads(t)["version"]),
+    ("installer", "https://opencode.ai/v2/install", lambda t: re.search(r"\b(2\.\d+\.\d+)\b", t).group(1)),
+]
+DRY = False
+
+
+def docker(*a, **kw):
+    if DRY:
+        print("docker", *a)
+        return subprocess.CompletedProcess(a, 0)
+    return subprocess.run(["docker", *a], **kw)
+
+
+def fetch(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read()
+
+
+def discover_latest():
+    for name, url, parse in VERSION_SOURCES:
+        try:
+            v = parse(fetch(url).decode())
+            if v.startswith("2."):
+                return v
+            print(f"[{name}] gave {v!r}, not a 2.x version", file=sys.stderr)
+        except Exception as e:
+            print(f"[{name}] failed: {e}", file=sys.stderr)
+    sys.exit("cannot discover the latest version; pass --version X.Y.Z")
+
+
+def cmd_build(a):
+    v = a.version or discover_latest()
+    print(f"opencode {v}")
+    with tempfile.TemporaryDirectory() as ctx:
+        ctx = Path(ctx)
+        tgz = ctx / "opencode.tgz"
+        tgz.write_bytes(fetch(BIN_URL.format(v=v)))
+        with tarfile.open(tgz) as t:
+            m = next((m for m in t.getmembers() if m.isfile() and Path(m.name).name == "opencode"), None)
+            if not m:
+                sys.exit(f"no 'opencode' file in tarball: {t.getnames()}")
+            (ctx / "opencode").write_bytes(t.extractfile(m).read())
+        tgz.unlink()
+        shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
+        docker("build", "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
+               "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
+    docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
+
+
+def slug(p):
+    return re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-") or "proj"
+
+
+def phash(p):
+    return hashlib.sha1(str(p).encode()).hexdigest()[:8]
+
+
+def config_mounts(a):
+    explicit = a.config_dir or os.environ.get("OPENJAIL_CONFIG_DIR")
+    root = Path(explicit or "~/.config/opencode").expanduser().resolve()
+    if not root.is_dir():
+        if explicit:
+            sys.exit(f"config dir not found: {root}")
+        return []
+    out = []
+    for e in sorted(root.iterdir()):  # each entry ro; the rest of ~/.config/opencode stays writable
+        out += ["-v", f"{e.resolve()}:{HOME}/.config/opencode/{e.name}:ro"]
+    return out
+
+
+def gpu_args(kind):
+    if not kind:
+        return []
+    if kind != "amd":
+        sys.exit("only --gpu amd is supported")
+    devs = [Path("/dev/kfd"), *Path("/dev/dri").glob("renderD*"), *Path("/dev/dri").glob("card*")]
+    gids = {p.stat().st_gid for p in devs if p.exists()} - {0}
+    r = ["--device", "/dev/kfd", "--device", "/dev/dri"]
+    for g in sorted(gids):
+        r += ["--group-add", str(g)]
+    return r
+
+
+def run_args(a, role):
+    cwd = Path.cwd().resolve()
+    ph = phash(cwd)
+    name = f"openjail-{slug(cwd)}-{secrets.token_hex(2)}"
+    home_vol, tmp_vol = f"openjail-home-{ph}", f"openjail-tmp-{ph}"
+    uid = f"{os.getuid()}:{os.getgid()}"
+    # make the nested mountpoints below $HOME user-owned before docker creates them as root
+    docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "mkdir", "-p",
+           *(f"{HOME}/{d}" for d in (".config/opencode", ".local/share", ".local/state", ".cache")), check=True)
+    r = ["run", "--rm", "--init", "--name", name,
+         "--label", "openjail=1", "--label", f"openjail.project={ph}",
+         "--label", f"openjail.role={role}", "--label", f"openjail.path={cwd}",
+         "--user", uid, "--read-only", "--cap-drop", "ALL",
+         "--security-opt", "no-new-privileges:true",
+         "--add-host", "host.docker.internal:host-gateway",
+         "-e", f"HOME={HOME}", "-w", "/workspace",
+         "-v", f"{cwd}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
+    r += config_mounts(a) + gpu_args(a.gpu)
+    for e in a.env:
+        r += ["-e", e]
+    r += ["-it" if sys.stdin.isatty() else "-i"]
+    return r
+
+
+def cmd_opencode(a):
+    args = [*run_args(a, "tui"), a.image, "opencode", *a.rest]
+    if DRY:
+        return print("docker", *args)
+    os.execvp("docker", ["docker", *args])
+
+
+def cmd_list(a):
+    docker("ps", *(["-a"] if a.all else []), "--filter", "label=openjail=1", "--format",
+           'table {{.Names}}\t{{.Label "openjail.role"}}\t{{.Label "openjail.path"}}\t{{.Status}}')
+
+
+def cmd_bash(a):
+    name = a.name
+    if not name:
+        ph = phash(Path.cwd().resolve())
+        out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={ph}", "--format", "{{.Names}}"],
+                             capture_output=True, text=True, check=True).stdout.split()
+        if len(out) != 1:
+            sys.exit("name needed; candidates: " + (", ".join(out) or "none running for this project"))
+        name = out[0]
+    os.execvp("docker", ["docker", "exec", "-it", name, "bash"])
+
+
+def main():
+    global DRY
+    p = argparse.ArgumentParser(prog="openjail", description=__doc__)
+    p.add_argument("--config-dir", help="host dir with opencode config (default: $OPENJAIL_CONFIG_DIR or ~/.config/opencode)")
+    p.add_argument("--gpu", help="amd")
+    p.add_argument("-e", "--env", action="append", default=[], metavar="K[=V]")
+    p.add_argument("--image", default=f"{IMAGE}:latest")
+    p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
+    s = p.add_subparsers(dest="cmd", required=True)
+    b = s.add_parser("build", help="fetch opencode, build the image")
+    b.add_argument("--version")
+    b.set_defaults(f=cmd_build)
+    o = s.add_parser("opencode", help="run opencode here; options after it go to opencode")
+    o.set_defaults(f=cmd_opencode)
+    l = s.add_parser("list", help="list openjail containers")
+    l.add_argument("-a", "--all", action="store_true")
+    l.set_defaults(f=cmd_list)
+    sh = s.add_parser("bash", help="shell in a running container")
+    sh.add_argument("name", nargs="?")
+    sh.set_defaults(f=cmd_bash)
+    argv, rest = sys.argv[1:], []
+    if "opencode" in argv:  # everything after it belongs to opencode, --help included
+        i = argv.index("opencode")
+        argv, rest = argv[: i + 1], argv[i + 1:]
+    a = p.parse_args(argv)
+    a.rest = rest
+    DRY = a.dry_run
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()
