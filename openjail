@@ -102,6 +102,18 @@ def project_containers(ph):
     return out.split()
 
 
+def identity_mounts(uid, gid):
+    """A name for the host uid inside the container (the rootfs is read-only, so mount generated files)."""
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
+    d.mkdir(parents=True, exist_ok=True)
+    pw, gr = d / f"passwd-{uid}-{gid}", d / f"group-{uid}-{gid}"
+    pw.write_text("root:x:0:0:root:/root:/bin/bash\n"
+                  "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+                  f"opencode:x:{uid}:{gid}:opencode:{HOME}:/bin/bash\n")
+    gr.write_text(f"root:x:0:\nnogroup:x:65534:\nopencode:x:{gid}:\n")
+    return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
+
+
 def run_args(a, role, detach=False):
     cwd = Path.cwd().resolve()
     ph = phash(cwd)
@@ -121,7 +133,7 @@ def run_args(a, role, detach=False):
          "--add-host", "host.docker.internal:host-gateway",
          "-e", f"HOME={HOME}", "-w", "/workspace",
          "-v", f"{cwd}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
-    r += config_mounts(a) + gpu_args(a.gpu)
+    r += identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + gpu_args(a.gpu)
     for e in a.env:
         r += ["-e", e]
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
