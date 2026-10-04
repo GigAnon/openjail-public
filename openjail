@@ -216,6 +216,9 @@ def run_args(a, role, detach=False):
     name = f"openjail-{PRJ.name}-{secrets.token_hex(2)}"
     home_vol, tmp_vol = f"openjail-home-{PRJ.hash}", f"openjail-tmp-{PRJ.hash}"
     uid = f"{os.getuid()}:{os.getgid()}"
+    # validate everything that can fail before touching docker
+    mounts = identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + extra_mounts()
+    mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     a.image = image_for(a)
     # Make the nested mountpoints below $HOME user-owned, and drop the empty stubs that earlier
     # read-only config mounts left behind (only safe while no container of this project runs).
@@ -231,8 +234,7 @@ def run_args(a, role, detach=False):
          "--add-host", "host.docker.internal:host-gateway",
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home_vol}:{HOME}", "-v", f"{tmp_vol}:/tmp"]
-    r += identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + extra_mounts()
-    r += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
+    r += mounts
     r += env_args([*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env])
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
