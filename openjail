@@ -366,6 +366,9 @@ cd ~/some/project && openjail run                # starts the container and open
 ```
 
 `openjail stop` ends the container, `openjail --help` lists the other commands.
+
+To give a project its own settings (GPU, env, mounts), create a jail dir first: `openjail init ~/myproject` makes
+`config/` and `workspace/`; then use `openjail -C ~/myproject run`.
 """
 
 OFFLINE_README_PROJECT = """
