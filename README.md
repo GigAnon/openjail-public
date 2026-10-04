@@ -21,7 +21,7 @@ On a machine with internet:
 
 ```
 ./openjail build
-./openjail export                           # add --with-project (and -C DIR) to include a project's own image
+./openjail export                           # add --with-project (and -C DIR): also the project's image and config/ as a template
 ```
 
 `export` writes one file, `openjail-bundle.tar`: the `openjail` script, a short README and the image archive.
@@ -33,8 +33,11 @@ tar xf openjail-bundle.tar && cd openjail-bundle
 cd ~/some/project && /path/to/openjail-bundle/openjail run
 ```
 
-With `--with-project`, run `import` from the project directory (or with `-C DIR`) so the image is re-tagged for it,
-and keep its `config/` unchanged: otherwise openjail would try to rebuild the image, which needs the network.
+With `--with-project` the bundle also holds `project/`: the project's `config/` (toml included) and an empty
+`workspace/`, a ready-to-use jail dir. On the target: `cp -r project ~/myproject`, edit the host paths in its
+`config/openjail.toml`, then `./openjail -C ~/myproject import images.tar.gz` (this also re-tags the project image for
+that directory) and `./openjail -C ~/myproject run`. Keep the rest of `config/` unchanged: otherwise openjail would try
+to rebuild the image, which needs the network.
 
 ## Commands
 

@@ -366,10 +366,23 @@ cd ~/some/project && openjail run                # starts the container and open
 ```
 
 `openjail stop` ends the container, `openjail --help` lists the other commands.
+"""
 
-If the bundle was made with `--with-project`, run `import` from the project directory (or with `-C DIR`) so the project
-image is re-tagged for it, and keep the project's `config/` identical to the original: otherwise openjail tries to
-rebuild the image, which needs the network.
+OFFLINE_README_PROJECT = """
+## Project template (`project/`)
+
+This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/` + an empty `workspace/`),
+with the project's own image in `images.tar.gz`. Use it instead of the last two steps above:
+
+```
+cp -r project ~/myproject
+./openjail -C ~/myproject import images.tar.gz   # also re-tags the project image for that directory
+./openjail -C ~/myproject run
+```
+
+Edit `~/myproject/config/openjail.toml` first: it was copied from the original machine, so host paths (`config_dir`,
+`[[mounts]]` sources) and the `gpu` setting may need changing. Leave the other files in `config/` (the Dockerfile and
+what it copies) as they are: if they change, openjail rebuilds the image, which needs the network.
 """
 
 def cmd_export(a):
@@ -397,18 +410,23 @@ def cmd_export(a):
             sys.exit("docker save failed")
         root = "openjail-bundle"
         with tarfile.open(out_path, "w") as tar:  # plain tar: the image archive inside is already gzipped
-            readme = OFFLINE_README.encode()
+            readme = (OFFLINE_README + (OFFLINE_README_PROJECT if a.with_project else "")).encode()
             ti = tarfile.TarInfo(f"{root}/README.md")
             ti.size, ti.mtime, ti.mode = len(readme), int(time.time()), 0o644
             tar.addfile(ti, io.BytesIO(readme))
 
-            def plain(ti, mode):
+            def plain(ti, mode=None):
                 ti.uid = ti.gid = 0
                 ti.uname = ti.gname = ""
-                ti.mode = mode
+                ti.mode = mode or (0o755 if ti.isdir() else 0o644)
                 return ti
             tar.add(Path(__file__).resolve(), arcname=f"{root}/openjail", filter=lambda t: plain(t, 0o755))
-            tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=lambda t: plain(t, 0o644))
+            tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=plain)
+            if a.with_project:  # a jail dir template: config/ as it is (toml included) and an empty workspace/
+                tar.add(PRJ.jail / "config", arcname=f"{root}/project/config", filter=plain)
+                ws = tarfile.TarInfo(f"{root}/project/workspace")
+                ws.type, ws.mtime = tarfile.DIRTYPE, int(time.time())
+                tar.addfile(plain(ws))
     except BaseException:
         out_path.unlink(missing_ok=True)
         raise
@@ -494,7 +512,7 @@ def main():
         "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
     sp.add_argument("-o", "--output", default="openjail-bundle.tar")
-    sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image")
+    sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image and config/ (a ready-to-use template)")
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
