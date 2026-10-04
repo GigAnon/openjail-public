@@ -7,8 +7,11 @@ Run opencode v2 in a hardened per-project Docker container. Stdlib-only Python, 
 ./explore.sh probe           # answers the open design questions, paste the output back
 cd /path/to/project
 openjail [opts] opencode [opencode args]
+openjail serve               # detached container + opencode background service (no-op if running)
+openjail join [container]    # TUI attached to that service
+openjail run                 # serve + join
 openjail list [-a]
-openjail bash [container]
+openjail bash|stop [container]
 ```
 
 Global options go before the subcommand: `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
@@ -23,10 +26,15 @@ Global options go before the subcommand: `--config-dir DIR`, `--gpu amd`, `-e K[
   Symlinks are resolved on the host before mounting.
 - `--gpu amd`: `/dev/kfd`, `/dev/dri`, and `--group-add` for the numeric gids that own them.
 
+One running container per project: sessions and the service's `service.json` live in the shared per-project
+home volume, so a second container would clobber the first. `opencode`, `join` and `run` exec into the running
+one; `opencode` otherwise starts an ephemeral container that lives as long as its TUI. `serve` starts a
+persistent one (`sleep infinity` as PID 1, then `opencode service start`); stop it with `openjail stop`.
+Before each start, empty entries in `~/.config/opencode` (stubs of earlier read-only mounts) are removed.
+
 ## Not in this slice
 
-`serve` / `join` / `run`, project layer (`.openjail/Dockerfile`), per-project env, `export`/`import`, `gc`.
-The `explore.sh probe` output decides how `serve`/`join` work (v2 shared background service).
+Project layer (`.openjail/Dockerfile`), per-project env, `export`/`import`, `gc`.
 
 ## Unverified
 

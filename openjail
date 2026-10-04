@@ -94,15 +94,25 @@ def gpu_args(kind):
     return r
 
 
-def run_args(a, role):
+def project_containers(ph):
+    if DRY:
+        return []
+    out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={ph}", "--format", "{{.Names}}"],
+                         capture_output=True, text=True, check=True).stdout
+    return out.split()
+
+
+def run_args(a, role, detach=False):
     cwd = Path.cwd().resolve()
     ph = phash(cwd)
     name = f"openjail-{slug(cwd)}-{secrets.token_hex(2)}"
     home_vol, tmp_vol = f"openjail-home-{ph}", f"openjail-tmp-{ph}"
     uid = f"{os.getuid()}:{os.getgid()}"
-    # make the nested mountpoints below $HOME user-owned before docker creates them as root
-    docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "mkdir", "-p",
-           *(f"{HOME}/{d}" for d in (".config/opencode", ".local/share", ".local/state", ".cache")), check=True)
+    # Make the nested mountpoints below $HOME user-owned, and drop the empty stubs that earlier
+    # read-only config mounts left behind (only safe while no container of this project runs).
+    docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "sh", "-c",
+           "mkdir -p ~/.config/opencode ~/.local/share ~/.local/state ~/.cache && "
+           "find ~/.config/opencode -mindepth 1 -maxdepth 1 -empty -delete", check=True)
     r = ["run", "--rm", "--init", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={ph}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={cwd}",
@@ -114,15 +124,64 @@ def run_args(a, role):
     r += config_mounts(a) + gpu_args(a.gpu)
     for e in a.env:
         r += ["-e", e]
-    r += ["-it" if sys.stdin.isatty() else "-i"]
+    r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
 
-def cmd_opencode(a):
-    args = [*run_args(a, "tui"), a.image, "opencode", *a.rest]
+def go(args):
     if DRY:
         return print("docker", *args)
     os.execvp("docker", ["docker", *args])
+
+
+def exec_opencode(name, rest):
+    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", "/workspace", name, "opencode", *rest])
+
+
+def pick(name):
+    if name:
+        return name
+    running = project_containers(phash(Path.cwd().resolve()))
+    if len(running) != 1:
+        sys.exit("name needed; running for this project: " + (", ".join(running) or "none"))
+    return running[0]
+
+
+def cmd_opencode(a):
+    running = project_containers(phash(Path.cwd().resolve()))
+    if running:  # one container per project: its state (sessions, service.json) is shared
+        if a.env or a.gpu or a.config_dir:
+            print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
+        return exec_opencode(running[0], a.rest)
+    go([*run_args(a, "tui"), a.image, "opencode", *a.rest])
+
+
+def start_server(a):
+    running = project_containers(phash(Path.cwd().resolve()))
+    if running:
+        print(f"already running: {running[0]}")
+        return running[0]
+    args = run_args(a, "server", detach=True)
+    name = args[args.index("--name") + 1]
+    docker(*args, a.image, "sleep", "infinity", check=True, stdout=subprocess.DEVNULL)
+    docker("exec", name, "opencode", "service", "start", check=True)
+    return name
+
+
+def cmd_serve(a):
+    start_server(a)
+
+
+def cmd_join(a):
+    exec_opencode(pick(a.name), [])
+
+
+def cmd_run(a):
+    exec_opencode(start_server(a), [])
+
+
+def cmd_stop(a):
+    docker("stop", pick(a.name), check=True)
 
 
 def cmd_list(a):
@@ -131,15 +190,7 @@ def cmd_list(a):
 
 
 def cmd_bash(a):
-    name = a.name
-    if not name:
-        ph = phash(Path.cwd().resolve())
-        out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={ph}", "--format", "{{.Names}}"],
-                             capture_output=True, text=True, check=True).stdout.split()
-        if len(out) != 1:
-            sys.exit("name needed; candidates: " + (", ".join(out) or "none running for this project"))
-        name = out[0]
-    os.execvp("docker", ["docker", "exec", "-it", name, "bash"])
+    go(["exec", "-it", pick(a.name), "bash"])
 
 
 def main():
@@ -159,9 +210,14 @@ def main():
     l = s.add_parser("list", help="list openjail containers")
     l.add_argument("-a", "--all", action="store_true")
     l.set_defaults(f=cmd_list)
-    sh = s.add_parser("bash", help="shell in a running container")
-    sh.add_argument("name", nargs="?")
-    sh.set_defaults(f=cmd_bash)
+    for n, f, h in (("bash", cmd_bash, "shell in a running container"),
+                    ("join", cmd_join, "opencode TUI attached to the running container's service"),
+                    ("stop", cmd_stop, "stop a container")):
+        sp = s.add_parser(n, help=h)
+        sp.add_argument("name", nargs="?")
+        sp.set_defaults(f=f)
+    s.add_parser("serve", help="start this project's container and opencode service").set_defaults(f=cmd_serve)
+    s.add_parser("run", help="serve + join").set_defaults(f=cmd_run)
     argv, rest = sys.argv[1:], []
     if "opencode" in argv:  # everything after it belongs to opencode, --help included
         i = argv.index("opencode")
