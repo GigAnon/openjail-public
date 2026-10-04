@@ -2,7 +2,6 @@
 """openjail: run opencode v2 in a hardened, per-project container."""
 import argparse
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -18,11 +17,6 @@ HERE = Path(__file__).resolve().parent
 IMAGE = "openjail/opencode"
 HOME = "/home/opencode"
 BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
-# Unverified guesses, tried in order; `explore.sh discover` shows which one works.
-VERSION_SOURCES = [
-    ("npm", "https://registry.npmjs.org/opencode-ai/latest", lambda t: json.loads(t)["version"]),
-    ("installer", "https://opencode.ai/v2/install", lambda t: re.search(r"\b(2\.\d+\.\d+)\b", t).group(1)),
-]
 DRY = False
 
 
@@ -34,24 +28,14 @@ def docker(*a, **kw):
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=60) as r:
+    # the file host answers 403 to urllib's default user agent
+    req = urllib.request.Request(url, headers={"User-Agent": "openjail/0.1"})
+    with urllib.request.urlopen(req, timeout=60) as r:
         return r.read()
 
 
-def discover_latest():
-    for name, url, parse in VERSION_SOURCES:
-        try:
-            v = parse(fetch(url).decode())
-            if v.startswith("2."):
-                return v
-            print(f"[{name}] gave {v!r}, not a 2.x version", file=sys.stderr)
-        except Exception as e:
-            print(f"[{name}] failed: {e}", file=sys.stderr)
-    sys.exit("cannot discover the latest version; pass --version X.Y.Z")
-
-
 def cmd_build(a):
-    v = a.version or discover_latest()
+    v = a.version
     print(f"opencode {v}")
     with tempfile.TemporaryDirectory() as ctx:
         ctx = Path(ctx)
@@ -161,7 +145,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     s = p.add_subparsers(dest="cmd", required=True)
     b = s.add_parser("build", help="fetch opencode, build the image")
-    b.add_argument("--version")
+    b.add_argument("--version", required=True, metavar="X.Y.Z")
     b.set_defaults(f=cmd_build)
     o = s.add_parser("opencode", help="run opencode here; options after it go to opencode")
     o.set_defaults(f=cmd_opencode)

@@ -12,6 +12,8 @@ discover() {
   echo "== npm dist-tags"; curl -sS -m 20 https://registry.npmjs.org/-/package/opencode-ai/dist-tags; echo
   echo "== installer: version-ish lines"
   curl -fsSL -m 20 https://opencode.ai/v2/install | grep -nEi 'version|files/bin|sha|checksum' | head -40
+  echo "== installer: version resolution (lines 160-215)"
+  curl -fsSL -m 20 https://opencode.ai/v2/install | sed -n '160,215p'
   echo "== binary reachable (2.0.6)"
   curl -sSI -m 20 https://opencode.ai/files/bin/2.0.6/opencode-linux-x64.tar.gz | head -5
 }
