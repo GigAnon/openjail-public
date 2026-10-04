@@ -13,6 +13,7 @@ openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # opencode service restart only: agents/skills edits, container kept
+openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail list [-a]
 openjail bash|stop [container]
 ```
@@ -74,7 +75,7 @@ repository). Env values are visible to the agent inside the container: no secret
 
 ## Not in this slice
 
-User-level config file (privileged per-project settings), `export`/`import`, `gc`.
+User-level config file (privileged per-project settings), `export`/`import`. `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
 
 ## Unverified
 

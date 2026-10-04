@@ -322,6 +322,20 @@ def cmd_restart(a):
     docker("exec", pick(a.name), "opencode", "service", "restart", check=True)
 
 
+def cmd_gc(a):
+    """Delete files older than --days from this project's /tmp volume; drop superseded project image tags."""
+    docker("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
+           "-v", f"openjail-tmp-{PRJ.hash}:/tmp", a.image, "find", "/tmp", "-xdev", "-mindepth", "1",
+           "-mtime", f"+{a.days}", "-delete", check=True)
+    if DRY:
+        return
+    tags = subprocess.run(["docker", "image", "ls", f"openjail-proj-{PRJ.hash}", "--format", "{{.Repository}}:{{.Tag}}"],
+                          capture_output=True, text=True, check=True).stdout.split()  # newest first
+    for t in tags[1:]:
+        r = subprocess.run(["docker", "rmi", t], capture_output=True, text=True)
+        print(("removed " if r.returncode == 0 else "in use, kept ") + t)
+
+
 def cmd_bash(a):
     go(["exec", "-it", "-w", PRJ.workdir, pick(a.name), "bash"])
 
@@ -367,6 +381,8 @@ def main():
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
     add("reload-opencode", cmd_restart, "restart the opencode service in the container (agents/skills edits); keeps the container").add_argument("name", nargs="?")
+    add("gc", cmd_gc, "clean this project's /tmp volume and old project image tags").add_argument(
+        "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
