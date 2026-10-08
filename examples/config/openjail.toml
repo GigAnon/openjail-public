@@ -3,6 +3,12 @@ gpu = "amd"
 config_dir = "~/.config/opencode"        # host opencode config root (default); relative = under config/
 
 [env]
+PYTHONUNBUFFERED = "1"
+GIT_CONFIG_COUNT = "2"                   # git identity: user.name / user.email
+GIT_CONFIG_KEY_0 = "user.name"
+GIT_CONFIG_VALUE_0 = "Your Name"
+GIT_CONFIG_KEY_1 = "user.email"
+GIT_CONFIG_VALUE_1 = "you@example.com"
 HIP_VISIBLE_DEVICES = "1"                # HOME and USER are managed by openjail
 OLLAMA_HOST = "http://host.docker.internal:11434"
 

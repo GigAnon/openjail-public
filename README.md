@@ -94,8 +94,14 @@ directory, that directory itself is the workspace and only command-line flags ap
 ```toml
 gpu = "amd"
 config_dir = "~/.config/opencode"      # host opencode config root (default); relative = under config/
-[env]
+[env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
+PYTHONUNBUFFERED = "1"                 # `openjail init` writes this, plus the git identity below
+GIT_CONFIG_COUNT = "2"                 # git reads user.name / user.email from these (filled from the host's git config)
+GIT_CONFIG_KEY_0 = "user.name"
+GIT_CONFIG_VALUE_0 = "Your Name"
+GIT_CONFIG_KEY_1 = "user.email"
+GIT_CONFIG_VALUE_1 = "you@example.com"
 [[mounts]]
 src = "~/models"
 dst = "/models"                        # read-only unless rw = true

@@ -78,12 +78,29 @@ def phash(p):
 TEMPLATE = """# openjail project config. This directory is never mounted into the container.
 # gpu = "amd"
 # config_dir = "~/.config/opencode"   # host opencode config root (this is the default)
-# [env]
+[env]
+PYTHONUNBUFFERED = "1"
+# git identity (sets user.name / user.email in the container; filled from the host's git config by init)
+GIT_CONFIG_COUNT = "2"
+GIT_CONFIG_KEY_0 = "user.name"
+GIT_CONFIG_VALUE_0 = "{name}"
+GIT_CONFIG_KEY_1 = "user.email"
+GIT_CONFIG_VALUE_1 = "{email}"
 # HIP_VISIBLE_DEVICES = "1"
 # [[mounts]]
 # src = "~/models"
 # dst = "/models"                      # read-only unless rw = true
 """
+
+
+def template():
+    def git(k):
+        try:
+            r = subprocess.run(["git", "config", "--get", k], capture_output=True, text=True)
+        except OSError:
+            return ""
+        return json.dumps(r.stdout.strip())[1:-1] if r.returncode == 0 else ""
+    return TEMPLATE.format(name=git("user.name") or "Your Name", email=git("user.email") or "you@example.com")
 
 
 class Project:
@@ -475,7 +492,7 @@ def cmd_init(a):
     (root / "workspace").mkdir(exist_ok=True)
     toml = root / "config" / "openjail.toml"
     if not toml.exists():
-        toml.write_text(TEMPLATE)
+        toml.write_text(template())
     print(f"jail dir: {root}\n  config/openjail.toml  (never mounted)\n  workspace/            (mounted at /workspace)")
 
 
