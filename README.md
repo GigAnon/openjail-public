@@ -51,6 +51,7 @@ openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
+openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # docker load (+ re-tag the project image for this jail dir)

@@ -353,6 +353,13 @@ def cmd_restart(a):
     docker("exec", pick(a.name), "opencode", "reload", check=True)
 
 
+def cmd_logs(a):
+    """opencode's service log (the container's own docker log is empty: the service runs in the background)."""
+    tty = ["-t"] if a.follow and sys.stdout.isatty() else []  # a tty makes Ctrl-C stop tail in the container too
+    docker("exec", *tty, pick(a.name), "tail", "-n", str(a.lines), *(["-f"] if a.follow else []),
+           f"{HOME}/.local/share/opencode/log/opencode.log")
+
+
 def cmd_gc(a):
     """Delete files older than --days from this project's /tmp volume; drop superseded project image tags."""
     docker("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
@@ -527,6 +534,10 @@ def main():
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
     add("reload-opencode", cmd_restart, "opencode reload in the container (config, agents, skills edits); keeps the container").add_argument("name", nargs="?")
+    lp = add("logs", cmd_logs, "opencode service log (last lines; -f to follow)")
+    lp.add_argument("name", nargs="?")
+    lp.add_argument("-f", "--follow", action="store_true")
+    lp.add_argument("-n", "--lines", type=int, default=100)
     add("gc", cmd_gc, "clean this project's /tmp volume and old project image tags").add_argument(
         "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
