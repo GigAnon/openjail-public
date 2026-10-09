@@ -62,7 +62,8 @@ def cmd_build(a):
             (ctx / "opencode").write_bytes(t.extractfile(m).read())
         tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
-        docker("build", "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
+        docker("build", *(["--build-arg", "PLUGINS=" + " ".join(a.plugin)] if a.plugin is not None else []),
+               "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
                "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
     docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
 
@@ -302,6 +303,13 @@ def pick(name):
     return running[0]
 
 
+# The image keeps baked plugins in /opt/openjail/seed (same layout as $HOME): the npm cache is copied into
+# the home volume when missing, the config entry (opencode.json) only once per volume, so it can be edited out.
+SEED = ('S=/opt/openjail/seed; M=$HOME/.local/state/openjail-seeded; if [ -d $S ]; then '
+        'mkdir -p $HOME/.cache $HOME/.config $HOME/.local/state; cp -a --update=none $S/.cache/. $HOME/.cache/; '
+        '[ -e $M ] || { cp -a --update=none $S/.config/. $HOME/.config/ && touch $M; }; fi; ')
+
+
 def cmd_opencode(a):
     running = project_containers()
     if running:  # one container per project: its state (sessions, service.json) is shared
@@ -309,7 +317,7 @@ def cmd_opencode(a):
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
         check_fingerprint(a, running[0])
         return exec_opencode(running[0], a.rest)
-    go([*run_args(a, "tui"), a.image, "opencode", *a.rest])
+    go([*run_args(a, "tui"), a.image, "sh", "-c", SEED + 'exec opencode "$@"', "opencode", *a.rest])
 
 
 def start_server(a):
@@ -321,6 +329,7 @@ def start_server(a):
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
     docker(*args, a.image, "sleep", "infinity", check=True, stdout=subprocess.DEVNULL)
+    docker("exec", name, "sh", "-c", SEED + "true")
     docker("exec", name, "opencode", "service", "start", check=True)
     return name
 
@@ -358,6 +367,26 @@ def cmd_logs(a):
     tty = ["-t"] if a.follow and sys.stdout.isatty() else []  # a tty makes Ctrl-C stop tail in the container too
     docker("exec", *tty, pick(a.name), "tail", "-n", str(a.lines), *(["-f"] if a.follow else []),
            f"{HOME}/.local/share/opencode/log/opencode.log")
+
+
+STAGE = "/tmp/openjail-stage"
+
+
+def cmd_plugin(a):
+    """`opencode plugin add` against a scratch config (the real one is mounted read-only); prints what to merge."""
+    name = pick(None)
+    docker("exec", name, "rm", "-rf", STAGE, check=True)
+    for spec in a.specs:  # installs into the project's cache, so a later start needs no download
+        docker("exec", "-e", f"XDG_CONFIG_HOME={STAGE}", name, "opencode", "plugin", "add", spec, check=True)
+    if DRY:
+        return
+    r = docker("exec", name, "cat", f"{STAGE}/opencode/opencode.json", capture_output=True, text=True)
+    try:
+        plugins = json.loads(r.stdout)["plugins"]
+    except (ValueError, KeyError):
+        sys.exit(f"no plugin entry found in {STAGE}/opencode/opencode.json")
+    print('\nAdd to the opencode config in your config dir (opencode.jsonc):\n  "plugins": ' + json.dumps(plugins)
+          + "\nThen: openjail reload-opencode. To ship them in the image (offline): openjail build --plugin SPEC")
 
 
 def cmd_gc(a):
@@ -523,8 +552,10 @@ def main():
         sp.set_defaults(f=f, needs_project=project)
         return sp
 
-    add("build", cmd_build, "fetch opencode, build the image", project=False).add_argument(
-        "--version", metavar="X.Y.Z", help="default: latest")
+    bp = add("build", cmd_build, "fetch opencode, build the image", project=False)
+    bp.add_argument("--version", metavar="X.Y.Z", help="default: latest")
+    bp.add_argument("--plugin", action="append", metavar="SPEC",
+                    help="plugin baked into the image (repeatable; replaces the Dockerfile default; --plugin '' = none)")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
     add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
     add("serve", cmd_serve, "start this project's container and opencode service")
@@ -534,6 +565,9 @@ def main():
     add("bash", cmd_bash, "shell in a running container").add_argument("name", nargs="?")
     add("reload", cmd_reload, "stop this project's container and serve again with the current config")
     add("reload-opencode", cmd_restart, "opencode reload in the container (config, agents, skills edits); keeps the container").add_argument("name", nargs="?")
+    pp = add("plugin", cmd_plugin, "plugin add SPEC...: install into the container's cache, print the config entry")
+    pp.add_argument("action", choices=["add"])
+    pp.add_argument("specs", nargs="+", metavar="SPEC")
     lp = add("logs", cmd_logs, "opencode service log (last lines; -f to follow)")
     lp.add_argument("name", nargs="?")
     lp.add_argument("-f", "--follow", action="store_true")

@@ -42,7 +42,8 @@ to rebuild the image, which needs the network.
 ## Commands
 
 ```
-./openjail build [--version X.Y.Z]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
+./openjail build [--version X.Y.Z] [--plugin SPEC]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
+#   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
 openjail [opts] opencode [opencode args]
@@ -51,6 +52,7 @@ openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
+openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -61,6 +63,17 @@ openjail bash|stop [container]
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
+
+## Plugins
+
+The config dir is mounted read-only, so `opencode plugin add` cannot edit your `opencode.jsonc`. Instead:
+
+- **Baked (offline-ready):** `openjail build` installs `opencode-cockpit` into the image (`--plugin SPEC` to change the set).
+  `serve`/`run` copy the baked npm cache into the project's home volume when missing, and, once per volume, an
+  `opencode.json` in the writable config folder that enables them. Edit or delete that file in the container to disable
+  (it is not restored). Nothing is downloaded at start; the bundle (`export`) carries them.
+- **Ad hoc:** `openjail plugin add SPEC` installs into the running container's cache (needs network) and prints the
+  `"plugins": [...]` line to merge into your `opencode.jsonc`, then `openjail reload-opencode`.
 
 ## What it does
 

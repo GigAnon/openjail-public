@@ -13,6 +13,16 @@ RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
 
 COPY --chmod=755 opencode /usr/local/bin/opencode
 
+# Baked plugins (offline-ready): `plugin add` into a throwaway HOME, keep its config entry and npm cache.
+# openjail copies /opt/openjail/seed into the home volume at start. Build with --plugin SPEC to change the set.
+ARG PLUGINS="opencode-cockpit@0.11.0"
+RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HOME/.config/opencode" \
+    /opt/openjail/seed/.cache/opencode /opt/openjail/seed/.config; \
+    for p in $PLUGINS; do opencode plugin add "$p"; done; \
+    cp -a "$HOME/.cache/opencode/npm" /opt/openjail/seed/.cache/opencode/; \
+    cp -a "$HOME/.config/opencode" /opt/openjail/seed/.config/; \
+    chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
+
 ENV HOME=/home/opencode
 WORKDIR /workspace
 CMD ["bash"]
