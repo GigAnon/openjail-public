@@ -72,6 +72,8 @@ The config dir is mounted read-only, so `opencode plugin add` cannot edit your `
   `serve`/`run` copy the baked npm cache into the project's home volume when missing, and, once per volume, an
   `opencode.json` in the writable config folder that enables them. Edit or delete that file in the container to disable
   (it is not restored). Nothing is downloaded at start; the bundle (`export`) carries them.
+  Cockpit's "run subagents in the background" guidance is off by default
+  (`~/.config/opencode-cockpit/config.json`, seeded the same way, once per volume).
 - **Ad hoc:** `openjail plugin add SPEC` installs into the running container's cache (needs network) and prints the
   `"plugins": [...]` line to merge into your `opencode.jsonc`, then `openjail reload-opencode`.
 
