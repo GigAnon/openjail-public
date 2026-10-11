@@ -53,6 +53,7 @@ openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
+openjail web [name]            # browser UI: prints a one-time login link on the container's IP (Linux hosts)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -76,6 +77,13 @@ The config dir is mounted read-only, so `opencode plugin add` cannot edit your `
   (`~/.config/opencode-cockpit/config.json`, seeded the same way, once per volume).
 - **Ad hoc:** `openjail plugin add SPEC` installs into the running container's cache (needs network) and prints the
   `"plugins": [...]` line to merge into your `opencode.jsonc`, then `openjail reload-opencode`.
+
+## Browser UI
+
+`openjail web` prints a one-time login link (5 minutes) for opencode's web UI, served on the container's Docker bridge
+IP, so no port is published. The first call per project sets the service hostname to `0.0.0.0` (kept on the home volume)
+and restarts the service. While it is set, any local process or container on the bridge can reach the login page; the
+link's token is what protects it. Undo: `openjail exec opencode service set hostname 127.0.0.1`.
 
 ## What it does
 

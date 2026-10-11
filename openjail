@@ -389,6 +389,37 @@ def cmd_plugin(a):
           + "\nThen: openjail reload-opencode. To ship them in the image (offline): openjail build --plugin SPEC")
 
 
+IPFMT = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+
+
+def cmd_web(a):
+    """Web UI: the service listens on the container's bridge IP; print a one-time login link for it."""
+    name = pick(a.name)
+    if DRY:
+        docker("exec", name, "opencode", "service", "status")
+        docker("exec", name, "opencode", "pair")
+        return docker("inspect", "-f", IPFMT, name)
+
+    def oc(*args):
+        r = docker("exec", name, "opencode", *args, capture_output=True, text=True)
+        return r.stdout + r.stderr
+    if "0.0.0.0" not in oc("service", "status"):  # persists on the home volume, so this happens once per project
+        print("service listens on loopback only: setting hostname 0.0.0.0 and restarting it "
+              "(a running agent is interrupted)", file=sys.stderr)
+        docker("exec", name, "opencode", "service", "set", "hostname", "0.0.0.0", check=True)
+        docker("exec", name, "opencode", "service", "restart", check=True)
+    ip = docker("inspect", "-f", IPFMT, name, capture_output=True, text=True).stdout.strip()
+    for _ in range(10):  # right after a restart the service may not answer yet
+        out = oc("pair")
+        m = re.search(r"http://\S+/auth/connect/\S+", out)
+        if m:
+            break
+        time.sleep(1)
+    if not ip or not m:
+        sys.exit(f"could not build the link (ip={ip or '?'}); pair said:\n{out}")
+    print(re.sub(r"^http://[^/:]+", f"http://{ip}", m.group(0)) + "\n(single use, expires in 5 minutes)")
+
+
 def cmd_gc(a):
     """Delete files older than --days from this project's /tmp volume; drop superseded project image tags."""
     docker("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
@@ -568,6 +599,8 @@ def main():
     pp = add("plugin", cmd_plugin, "plugin add SPEC...: install into the container's cache, print the config entry")
     pp.add_argument("action", choices=["add"])
     pp.add_argument("specs", nargs="+", metavar="SPEC")
+    add("web", cmd_web, "browser UI: print a one-time login link on the container's IP (needs no port publishing)"
+        ).add_argument("name", nargs="?")
     lp = add("logs", cmd_logs, "opencode service log (last lines; -f to follow)")
     lp.add_argument("name", nargs="?")
     lp.add_argument("-f", "--follow", action="store_true")
