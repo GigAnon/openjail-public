@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """openjail: run opencode v2 in a hardened, per-project container."""
 import argparse
+import base64
 import gzip
 import hashlib
 import io
@@ -79,6 +80,7 @@ def phash(p):
 TEMPLATE = """# openjail project config. This directory is never mounted into the container.
 # gpu = "amd"
 # config_dir = "~/.config/opencode"   # host opencode config root (this is the default)
+# web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
 [env]
 PYTHONUNBUFFERED = "1"
 # git identity (filled from the host's git config by init)
@@ -392,24 +394,49 @@ def cmd_plugin(a):
 IPFMT = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
 
 
+def web_accepts(ip, port, pw):
+    """True when the service answers 200 to basic auth opencode:<pw> (the check needs no restart)."""
+    cred = base64.b64encode(f"opencode:{pw}".encode()).decode()
+    req = urllib.request.Request(f"http://{ip}:{port}/api/event", headers={"Authorization": f"Basic {cred}"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:  # an event stream: only the status line is read
+            return r.status == 200
+    except OSError:
+        return False
+
+
 def cmd_web(a):
-    """Web UI: the service listens on the container's bridge IP; print a one-time login link for it."""
+    """Web UI on the container's bridge IP: a fixed login if web_password is set, else a one-time link."""
     name = pick(a.name)
+    pw = PRJ.cfg.get("web_password")
     if DRY:
-        docker("exec", name, "opencode", "service", "status")
-        docker("exec", name, "opencode", "pair")
+        for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0"),
+                  *((("service", "set", "password", pw),) if pw else ()), ("pair",)):
+            docker("exec", name, "opencode", *c)
         return docker("inspect", "-f", IPFMT, name)
 
     def oc(*args):
         r = docker("exec", name, "opencode", *args, capture_output=True, text=True)
         return r.stdout + r.stderr
-    if "0.0.0.0" not in oc("service", "status"):  # persists on the home volume, so this happens once per project
-        print("service listens on loopback only: setting hostname 0.0.0.0 and restarting it "
-              "(a running agent is interrupted)", file=sys.stderr)
-        docker("exec", name, "opencode", "service", "set", "hostname", "0.0.0.0", check=True)
-        docker("exec", name, "opencode", "service", "restart", check=True)
+    status = oc("service", "status")
     ip = docker("inspect", "-f", IPFMT, name, capture_output=True, text=True).stdout.strip()
-    for _ in range(10):  # right after a restart the service may not answer yet
+    port = (re.search(r"0\.0\.0\.0:(\d+)", status) or re.search(r":(\d{4,5})\b", status) or [None, "49374"])[1]
+    todo = [("hostname", "0.0.0.0")] if "0.0.0.0" not in status else []
+    if pw and (todo or not web_accepts(ip, port, pw)):
+        todo.append(("password", pw))
+    if todo:  # both settings persist on the home volume, so this happens once per project
+        print(f"setting service {' and '.join(k for k, _ in todo)} and restarting it (a running agent is interrupted)",
+              file=sys.stderr)
+        for k, v in todo:
+            docker("exec", name, "opencode", "service", "set", k, v, check=True, stdout=subprocess.DEVNULL)
+        docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
+    if pw:
+        for _ in range(10):  # right after a restart the service may not answer yet
+            if web_accepts(ip, port, pw):
+                return print(f"http://{ip}:{port}/\nlogin: opencode / {pw}")
+            time.sleep(1)
+        sys.exit(f"service at {ip}:{port} does not accept web_password; see: openjail logs")
+    for _ in range(10):
         out = oc("pair")
         m = re.search(r"http://\S+/auth/connect/\S+", out)
         if m:

@@ -53,7 +53,7 @@ openjail run                 # serve + join
 openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
-openjail web [name]            # browser UI: prints a one-time login link on the container's IP (Linux hosts)
+openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -80,10 +80,13 @@ The config dir is mounted read-only, so `opencode plugin add` cannot edit your `
 
 ## Browser UI
 
-`openjail web` prints a one-time login link (5 minutes) for opencode's web UI, served on the container's Docker bridge
-IP, so no port is published. The first call per project sets the service hostname to `0.0.0.0` (kept on the home volume)
-and restarts the service. While it is set, any local process or container on the bridge can reach the login page; the
-link's token is what protects it. Undo: `openjail exec opencode service set hostname 127.0.0.1`.
+`openjail web` serves opencode's web UI on the container's Docker bridge IP (no port is published; Linux hosts).
+By default it prints a one-time login link (5 minutes). With `web_password = "..."` in `openjail.toml` it prints the
+plain URL and the login (user `opencode`) instead, so the browser can remember it; the container IP changes whenever the
+container is recreated. The first call per project sets the service hostname to `0.0.0.0` (and the password), kept on
+the home volume, and restarts the service once (a running agent is interrupted). While it is set, any local process or
+container on the bridge can reach the service: the token or password is what protects it, and the agent can read it.
+Undo: `openjail exec opencode service set hostname 127.0.0.1`.
 
 ## What it does
 

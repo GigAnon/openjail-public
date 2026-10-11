@@ -2,6 +2,8 @@
 gpu = "amd"
 config_dir = "~/.config/opencode"        # host opencode config root (default); relative = under config/
 
+web_password = "choose-one"              # `openjail web`: fixed login (user opencode); omit for one-time links
+
 [env]
 PYTHONUNBUFFERED = "1"
 GIT_AUTHOR_NAME = "Your Name"            # git identity
