@@ -45,6 +45,7 @@ to rebuild the image, which needs the network.
 
 ```
 ./openjail build [--version X.Y.Z] [--plugin SPEC]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
+#   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
@@ -56,6 +57,7 @@ openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
+openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -89,6 +91,23 @@ container is recreated. The first call per project sets the service hostname to 
 the home volume, and restarts the service once (a running agent is interrupted). While it is set, any local process or
 container on the bridge can reach the service: the token or password is what protects it, and the agent can read it.
 Undo: `openjail exec opencode service set hostname 127.0.0.1`.
+
+## Claude Code (experimental)
+
+`openjail build --claude` puts Claude Code (native binary from Anthropic's signed apt repo, no node) into the same
+image as opencode. `--claude` then picks it for a command: `openjail --claude run` (or `openjail claude [ARGS]`)
+starts a sleeping container and execs `claude` in it; `serve`, `join`, `exec`, `bash`, `stop`, `reload` work the same.
+Claude containers are separate from opencode ones (own name prefix and home volume `openjail-claude-home-<hash>`;
+`/tmp` is shared), so both can run for one project.
+
+- Config: only `settings.json`, `CLAUDE.md`, `agents/`, `skills/`, `commands/`, `output-styles/` from the host's
+  `~/.claude` (or `claude_config_dir` in the toml) are mounted, read-only. Credentials, history and sessions stay in
+  the volume: log in once inside with `/login` (paste the code back), or set `CLAUDE_CODE_OAUTH_TOKEN` (from
+  `claude setup-token`) in `[env]`, where the agent can read it.
+- The image bakes `/etc/claude-code/managed-settings.json`: Remote Control off, no self-update. The agent cannot change
+  it (read-only rootfs) and a cloned repo cannot override it. Rebuild the image to update Claude Code.
+- opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
+  Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
 
 ## What it does
 

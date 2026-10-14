@@ -7,6 +7,27 @@ RUN apt-get update \
     && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 
+# Optional Claude Code (`openjail build --claude`), from Anthropic's signed apt repo (native binary, no node/npm).
+# The managed settings have the highest precedence; the agent cannot edit them (read-only rootfs) and a cloned
+# repo cannot override them: Remote Control off, no self-update (updates come from rebuilding the image).
+ARG CLAUDE=
+ARG CLAUDE_CHANNEL=stable
+ARG CLAUDE_VERSION=
+RUN set -e; [ -n "$CLAUDE" ] || exit 0; \
+    apt-get update; apt-get install -y --no-install-recommends gnupg; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \
+    fpr="$(gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc | awk -F: '/^fpr:/ {print $10; exit}')"; \
+    [ "$fpr" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ] || { echo "unexpected Claude Code key: $fpr" >&2; exit 1; }; \
+    echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/$CLAUDE_CHANNEL $CLAUDE_CHANNEL main" \
+        > /etc/apt/sources.list.d/claude-code.list; \
+    apt-get update; apt-get install -y --no-install-recommends "claude-code${CLAUDE_VERSION:+=$CLAUDE_VERSION}"; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /etc/claude-code; \
+    printf '{\n  "disableRemoteControl": true,\n  "env": { "DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1" }\n}\n' \
+        > /etc/claude-code/managed-settings.json; \
+    claude --version
+
 # The image is user-agnostic: openjail runs it with --user <host uid:gid>.
 # A 0777 home lets any uid write into a freshly created named volume.
 RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
@@ -27,6 +48,6 @@ RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HO
       printf '{\n  "subagents": {\n    "guidance": false\n  }\n}\n' > /opt/openjail/seed/.config/opencode-cockpit/config.json;; esac; \
     chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
 
-ENV HOME=/home/opencode
+ENV HOME=/home/opencode DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1
 WORKDIR /workspace
 CMD ["bash"]

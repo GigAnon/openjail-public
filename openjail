@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""openjail: run opencode v2 in a hardened, per-project container."""
+"""openjail: run opencode v2 (or Claude Code, with --claude) in a hardened, per-project container."""
 import argparse
 import base64
 import gzip
@@ -27,6 +27,10 @@ BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
 DRY = False
 PRJ = None
 RESERVED_ENV = {"HOME", "USER"}
+TOOL = "opencode"  # or "claude" (--claude): which agent the container runs
+# Host ~/.claude entries mounted read-only into the container; credentials, history and sessions stay in the volume.
+CLAUDE_ENTRIES = ("settings.json", "CLAUDE.md", "agents", "skills", "commands", "output-styles")
+OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export"}
 
 
 def docker(*a, **kw):
@@ -63,10 +67,16 @@ def cmd_build(a):
             (ctx / "opencode").write_bytes(t.extractfile(m).read())
         tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
+        claude = TOOL == "claude" or a.with_claude
         docker("build", *(["--build-arg", "PLUGINS=" + " ".join(a.plugin)] if a.plugin is not None else []),
+               *(["--build-arg", "CLAUDE=1", "--build-arg", f"CLAUDE_CHANNEL={a.claude_channel}",
+                  "--label", "openjail.claude=1"] if claude else []),
+               *(["--build-arg", f"CLAUDE_VERSION={a.claude_version}"] if claude and a.claude_version else []),
                "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
                "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
     docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
+    if claude:
+        docker("run", "--rm", f"{IMAGE}:{v}", "claude", "--version")
 
 
 def slug(p):
@@ -81,6 +91,7 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 # gpu = "amd"
 # config_dir = "~/.config/opencode"   # host opencode config root (this is the default)
 # web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
+# claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 [env]
 PYTHONUNBUFFERED = "1"
 # git identity (filled from the host's git config by init)
@@ -151,11 +162,32 @@ def config_root(a):
     return root
 
 
-def config_mounts(a):
+def claude_root(a):
+    explicit = a.config_dir or os.environ.get("OPENJAIL_CLAUDE_CONFIG_DIR") or PRJ.cfg.get("claude_config_dir")
+    root = Path(explicit or "~/.claude").expanduser()
+    if not root.is_absolute() and PRJ.jail:
+        root = PRJ.jail / "config" / root
+    root = root.resolve()
+    if not root.is_dir():
+        if explicit:
+            sys.exit(f"claude config dir not found: {root}")
+        return None
+    return root
+
+
+def config_entries(a):
+    """(host path, container path) of each read-only config mount for the active tool."""
+    if TOOL == "claude":
+        root = claude_root(a)
+        return [(root / n, f"{HOME}/.claude/{n}") for n in CLAUDE_ENTRIES if root and (root / n).exists()]
     root = config_root(a)
+    return [(e, f"{HOME}/.config/opencode/{e.name}") for e in sorted(root.iterdir())] if root else []
+
+
+def config_mounts(a):
     out = []
-    for e in sorted(root.iterdir()) if root else []:  # each entry ro; the rest of ~/.config/opencode stays writable
-        out += ["-v", f"{e.resolve()}:{HOME}/.config/opencode/{e.name}:ro"]
+    for src, dst in config_entries(a):  # each entry ro; the rest of the config folder stays writable
+        out += ["-v", f"{src.resolve()}:{dst}:ro"]
     return out
 
 
@@ -227,8 +259,7 @@ def fingerprint(a):
     the contents of its top-level files; directories are mounted live, so their contents are not hashed)."""
     toml = PRJ.jail / "config" / "openjail.toml" if PRJ.jail else None
     h = hashlib.sha1(f"{PRJ.workspace}\0{toml.read_text() if toml else ''}".encode())
-    root = config_root(a)
-    for e in sorted(root.iterdir()) if root else []:
+    for e, _ in config_entries(a):
         if e.name.startswith("."):  # installer manifests, .gitignore: not config
             continue
         h.update(e.name.encode())
@@ -249,29 +280,42 @@ def check_fingerprint(a, name):
 
 
 def project_containers():
+    """This project's running containers for the active tool (containers without a tool label are opencode ones)."""
     if DRY:
         return []
-    out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={PRJ.hash}", "--format", "{{.Names}}"],
+    out = subprocess.run(["docker", "ps", "--filter", f"label=openjail.project={PRJ.hash}",
+                          "--format", '{{.Names}} {{.Label "openjail.tool"}}'],
                          capture_output=True, text=True, check=True).stdout
-    return out.split()
+    return [l.split()[0] for l in out.splitlines() if l.strip() and (l.split()[1:] or ["opencode"])[0] == TOOL]
 
 
 def run_args(a, role, detach=False):
-    name = f"openjail-{PRJ.name}-{secrets.token_hex(2)}"
-    home_vol, tmp_vol = f"openjail-home-{PRJ.hash}", f"openjail-tmp-{PRJ.hash}"
+    # Claude Code containers get their own name prefix and home volume: their mount stubs and state never meet
+    # the opencode ones (both kinds may run at once for the same project). /tmp is shared.
+    pre = "openjail-claude" if TOOL == "claude" else "openjail"
+    name = f"{pre}-{PRJ.name}-{secrets.token_hex(2)}"
+    home_vol, tmp_vol = f"{pre}-home-{PRJ.hash}", f"openjail-tmp-{PRJ.hash}"
     uid = f"{os.getuid()}:{os.getgid()}"
     # validate everything that can fail before touching docker
     mounts = identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + extra_mounts()
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     a.image = image_for(a)
+    if TOOL == "claude" and not DRY and subprocess.run(
+            ["docker", "image", "inspect", "-f", '{{index .Config.Labels "openjail.claude"}}', a.image],
+            capture_output=True, text=True).stdout.strip() != "1":
+        sys.exit(f"{a.image} has no Claude Code: rebuild with `openjail build --claude`")
     # Make the nested mountpoints below $HOME user-owned, and drop the empty stubs that earlier
-    # read-only config mounts left behind (only safe while no container of this project runs).
-    docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "sh", "-c",
-           "mkdir -p ~/.config/opencode ~/.local/share ~/.local/state ~/.cache && "
-           "find ~/.config/opencode -mindepth 1 -maxdepth 1 -empty -delete", check=True)
+    # read-only config mounts left behind (only safe while no container of this project and tool runs).
+    if TOOL == "claude":
+        prep = ("mkdir -p ~/.claude ~/.local/share ~/.local/state ~/.cache && find ~/.claude -mindepth 1 -maxdepth 1 "
+                "-empty \\( " + " -o ".join(f"-name {n}" for n in CLAUDE_ENTRIES) + " \\) -delete")
+    else:
+        prep = ("mkdir -p ~/.config/opencode ~/.local/share ~/.local/state ~/.cache && "
+                "find ~/.config/opencode -mindepth 1 -maxdepth 1 -empty -delete")
+    docker("run", "--rm", "--user", uid, "-v", f"{home_vol}:{HOME}", a.image, "sh", "-c", prep, check=True)
     r = ["run", "--rm", "--init", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
-         "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}",
+         "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tool={TOOL}",
          "--label", f"openjail.fp={fingerprint(a)}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true",
@@ -291,7 +335,8 @@ def go(args):
 
 
 def exec_opencode(name, rest):
-    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, "opencode", *rest])
+    """The active tool's interactive UI in a running container (opencode TUI or Claude Code)."""
+    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, TOOL, *rest])
 
 
 def pick(name):
@@ -331,9 +376,17 @@ def start_server(a):
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
     docker(*args, a.image, "sleep", "infinity", check=True, stdout=subprocess.DEVNULL)
+    if TOOL == "claude":  # no background service: each `join`/`run`/`claude` execs a new Claude Code session
+        print(name)
+        return name
     docker("exec", name, "sh", "-c", SEED + "true")
     docker("exec", name, "opencode", "service", "start", check=True)
     return name
+
+
+def cmd_claude(a):
+    """Claude Code in this project's container (started if needed); arguments after `claude` go to it."""
+    exec_opencode(start_server(a), a.rest)
 
 
 def cmd_serve(a):
@@ -609,7 +662,7 @@ def cmd_init(a):
 
 def cmd_list(a):
     docker("ps", *(["-a"] if a.all else []), "--filter", "label=openjail=1", "--format",
-           'table {{.Names}}\t{{.Label "openjail.role"}}\t{{.Label "openjail.path"}}\t{{.Status}}')
+           'table {{.Names}}\t{{.Label "openjail.tool"}}\t{{.Label "openjail.role"}}\t{{.Label "openjail.path"}}\t{{.Status}}')
 
 
 def main():
@@ -620,6 +673,8 @@ def main():
     p.add_argument("--gpu", help="amd (overrides the toml)")
     p.add_argument("-e", "--env", action="append", default=[], metavar="K[=V]")
     p.add_argument("--image", default=f"{IMAGE}:latest")
+    p.add_argument("--claude", action="store_true",
+                   help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     s = p.add_subparsers(dest="cmd", required=True)
 
@@ -632,8 +687,12 @@ def main():
     bp.add_argument("--version", metavar="X.Y.Z", help="default: latest")
     bp.add_argument("--plugin", action="append", metavar="SPEC",
                     help="plugin baked into the image (repeatable; replaces the Dockerfile default; --plugin '' = none)")
+    bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")
+    bp.add_argument("--claude-channel", default="stable", choices=["stable", "latest"])
+    bp.add_argument("--claude-version", metavar="X.Y.Z", help="pin the claude-code package (default: newest in channel)")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
     add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
+    add("claude", cmd_claude, "run Claude Code here (implies --claude); options after it go to claude")
     add("serve", cmd_serve, "start this project's container and opencode service")
     add("join", cmd_join, "opencode TUI attached to the running container's service").add_argument("name", nargs="?")
     add("run", cmd_run, "serve + join")
@@ -659,13 +718,18 @@ def main():
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
     argv, rest = sys.argv[1:], []
-    words = [i for i, w in enumerate(argv) if w in ("opencode", "exec")]
+    words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "exec")]
     if words:  # everything after it belongs to opencode (or the command), --help included
         i = words[0]
         argv, rest = argv[: i + 1], argv[i + 1:]
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
+    global TOOL
+    if a.claude or a.cmd == "claude":
+        TOOL = "claude"
+        if a.cmd in OPENCODE_ONLY:
+            sys.exit(f"`{a.cmd}` is opencode-only (not available with --claude)")
     if a.needs_project:
         start = Path(a.project).expanduser() if a.project else Path.cwd()
         if not start.is_dir():
