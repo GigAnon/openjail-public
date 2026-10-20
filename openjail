@@ -68,15 +68,18 @@ def cmd_build(a):
         tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
         claude = TOOL == "claude" or a.with_claude
+        # An explicit --image builds just that tag, leaving openjail/opencode:<ver> and :latest alone (to try a build
+        # next to the image in use); the default tags both.
+        tags = [a.image] if a.image != f"{IMAGE}:latest" else [f"{IMAGE}:{v}", f"{IMAGE}:latest"]
         docker("build", *(["--build-arg", "PLUGINS=" + " ".join(a.plugin)] if a.plugin is not None else []),
                *(["--build-arg", "CLAUDE=1", "--build-arg", f"CLAUDE_CHANNEL={a.claude_channel}",
                   "--label", "openjail.claude=1"] if claude else []),
                *(["--build-arg", f"CLAUDE_VERSION={a.claude_version}"] if claude and a.claude_version else []),
-               "-t", f"{IMAGE}:{v}", "-t", f"{IMAGE}:latest",
+               *(x for t in tags for x in ("-t", t)),
                "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
-    docker("run", "--rm", f"{IMAGE}:{v}", "opencode", "--version")
+    docker("run", "--rm", tags[0], "opencode", "--version")
     if claude:
-        docker("run", "--rm", f"{IMAGE}:{v}", "claude", "--version")
+        docker("run", "--rm", tags[0], "claude", "--version")
 
 
 def slug(p):
@@ -561,7 +564,11 @@ def image_summary(tags):
     plugins = labels.get("openjail.plugins")
     plugins = "unknown (image built before openjail recorded it)" if plugins is None else (plugins.strip() or "none")
     kind = "project image, built from the base image" if tag.startswith("openjail-proj-") else "base image"
-    return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}"
+    claude = ""
+    if labels.get("openjail.claude") == "1":
+        cv = subprocess.run(["docker", "run", "--rm", tag, "claude", "--version"], capture_output=True, text=True)
+        claude = f"; Claude Code {cv.stdout.split()[0] if cv.returncode == 0 and cv.stdout.strip() else 'unknown version'}"
+    return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}{claude}"
 
 
 def cmd_export(a):

@@ -106,6 +106,9 @@ Claude containers are separate from opencode ones (own name prefix and home volu
   `claude setup-token`) in `[env]`, where the agent can read it.
 - The image bakes `/etc/claude-code/managed-settings.json`: Remote Control off, no self-update. The agent cannot change
   it (read-only rootfs) and a cloned repo cannot override it. Rebuild the image to update Claude Code.
+- To try it next to the image in use, build under another tag: `openjail --image openjail/opencode:claude-test build
+  --claude` tags only that image (without `--image`, `build` replaces `openjail/opencode:latest`). Run with the same
+  `--image` in a separate jail dir (`openjail init ~/claude-test`), so no volume is shared with your projects.
 - opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
 
