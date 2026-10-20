@@ -17,6 +17,7 @@ COPY --chmod=755 opencode /usr/local/bin/opencode
 # openjail copies /opt/openjail/seed into the home volume at start. Build with --plugin SPEC to change the set.
 # cockpit's "run subagents in the background" guidance is switched off by default (it misleads the agents).
 ARG PLUGINS="opencode-cockpit@0.11.0"
+LABEL openjail.plugins="$PLUGINS"
 RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HOME/.config/opencode" \
     /opt/openjail/seed/.cache/opencode /opt/openjail/seed/.config; \
     for p in $PLUGINS; do opencode plugin add "$p"; done; \

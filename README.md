@@ -25,6 +25,8 @@ On a machine with internet:
 ```
 
 `export` writes one file, `openjail-bundle.tar`: the `openjail` script, a short README and the image archive.
+The README (and `export`'s output) lists each image with its opencode version and baked plugins: copy that
+line into the release notes when the bundle is published.
 Copy it to the offline machine (Docker and Python 3.11+ needed), then:
 
 ```

@@ -498,6 +498,19 @@ Edit `~/myproject/config/openjail.toml` first: it was copied from the original m
 what it copies) as they are: if they change, openjail rebuilds the image, which needs the network.
 """
 
+def image_summary(tags):
+    """One line per image (its tags together) for the bundle README: opencode version and baked plugins."""
+    tag = tags[0]
+    r = subprocess.run(["docker", "image", "inspect", "-f", "{{json .Config.Labels}}", tag],
+                       capture_output=True, text=True)
+    labels = json.loads(r.stdout or "null") or {}
+    ver = labels.get("org.opencontainers.image.version") or "unknown"
+    plugins = labels.get("openjail.plugins")
+    plugins = "unknown (image built before openjail recorded it)" if plugins is None else (plugins.strip() or "none")
+    kind = "project image, built from the base image" if tag.startswith("openjail-proj-") else "base image"
+    return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}"
+
+
 def cmd_export(a):
     """One tar for an offline host: this script, a short README and the docker image archive."""
     global PRJ
@@ -512,7 +525,12 @@ def cmd_export(a):
         if not PRJ.jail or not (PRJ.jail / "config" / "Dockerfile").is_file():
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
-    print("exporting: " + " ".join(base), file=sys.stderr)
+    by_id = {}
+    for t in base:  # tags of the same image share one line
+        i = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", t], capture_output=True, text=True).stdout
+        by_id.setdefault(i.strip() or t, []).append(t)
+    contents = "\n## Image contents\n\n" + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n"
+    print("exporting:\n" + contents.split("\n\n", 1)[1], file=sys.stderr)
     out_path = Path(a.output).resolve()
     tmp = out_path.with_name(out_path.name + ".images.part")
     try:
@@ -523,7 +541,7 @@ def cmd_export(a):
             sys.exit("docker save failed")
         root = "openjail-bundle"
         with tarfile.open(out_path, "w") as tar:  # plain tar: the image archive inside is already gzipped
-            readme = (OFFLINE_README + (OFFLINE_README_PROJECT if a.with_project else "")).encode()
+            readme = (OFFLINE_README + contents + (OFFLINE_README_PROJECT if a.with_project else "")).encode()
             ti = tarfile.TarInfo(f"{root}/README.md")
             ti.size, ti.mtime, ti.mode = len(readme), int(time.time()), 0o644
             tar.addfile(ti, io.BytesIO(readme))
