@@ -1,6 +1,7 @@
 # claudejail: running Claude Code in an openjail-style container
 
-Outcome of a design discussion (2026-10-04). Status 2026-10-20: a first slice is built and merged into main for v1.1 (`--claude`, see the
+Outcome of a design discussion (2026-10-04). Since 2026-10-21 openjail keeps per-project state in
+directories under `~/.local/share/openjail` instead of Docker volumes; "volume" below means that per-project home. Status 2026-10-20: a first slice is built and merged into main for v1.1 (`--claude`, see the
 README section "Claude Code"); the sketch below is otherwise unchanged. Facts come from Anthropic's
 public docs read that day (links at the end); anything not checked is marked **unverified**.
 

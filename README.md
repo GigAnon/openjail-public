@@ -60,6 +60,7 @@ openjail web [name]            # browser UI on the container's IP: one-time link
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
+openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # docker load (+ re-tag the project image for this jail dir)
 openjail list [-a]
@@ -74,11 +75,11 @@ Global options go before the subcommand: `-C DIR` (default: current directory), 
 The config dir is mounted read-only, so `opencode plugin add` cannot edit your `opencode.jsonc`. Instead:
 
 - **Baked (offline-ready):** `openjail build` installs `opencode-cockpit` into the image (`--plugin SPEC` to change the set).
-  `serve`/`run` copy the baked npm cache into the project's home volume when missing, and, once per volume, an
+  `serve`/`run` copy the baked npm cache into the project's home when missing, and, once per project, an
   `opencode.json` in the writable config folder that enables them. Edit or delete that file in the container to disable
   (it is not restored). Nothing is downloaded at start; the bundle (`export`) carries them.
   Cockpit's "run subagents in the background" guidance is off by default
-  (`~/.config/opencode-cockpit/config.json`, seeded the same way, once per volume).
+  (`~/.config/opencode-cockpit/config.json`, seeded the same way, once per project).
 - **Ad hoc:** `openjail plugin add SPEC` installs into the running container's cache (needs network) and prints the
   `"plugins": [...]` line to merge into your `opencode.jsonc`, then `openjail reload-opencode`.
 
@@ -88,7 +89,7 @@ The config dir is mounted read-only, so `opencode plugin add` cannot edit your `
 By default it prints a one-time login link (5 minutes). With `web_password = "..."` in `openjail.toml` it prints the
 plain URL and the login (user `opencode`) instead, so the browser can remember it; the container IP changes whenever the
 container is recreated. The first call per project sets the service hostname to `0.0.0.0` (and the password), kept on
-the home volume, and restarts the service once (a running agent is interrupted). While it is set, any local process or
+the project's home, and restarts the service once (a running agent is interrupted). While it is set, any local process or
 container on the bridge can reach the service: the token or password is what protects it, and the agent can read it.
 Undo: `openjail exec opencode service set hostname 127.0.0.1`.
 
@@ -97,18 +98,18 @@ Undo: `openjail exec opencode service set hostname 127.0.0.1`.
 `openjail build --claude` puts Claude Code (native binary from Anthropic's signed apt repo, no node) into the same
 image as opencode. `--claude` then picks it for a command: `openjail --claude run` (or `openjail claude [ARGS]`)
 starts a sleeping container and execs `claude` in it; `serve`, `join`, `exec`, `bash`, `stop`, `reload` work the same.
-Claude containers are separate from opencode ones (own name prefix and home volume `openjail-claude-home-<hash>`;
+Claude containers are separate from opencode ones (own name prefix and home, `<hash>/claude-home`;
 `/tmp` is shared), so both can run for one project.
 
 - Config: only `settings.json`, `CLAUDE.md`, `agents/`, `skills/`, `commands/`, `output-styles/` from the host's
   `~/.claude` (or `claude_config_dir` in the toml) are mounted, read-only. Credentials, history and sessions stay in
-  the volume: log in once inside with `/login` (paste the code back), or set `CLAUDE_CODE_OAUTH_TOKEN` (from
+  that home: log in once inside with `/login` (paste the code back), or set `CLAUDE_CODE_OAUTH_TOKEN` (from
   `claude setup-token`) in `[env]`, where the agent can read it.
 - The image bakes `/etc/claude-code/managed-settings.json`: Remote Control off, no self-update. The agent cannot change
   it (read-only rootfs) and a cloned repo cannot override it. Rebuild the image to update Claude Code.
 - To try it next to the image in use, build under another tag: `openjail --image openjail/opencode:claude-test build
   --claude` tags only that image (without `--image`, `build` replaces `openjail/opencode:latest`). Run with the same
-  `--image` in a separate jail dir (`openjail init ~/claude-test`), so no volume is shared with your projects.
+  `--image` in a separate jail dir (`openjail init ~/claude-test`), so no state is shared with your projects.
 - opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
 
@@ -116,17 +117,22 @@ Claude containers are separate from opencode ones (own name prefix and home volu
 
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic).
 - Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, default bridge network.
-- Per-project volumes: `openjail-home-<hash>` (HOME, sessions) and `openjail-tmp-<hash>` (/tmp).
+- Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
+  else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
+  `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
+  anything in it. Volumes live under `/var/lib/docker` and inherit its mount flags, so a `noexec` `/var` (seen on
+  hardened hosts) broke opencode. Upgrading from volumes: `openjail migrate` (see Commands).
 - Config root (`--config-dir`, `$OPENJAIL_CONFIG_DIR`, else `~/.config/opencode`): each top-level
   entry is bind-mounted read-only into `~/.config/opencode/`; the rest of that dir stays writable.
   Symlinks are resolved on the host before mounting.
 - `--gpu amd`: `/dev/kfd`, `/dev/dri`, and `--group-add` for the numeric gids that own them.
 
 One running container per project: sessions and the service's `service.json` live in the shared per-project
-home volume, so a second container would clobber the first. `opencode`, `join` and `run` exec into the running
+home, so a second container would clobber the first. `opencode`, `join` and `run` exec into the running
 one; `opencode` otherwise starts an ephemeral container that lives as long as its TUI. `serve` starts a
 persistent one (`sleep infinity` as PID 1, then `opencode service start`); stop it with `openjail stop`.
-Before each start, empty entries in `~/.config/opencode` (stubs of earlier read-only mounts) are removed.
+Before each start, empty entries in `~/.config/opencode` (stubs of earlier read-only mounts) are removed and the
+mountpoints of the current ones are created, as you.
 
 ## Jail dir: per-project configuration
 

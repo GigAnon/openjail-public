@@ -29,13 +29,13 @@ RUN set -e; [ -n "$CLAUDE" ] || exit 0; \
     claude --version
 
 # The image is user-agnostic: openjail runs it with --user <host uid:gid>.
-# A 0777 home lets any uid write into a freshly created named volume.
+# /home/opencode is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
 RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
 
 COPY --chmod=755 opencode /usr/local/bin/opencode
 
 # Baked plugins (offline-ready): `plugin add` into a throwaway HOME, keep its config entry and npm cache.
-# openjail copies /opt/openjail/seed into the home volume at start. Build with --plugin SPEC to change the set.
+# openjail copies /opt/openjail/seed into the project's home at start. Build with --plugin SPEC to change the set.
 # cockpit's "run subagents in the background" guidance is switched off by default (it misleads the agents).
 ARG PLUGINS="opencode-cockpit@0.11.0"
 LABEL openjail.plugins="$PLUGINS"
