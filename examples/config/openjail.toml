@@ -6,6 +6,7 @@ web_password = "choose-one"              # `openjail web`: fixed login (user ope
 
 [env]
 PYTHONUNBUFFERED = "1"
+OPENCODE_DISABLE_FREE_MODELS = "1"
 GIT_AUTHOR_NAME = "Your Name"            # git identity
 GIT_AUTHOR_EMAIL = "you@example.com"
 GIT_COMMITTER_NAME = "Your Name"

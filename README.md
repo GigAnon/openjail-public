@@ -153,7 +153,8 @@ gpu = "amd"
 config_dir = "~/.config/opencode"      # host opencode config root (default); relative = under config/
 [env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
-PYTHONUNBUFFERED = "1"                 # `openjail init` writes this, plus the git identity below
+PYTHONUNBUFFERED = "1"                 # `openjail init` writes this, OPENCODE_DISABLE_FREE_MODELS and the git identity
+OPENCODE_DISABLE_FREE_MODELS = "1"
 GIT_AUTHOR_NAME = "Your Name"         # git identity (filled from the host's git config)
 GIT_AUTHOR_EMAIL = "you@example.com"
 GIT_COMMITTER_NAME = "Your Name"
