@@ -15,7 +15,12 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # before any check can run
+    sys.exit(f"openjail needs Python 3.11 or later (tomllib); this is {sys.version.split()[0]}")
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -553,6 +558,383 @@ def cmd_web(a):
     print(re.sub(r"^http://[^/:]+", f"http://{ip}", m.group(0)) + "\n(single use, expires in 5 minutes)")
 
 
+# ---------------------------------------------------------------------------------------------------- doctor
+
+
+class Report:
+    def __init__(self):
+        self.fails = self.warns = 0
+
+    def say(self, level, what, detail="", hint=""):
+        self.fails += level == "FAIL"
+        self.warns += level == "WARN"
+        print(f"{level:4}  {what}" + (f": {detail}" if detail else ""))
+        if hint:
+            print(f"      -> {hint}")
+
+
+def doctor_docker(d):
+    if not shutil.which("docker"):
+        d.say("FAIL", "docker", "not found on PATH", "install Docker (README: Offline image)")
+        return False
+    r = subprocess.run(["docker", "version", "-f", "{{.Server.Version}}"], capture_output=True, text=True)
+    if r.returncode:
+        err = (r.stderr.strip().splitlines() or ["daemon not reachable"])[-1]
+        if "permission denied" in r.stderr.lower():
+            d.say("FAIL", "docker access", "permission denied on the Docker socket",
+                  "sudo usermod -aG docker $USER (by an admin), then log out and back in")
+        else:
+            d.say("FAIL", "docker daemon", err, "start the Docker service")
+        return False
+    v = r.stdout.strip()
+    n = [int(x) for x in re.findall(r"\d+", v)[:2]]
+    if len(n) == 2 and tuple(n) >= (20, 10):
+        d.say("PASS", "docker", f"server {v}, usable by you")
+    else:
+        d.say("FAIL", "docker", f"server {v}", "openjail is tested with Docker 20.10 or later")
+    sec = subprocess.run(["docker", "info", "-f", "{{json .SecurityOptions}}"], capture_output=True, text=True).stdout
+    if "rootless" in sec:
+        d.say("WARN", "docker", "rootless mode", "files written by the container may not belong to you on the host")
+    try:
+        if Path("/sys/fs/selinux/enforce").read_text().strip() == "1":
+            d.say("WARN", "SELinux", "enforcing", "bind mounts from your home may need relabelling (:z), not handled yet")
+    except OSError:
+        pass
+    return True
+
+
+def fs_type(path):
+    """Filesystem type of the mount holding path (longest mountpoint prefix in /proc/self/mounts)."""
+    best, kind = "", "?"
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            f = line.split()
+            mp = f[1].replace("\\040", " ")
+            if (str(path) + "/").startswith(mp.rstrip("/") + "/") and len(mp) >= len(best):
+                best, kind = mp, f[2]
+    except OSError:
+        pass
+    return kind
+
+
+def doctor_exec(d, what, path, hint):
+    """Write a copy of /bin/true into path and run it: catches noexec and permission problems."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        fd, t = tempfile.mkstemp(prefix=".openjail-doctor-", dir=path)
+        os.close(fd)
+    except OSError as e:
+        return d.say("FAIL", what, f"{path} is not writable ({e.strerror})")
+    try:
+        shutil.copyfile("/bin/true", t)
+        os.chmod(t, 0o700)
+        subprocess.run([t], check=True, capture_output=True)
+        d.say("PASS", what, f"{path} is writable and executable")
+    except (OSError, subprocess.CalledProcessError):
+        d.say("FAIL", what, f"{path} cannot run programs (mounted noexec?)", hint)
+    finally:
+        os.unlink(t)
+    kind = fs_type(path)
+    if kind.startswith(("nfs", "cifs", "smb", "fuse.sshfs")):
+        d.say("WARN", what, f"{path} is on {kind}", "opencode's SQLite database can misbehave on network filesystems")
+
+
+def config_source(a):
+    if a.config_dir:
+        return "--config-dir"
+    if os.environ.get("OPENJAIL_CONFIG_DIR"):
+        return "$OPENJAIL_CONFIG_DIR"
+    if PRJ.cfg.get("config_dir"):
+        return "config_dir in openjail.toml"
+    if PRJ.jail and (PRJ.jail / "opencode").is_dir():
+        return "the jail's opencode/ folder"
+    return "default ~/.config/opencode"
+
+
+def doctor_project(d, a, docker_ok):
+    print(f"\nproject: {PRJ.root} (" + ("jail dir" if PRJ.jail else "plain directory: no openjail.toml above it") + ")")
+    try:
+        root = config_root(a) if TOOL == "opencode" else claude_root(a)
+    except SystemExit as e:
+        root = None
+        d.say("FAIL", "config root", str(e))
+    else:
+        src = config_source(a) if TOOL == "opencode" else "claude_config_dir / ~/.claude"
+        if root:
+            d.say("PASS", "config root", f"{root} ({src}); mounted read-only: "
+                  + (", ".join(Path(dst).name for _, dst in config_entries(a)) or "nothing"))
+        else:
+            d.say("WARN", "config root", f"none found ({src})",
+                  "opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/")
+    if PRJ.jail:
+        for n in ("opencode.json", "opencode.jsonc", "agents", "skills", "plugins"):
+            if (PRJ.jail / "config" / n).exists():
+                d.say("WARN", "config", f"config/{n} is never mounted (config/ is openjail's)",
+                      "move opencode files into <jail>/opencode/, which is used automatically")
+    env = PRJ.cfg.get("env", {})
+    if env.get("GIT_AUTHOR_NAME") == "Your Name" or env.get("GIT_AUTHOR_EMAIL") == "you@example.com":
+        d.say("WARN", "git identity", "still the template's placeholder",
+              "set GIT_AUTHOR_*/GIT_COMMITTER_* in openjail.toml (or git config on the host before openjail init)")
+    gpu = a.gpu or PRJ.cfg.get("gpu")
+    if gpu == "amd":
+        miss = [p for p in ("/dev/kfd", "/dev/dri") if not Path(p).exists()]
+        d.say("FAIL" if miss else "PASS", "gpu amd", ("missing: " + ", ".join(miss)) if miss else "/dev/kfd, /dev/dri present")
+    for name in project_containers() if docker_ok else []:
+        fp = subprocess.run(["docker", "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
+                            capture_output=True, text=True).stdout.strip()
+        if fp != fingerprint(a):
+            d.say("WARN", "running container", f"{name} was started with an older workspace/config", "openjail reload")
+
+
+def doctor_image(d, a):
+    r = subprocess.run(["docker", "image", "inspect", "-f", "{{json .Config.Labels}}", a.image], capture_output=True, text=True)
+    if r.returncode:
+        d.say("FAIL", "image", f"{a.image} not found",
+              "openjail build (online), or openjail import images.tar.gz from a bundle")
+        return False
+    labels = json.loads(r.stdout or "null") or {}
+    d.say("PASS", "image", f"{a.image}: opencode {labels.get('org.opencontainers.image.version', 'unknown')}; "
+          f"baked plugins: {(labels.get('openjail.plugins') or '').strip() or 'none or unknown'}; "
+          f"Claude Code: {'yes' if labels.get('openjail.claude') == '1' else 'no'}")
+    if TOOL == "claude" and labels.get("openjail.claude") != "1":
+        d.say("FAIL", "image", "no Claude Code in it", "openjail build --claude")
+        return False
+    return True
+
+
+def strip_jsonc(s):
+    """JSONC to JSON: drop // and /* */ comments outside strings, then trailing commas."""
+    out, i, n, q = [], 0, len(s), False
+    while i < n:
+        c = s[i]
+        if q:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(s[i + 1])
+                i += 1
+            elif c == '"':
+                q = False
+        elif c == '"':
+            q = True
+            out.append(c)
+        elif s.startswith("//", i):
+            i = s.find("\n", i)
+            i = n if i < 0 else i - 1
+        elif s.startswith("/*", i):
+            i = s.find("*/", i + 2)
+            i = n if i < 0 else i + 1
+        else:
+            out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def provider_urls(cfg):
+    """(provider id, baseURL or None) for v2 `providers` (settings) and v1 `provider` (options)."""
+    out = []
+    for key in ("providers", "provider"):
+        for pid, p in (cfg.get(key) or {}).items():
+            if isinstance(p, dict):
+                s = p.get("settings") or p.get("options") or {}
+                out.append((pid, s.get("baseURL") or s.get("baseUrl")))
+    return out
+
+
+def gateway_ip():
+    r = subprocess.run(["docker", "network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or "172.17.0.1"
+
+
+def local_ips():
+    """This host's own IPv4 addresses, from /proc/net/fib_trie (no tools needed)."""
+    ips, last = {"127.0.0.1"}, None
+    try:
+        for line in Path("/proc/net/fib_trie").read_text().splitlines():
+            m = re.search(r"\|-- (\d+\.\d+\.\d+\.\d+)", line)
+            if m:
+                last = m.group(1)
+            elif "/32 host LOCAL" in line and last:
+                ips.add(last)
+    except OSError:
+        pass
+    return ips
+
+
+def listeners(port):
+    """Local addresses listening on TCP port, from /proc/net/tcp and tcp6."""
+    out = set()
+    for f, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            rows = Path(f).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            p = row.split()
+            if len(p) < 4 or p[3] != "0A":  # LISTEN
+                continue
+            addr, prt = p[1].split(":")
+            if int(prt, 16) != port:
+                continue
+            if v6:
+                words = [addr[i:i + 8] for i in range(0, 32, 8)]
+                b = b"".join(bytes.fromhex(w)[::-1] for w in words)
+                out.add("::" if b == bytes(16) else "::1" if b == bytes(15) + b"\x01" else
+                        ".".join(map(str, b[12:])) if b[:12] == bytes(10) + b"\xff\xff" else "v6:" + b.hex())
+            else:
+                out.add(".".join(str(x) for x in bytes.fromhex(addr)[::-1]))
+    return out
+
+
+def host_probe(url):
+    """GET url from the host: 'HTTP <code>' when anything answered, else the failure."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "openjail-doctor"}), timeout=5) as r:
+            return True, f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return True, f"HTTP {e.code}"
+    except (urllib.error.URLError, OSError) as e:
+        return False, str(getattr(e, "reason", e))
+
+
+CURL_ERRORS = {5: "proxy name not resolved", 6: "name not resolved (DNS)", 7: "connection refused",
+               28: "timed out", 35: "TLS error", 52: "empty reply", 56: "connection reset", 60: "TLS certificate"}
+
+
+def doctor_providers(d, a, name, proxies):
+    r = subprocess.run(["docker", "exec", name, "opencode", "debug", "config"], capture_output=True, text=True)
+    out, cfg = r.stdout, None
+    i = out.find("{")
+    if r.returncode == 0 and i >= 0:
+        try:
+            cfg = json.JSONDecoder().raw_decode(out[i:])[0]
+            d.say("PASS", "opencode config", "resolved by `opencode debug config`")
+        except ValueError:
+            cfg = None
+    if cfg is None:
+        root = config_root(a)
+        f = next((root / n for n in ("opencode.jsonc", "opencode.json") if root and (root / n).is_file()), None)
+        try:
+            cfg = json.loads(strip_jsonc(f.read_text())) if f else {}
+            d.say("WARN", "opencode config", "`opencode debug config` gave no JSON; read "
+                  + (str(f) if f else "nothing (no opencode.json[c] in the config root)") + " directly")
+        except (OSError, ValueError) as e:
+            return d.say("FAIL", "opencode config", f"{f}: cannot parse ({e})")
+    model = cfg.get("model") or ""
+    urls = provider_urls(cfg)
+    if model.startswith("ollama/") and not any(p == "ollama" and u for p, u in urls):
+        d.say("FAIL", "provider ollama", "no baseURL: opencode probes 127.0.0.1:11434, which is the container itself",
+              'set providers.ollama.settings.baseURL to "http://host.docker.internal:11434/v1"')
+    if not any(u for _, u in urls):
+        d.say("WARN", "providers", "none with a baseURL in the config", "see README / opencode v2 docs: providers")
+    gw, mine = gateway_ip(), local_ips()
+    for pid, url in urls:
+        if not url:
+            continue
+        u = urllib.parse.urlparse(url)
+        host, port = u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
+        what = f"provider {pid}"
+        if host in ("localhost", "127.0.0.1", "::1"):
+            d.say("FAIL", what, f"{url}: inside the container, {host} is the container itself",
+                  f"use host.docker.internal instead of {host}")
+            continue
+        probe = url.rstrip("/") + "/models"
+        c = subprocess.run(["docker", "exec", name, "curl", "-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", probe],
+                           capture_output=True, text=True)
+        inside = f"HTTP {c.stdout.strip()}" if c.returncode == 0 else CURL_ERRORS.get(c.returncode, f"curl exit {c.returncode}")
+        hosturl = probe.replace("host.docker.internal", gw)
+        ok_host, outside = host_probe(hosturl)
+        local = host in ("host.docker.internal", gw) or host in mine
+        level = "PASS" if c.returncode == 0 else "FAIL"
+        hint = ""
+        if c.returncode and proxies and not no_proxy_covers(proxies, host):
+            hint = f"the container's proxy ({proxies.get('proxy')}) is used for {host}: add it to NO_PROXY/no_proxy in [env]"
+        elif c.returncode and local:
+            ls = listeners(port)
+            if not ls:
+                hint = f"nothing listens on port {port} on this host: is the LLM server running, on that port?"
+            elif all(x.startswith("127.") or x == "::1" for x in ls):
+                hint = (f"the server listens on {', '.join(sorted(ls))} only: make it listen on {gw} too "
+                        f"(llama.cpp --host {gw}, OLLAMA_HOST={gw}), not only localhost")
+            elif c.returncode == 28 and ok_host:
+                hint = "the host answers but the container times out: a host firewall drops Docker bridge traffic"
+        d.say(level, what, f"{url}: from the container {inside}; from the host ({hosturl.split('/')[2]}) {outside}", hint)
+        if c.returncode == 0 and proxies and not no_proxy_covers(proxies, host):
+            d.say("WARN", what, f"requests to {host} go through the container's proxy {proxies.get('proxy')}",
+                  "add the host to NO_PROXY/no_proxy in [env] if that is not intended")
+
+
+def no_proxy_covers(proxies, host):
+    for e in (proxies.get("no_proxy") or "").split(","):
+        e = e.strip().lstrip("*").lstrip(".")
+        if e and (host == e or host.endswith("." + e)):
+            return True
+    return False
+
+
+def doctor_container(d, a):
+    running = project_containers()
+    temp = None
+    if running:
+        name = running[0]
+        print(f"\nin the container ({name}, running):")
+    else:
+        try:
+            args = run_args(a, "doctor", detach=True)
+        except SystemExit as e:
+            return d.say("FAIL", "container", f"cannot prepare one: {e}")
+        name = args[args.index("--name") + 1]
+        r = docker(*args, a.image, "sleep", "300", capture_output=True, text=True)
+        if r.returncode:
+            return d.say("FAIL", "container", "cannot start one: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+        temp = name
+        docker("exec", name, "sh", "-c", SEED + "true", capture_output=True)
+        print(f"\nin a throwaway container ({name}, removed afterwards):")
+    try:
+        for where, path in (("container home", "$HOME"), ("container /tmp", "/tmp")):
+            r = subprocess.run(["docker", "exec", name, "sh", "-c",
+                                f't={path}/.openjail-doctor-$$; cp /bin/true $t && $t; r=$?; rm -f $t; exit $r'],
+                               capture_output=True, text=True)
+            d.say("PASS" if r.returncode == 0 else "FAIL", where, "can run programs" if r.returncode == 0 else
+                  "cannot run programs (noexec?)", "" if r.returncode == 0 else "check the data dir's filesystem on the host")
+        h = subprocess.run(["docker", "exec", name, "getent", "hosts", "host.docker.internal"], capture_output=True, text=True)
+        d.say("PASS" if h.returncode == 0 else "FAIL", "host.docker.internal",
+              h.stdout.split()[0] if h.returncode == 0 else "does not resolve in the container")
+        env = subprocess.run(["docker", "exec", name, "env"], capture_output=True, text=True).stdout
+        pv = {k.lower(): v for k, v in (l.split("=", 1) for l in env.splitlines() if "=" in l)
+              if k.lower() in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")}
+        proxies = {"proxy": pv.get("https_proxy") or pv.get("http_proxy") or pv.get("all_proxy"), "no_proxy": pv.get("no_proxy")}
+        if proxies["proxy"]:
+            d.say("INFO", "proxy", f"{proxies['proxy']} (no_proxy: {proxies['no_proxy'] or 'unset'})",
+                  "injected by ~/.docker/config.json 'proxies' or [env]")
+        else:
+            proxies = {}
+        if TOOL == "opencode":
+            doctor_providers(d, a, name, proxies)
+    finally:
+        if temp:
+            subprocess.run(["docker", "rm", "-f", temp], capture_output=True)
+
+
+def cmd_doctor(a):
+    """Check the host, Docker, the project and the model providers; print a fix for each problem."""
+    d = Report()
+    print(f"openjail doctor: python {sys.version.split()[0]}, data dir {data_dir()}\n")
+    ok = doctor_docker(d)
+    doctor_exec(d, "data dir", data_dir(), "openjail keeps each project's home and /tmp here: it must allow running "
+                "programs (set OPENJAIL_DATA_DIR to an exec-capable place)")
+    if PRJ.workspace.is_dir():
+        doctor_exec(d, "workspace", PRJ.workspace, "agents run scripts from the workspace")
+    free = shutil.disk_usage(data_dir()).free
+    if free < 2 << 30:
+        d.say("WARN", "disk", f"{free >> 20} MiB free under {data_dir()}")
+    doctor_project(d, a, ok)
+    if ok and doctor_image(d, a):
+        doctor_container(d, a)
+    print(f"\n{d.fails} problem(s), {d.warns} warning(s)")
+    sys.exit(1 if d.fails else 0)
+
+
 def cmd_gc(a):
     """Delete files older than --days from this project's /tmp; drop superseded project image tags."""
     tmp = data_dir() / PRJ.hash / "tmp"
@@ -842,6 +1224,7 @@ def main():
     sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image and config/ (a ready-to-use template)")
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
+    add("doctor", cmd_doctor, "check host, Docker, project config and model providers; print fixes")
     add("migrate", cmd_migrate, "one-time: copy the old per-project Docker volumes into the data dir (~/.local/share/openjail)",
         project=False).add_argument("--remove", action="store_true", help="delete each volume once copied")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")

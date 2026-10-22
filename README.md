@@ -59,6 +59,7 @@ openjail plugin add SPEC...   # install a plugin in the container, print the ope
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
+openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -112,6 +113,24 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
   `--image` in a separate jail dir (`openjail init ~/claude-test`), so no state is shared with your projects.
 - opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
+
+## Troubleshooting: `openjail doctor`
+
+Run it from the project. It checks, and prints a fix for each problem (exit code 1 if anything failed):
+
+- Docker: installed, daemon reachable, usable by you (else: the `docker` group), version 20.10 or later; rootless
+  mode and SELinux enforcing are flagged.
+- Python 3.11+ (checked by the script itself before anything else runs).
+- The data dir and the workspace can run programs (a `noexec` mount breaks opencode); network filesystems are flagged.
+- Project: which opencode config root is used and why, files misplaced in `config/`, the template's placeholder git
+  identity, `gpu = "amd"` devices, running containers started with an older config.
+- The image: present, with its opencode version, baked plugins and Claude Code.
+- In the project's container (the running one, else a throwaway one with the same mounts and environment): home and
+  `/tmp` can run programs, `host.docker.internal` resolves, injected proxies, and each provider's `baseURL` from
+  inside and from the host. For a server on this host, it reads the listening sockets to tell "nothing listens on
+  that port" from "listens on 127.0.0.1 only" from "the host answers but the container times out" (firewall).
+
+It only contacts the hosts named in your provider config.
 
 ## What it does
 
