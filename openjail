@@ -729,14 +729,66 @@ def strip_jsonc(s):
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
 
-def provider_urls(cfg):
-    """(provider id, baseURL or None) for v2 `providers` (settings) and v1 `provider` (options)."""
+def find_key(obj, names):
+    """First value of any of names anywhere in nested dicts and lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in names and isinstance(v, str):
+                return v
+        for v in obj.values():
+            r = find_key(v, names)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = find_key(v, names)
+            if r:
+                return r
+    return None
+
+
+def config_documents(out):
+    """`opencode debug config` output -> [(path, config dict)]. v2 prints a list of documents
+    ({"type", "path", "info"}); a single config object is accepted too."""
+    starts = [x for x in (out.find("["), out.find("{")) if x >= 0]
+    if not starts:
+        return None
+    try:
+        obj = json.JSONDecoder().raw_decode(out[min(starts):])[0]
+    except ValueError:
+        return None
+    docs = obj if isinstance(obj, list) else [obj]
+    res = [(x.get("path", "?"), x["info"] if isinstance(x.get("info"), dict) else x) for x in docs if isinstance(x, dict)]
+    return res or None
+
+
+def merged_config(docs):
+    """Providers (deep-merged per id, later documents win) and model from the documents."""
+    providers, model = {}, None
+    for _, info in docs:
+        for key in ("providers", "provider"):
+            for pid, p in (info.get(key) or {}).items() if isinstance(info.get(key), dict) else ():
+                if isinstance(p, dict):
+                    providers.setdefault(pid, []).append(p)
+        if info.get("model"):
+            model = info["model"]
+    return providers, model
+
+
+def model_provider(m):
+    if isinstance(m, dict):
+        return m.get("providerID") or m.get("provider") or ""
+    return m.split("/", 1)[0] if isinstance(m, str) and "/" in m else ""
+
+
+def provider_urls(providers):
+    """(provider id, baseURL or None); the last document that sets a baseURL for an id wins."""
     out = []
-    for key in ("providers", "provider"):
-        for pid, p in (cfg.get(key) or {}).items():
-            if isinstance(p, dict):
-                s = p.get("settings") or p.get("options") or {}
-                out.append((pid, s.get("baseURL") or s.get("baseUrl")))
+    for pid, entries in providers.items():
+        url = None
+        for p in entries:
+            url = find_key(p, ("baseURL", "baseUrl")) or url
+        out.append((pid, url))
     return out
 
 
@@ -803,26 +855,32 @@ CURL_ERRORS = {5: "proxy name not resolved", 6: "name not resolved (DNS)", 7: "c
 
 def doctor_providers(d, a, name, proxies):
     r = subprocess.run(["docker", "exec", name, "opencode", "debug", "config"], capture_output=True, text=True)
-    out, cfg = r.stdout, None
-    i = out.find("{")
-    if r.returncode == 0 and i >= 0:
-        try:
-            cfg = json.JSONDecoder().raw_decode(out[i:])[0]
-            d.say("PASS", "opencode config", "resolved by `opencode debug config`")
-        except ValueError:
-            cfg = None
-    if cfg is None:
+    docs = config_documents(r.stdout) if r.returncode == 0 else None
+    if docs:
+        d.say("PASS", "opencode config", "read by `opencode debug config`: " + ", ".join(p for p, _ in docs))
+        seen = {}
+        for path, info in docs:
+            for spec in info.get("plugins") or info.get("plugin") or []:
+                if isinstance(spec, str) and not spec.startswith("-"):
+                    seen.setdefault(spec, []).append(path)
+        for spec, paths in seen.items():
+            if len(paths) > 1:
+                d.say("WARN", "plugin", f"{spec} is listed in {', '.join(paths)}: it loads twice",
+                      "keep it in one place (baked plugins are already enabled by the image's opencode.json)")
+    providers, model = merged_config(docs or [])
+    if not any(u for _, u in provider_urls(providers)):
         root = config_root(a)
         f = next((root / n for n in ("opencode.jsonc", "opencode.json") if root and (root / n).is_file()), None)
         try:
             cfg = json.loads(strip_jsonc(f.read_text())) if f else {}
-            d.say("WARN", "opencode config", "`opencode debug config` gave no JSON; read "
-                  + (str(f) if f else "nothing (no opencode.json[c] in the config root)") + " directly")
         except (OSError, ValueError) as e:
             return d.say("FAIL", "opencode config", f"{f}: cannot parse ({e})")
-    model = cfg.get("model") or ""
-    urls = provider_urls(cfg)
-    if model.startswith("ollama/") and not any(p == "ollama" and u for p, u in urls):
+        providers, model = merged_config([(str(f), cfg)])
+        d.say("WARN" if not docs else "INFO", "opencode config",
+              ("`opencode debug config` gave nothing readable" if not docs else "no provider URL in its output")
+              + "; read " + (str(f) if f else "nothing (no opencode.json[c] in the config root)") + " directly")
+    urls = provider_urls(providers)
+    if model_provider(model) == "ollama" and not any(p == "ollama" and u for p, u in urls):
         d.say("FAIL", "provider ollama", "no baseURL: opencode probes 127.0.0.1:11434, which is the container itself",
               'set providers.ollama.settings.baseURL to "http://host.docker.internal:11434/v1"')
     if not any(u for _, u in urls):
