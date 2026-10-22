@@ -92,7 +92,8 @@ def phash(p):
 
 TEMPLATE = """# openjail project config. This directory is never mounted into the container.
 # gpu = "amd"
-# config_dir = "~/.config/opencode"   # host opencode config root (this is the default)
+# config_dir = "~/.config/opencode"   # opencode config root; default: this jail's opencode/ folder if it exists
+#                                     # (next to config/ and workspace/), else ~/.config/opencode
 # web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 [env]
@@ -147,7 +148,11 @@ class Project:
 
 
 def config_root(a):
+    """opencode's config root: --config-dir, $OPENJAIL_CONFIG_DIR, the toml's config_dir, else the jail's own
+    opencode/ folder (next to config/ and workspace/) if it exists, else ~/.config/opencode."""
     explicit = a.config_dir or os.environ.get("OPENJAIL_CONFIG_DIR") or PRJ.cfg.get("config_dir")
+    if not explicit and PRJ.jail and (PRJ.jail / "opencode").is_dir():
+        return prepare_plugin_dirs((PRJ.jail / "opencode").resolve())
     root = Path(explicit or "~/.config/opencode").expanduser()
     if not root.is_absolute() and PRJ.jail:
         root = PRJ.jail / "config" / root
@@ -156,6 +161,10 @@ def config_root(a):
         if explicit:
             sys.exit(f"config dir not found: {root}")
         return None
+    return prepare_plugin_dirs(root)
+
+
+def prepare_plugin_dirs(root):
     # Entries are mounted when the container starts: pre-create the plugin folders so a later install
     # (e.g. another tool) is visible without a reload.
     for d in PLUGIN_DIRS:
@@ -647,7 +656,8 @@ To give a project its own settings (GPU, env, mounts), create a jail dir first: 
 OFFLINE_README_PROJECT = """
 ## Project template (`project/`)
 
-This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/` + an empty `workspace/`),
+This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/`, `opencode/` if the project
+has one, and an empty `workspace/`),
 with the project's own image in `images.tar.gz`. Use it instead of the last two steps above:
 
 ```
@@ -722,6 +732,8 @@ def cmd_export(a):
             tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=plain)
             if a.with_project:  # a jail dir template: config/ as it is (toml included) and an empty workspace/
                 tar.add(PRJ.jail / "config", arcname=f"{root}/project/config", filter=plain)
+                if (PRJ.jail / "opencode").is_dir():  # the project's own opencode config, if any
+                    tar.add(PRJ.jail / "opencode", arcname=f"{root}/project/opencode", filter=plain)
                 ws = tarfile.TarInfo(f"{root}/project/workspace")
                 ws.type, ws.mtime = tarfile.DIRTYPE, int(time.time())
                 tar.addfile(plain(ws))

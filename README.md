@@ -141,6 +141,7 @@ myproject/               # found by walking up from the current directory (or -C
 ├── config/              # never mounted into the container
 │   ├── openjail.toml
 │   └── Dockerfile       # optional; build context is config/
+├── opencode/            # optional: this project's opencode config root (opencode.jsonc, agents/, skills/...)
 └── workspace/           # mounted at /workspace (a plain directory)
 ```
 
@@ -148,9 +149,13 @@ myproject/               # found by walking up from the current directory (or -C
 opencode starts in the matching subdirectory of `/workspace`. Without a `config/openjail.toml` above the current
 directory, that directory itself is the workspace and only command-line flags apply.
 
+opencode's config root, mounted read-only entry by entry: `--config-dir`, `$OPENJAIL_CONFIG_DIR`, `config_dir` in the
+toml, else the jail's `opencode/` folder if it exists, else `~/.config/opencode`. Put a project's own opencode config
+(providers, agents) in `opencode/`, not in `config/`, which is openjail's and never mounted.
+
 ```toml
 gpu = "amd"
-config_dir = "~/.config/opencode"      # host opencode config root (default); relative = under config/
+config_dir = "~/.config/opencode"      # opencode config root (default: ./opencode/ if present, else this); relative = under config/
 [env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
 PYTHONUNBUFFERED = "1"                 # `openjail init` writes this, OPENCODE_DISABLE_FREE_MODELS and the git identity
