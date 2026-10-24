@@ -2,6 +2,7 @@
 """openjail: run opencode v2 (or Claude Code, with --claude) in a hardened, per-project container."""
 import argparse
 import base64
+import contextlib
 import gzip
 import hashlib
 import io
@@ -43,6 +44,31 @@ def docker(*a, **kw):
         print("docker", *a)
         return subprocess.CompletedProcess(a, 0)
     return subprocess.run(["docker", *a], **kw)
+
+
+_ROOTLESS = None
+
+
+def rootless():
+    """True with rootless Docker (the daemon runs as the user; the container's root is the user on the host).
+    OPENJAIL_ROOTLESS=1 or 0 overrides the detection."""
+    global _ROOTLESS
+    if _ROOTLESS is None:
+        env = os.environ.get("OPENJAIL_ROOTLESS")
+        if env in ("0", "1"):
+            _ROOTLESS = env == "1"
+        elif not shutil.which("docker"):
+            _ROOTLESS = False
+        else:
+            r = subprocess.run(["docker", "info", "-f", "{{json .SecurityOptions}}"], capture_output=True, text=True)
+            _ROOTLESS = "name=rootless" in r.stdout
+    return _ROOTLESS
+
+
+def container_ids():
+    """uid, gid the container runs as. Rootful: the caller's, so files in the bind mounts are theirs. Rootless: 0, which
+    the daemon's user namespace maps to the caller (their own uid inside would map to a subordinate uid on the host)."""
+    return (0, 0) if rootless() else (os.getuid(), os.getgid())
 
 
 def fetch(url):
@@ -110,6 +136,13 @@ GIT_AUTHOR_EMAIL = "{email}"
 GIT_COMMITTER_NAME = "{name}"
 GIT_COMMITTER_EMAIL = "{email}"
 # HIP_VISIBLE_DEVICES = "1"
+# [limits]                            # resource caps (ANSSI R10/R11). Unset keys default to values computed from the
+#                                     # host at each start: 3/4 of its RAM, no swap, 3/4 of its CPUs, 4096 processes
+#                                     # (on this host: memory "{mem}", cpus {cpus}). "none" removes a limit.
+# memory = "{mem}"
+# memory_swap = "{mem}"                # RAM + swap; equal to memory = no swap; "-1" = unlimited swap
+# cpus = {cpus}
+# pids = 4096
 # [[mounts]]
 # src = "~/models"
 # dst = "/models"                      # read-only unless rw = true
@@ -123,7 +156,9 @@ def template():
         except OSError:
             return ""
         return json.dumps(r.stdout.strip())[1:-1] if r.returncode == 0 else ""
-    return TEMPLATE.format(name=git("user.name") or "Your Name", email=git("user.email") or "you@example.com")
+    lim = host_limits()
+    return TEMPLATE.format(name=git("user.name") or "Your Name", email=git("user.email") or "you@example.com",
+                           mem=lim["memory"] or "8g", cpus=lim["cpus"])
 
 
 class Project:
@@ -226,9 +261,79 @@ def gpu_args(kind):
         sys.exit("only gpu = amd is supported")
     devs = [Path("/dev/kfd"), *Path("/dev/dri").glob("renderD*"), *Path("/dev/dri").glob("card*")]
     gids = {p.stat().st_gid for p in devs if p.exists()} - {0}
+    if rootless():
+        print("warning: rootless Docker: the host's video/render groups do not map into its user namespace; "
+              "GPU access will probably fail (untested)", file=sys.stderr)
     r = ["--device", "/dev/kfd", "--device", "/dev/dri"]
     for g in sorted(gids):
         r += ["--group-add", str(g)]
+    return r
+
+
+LIMIT_KEYS = {"memory", "memory_swap", "cpus", "pids"}
+
+
+def host_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def host_limits():
+    """Default [limits] for this host: 3/4 of its RAM with no swap on top, 3/4 of its CPUs, 4096 processes."""
+    try:
+        kib = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
+        mem = f"{max(1, kib * 3 // 4 >> 20)}g"
+    except (OSError, TypeError, ValueError):
+        mem = None
+    return {"memory": mem, "memory_swap": mem, "cpus": max(1, host_cpus() * 3 // 4), "pids": 4096}
+
+
+def size_bytes(s):
+    """Docker size syntax ("8g", "512m", "1.5GiB") to bytes; None if it is not one."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?) ?([kmgt]?)i?b?", str(s).strip(), re.I)
+    return int(float(m[1]) * 1024 ** " kmgt".index(m[2].lower() or " ")) if m else None
+
+
+def limit_args():
+    """--memory, --memory-swap, --cpus, --pids-limit from [limits]; missing keys get host_limits(), "none" drops one."""
+    cfg = PRJ.cfg.get("limits", {})
+    if not isinstance(cfg, dict) or set(cfg) - LIMIT_KEYS:
+        sys.exit(f"[limits] in openjail.toml: known keys are {', '.join(sorted(LIMIT_KEYS))}")
+    dflt = host_limits()
+    if "memory" in cfg:
+        dflt["memory_swap"] = cfg["memory"]  # no swap beyond the chosen RAM cap
+    v = {k: cfg.get(k, dflt[k]) for k in LIMIT_KEYS}
+    v = {k: None if x is None or x is False or str(x).strip().lower() in ("none", "") else x for k, x in v.items()}
+    r = []
+    mem, swap = v["memory"], v["memory_swap"]
+    for k, x in (("memory", mem), ("memory_swap", swap)):
+        if x is not None and not (isinstance(x, str) and (size_bytes(x) or (k == "memory_swap" and x.strip() == "-1"))):
+            sys.exit(f'[limits] {k} = {x!r}: use a size with a unit, e.g. "8g", or "none"')
+    if mem is not None:
+        r += ["--memory", mem.strip()]
+        if swap is not None:
+            if swap.strip() != "-1" and size_bytes(swap) < size_bytes(mem):
+                sys.exit(f"[limits] memory_swap ({swap}) is RAM + swap: it cannot be below memory ({mem})")
+            r += ["--memory-swap", swap.strip()]
+    elif swap is not None and "memory_swap" in cfg:
+        sys.exit("[limits] memory_swap needs memory")
+    if v["cpus"] is not None:
+        try:
+            c = float(v["cpus"])
+        except (TypeError, ValueError):
+            c = 0
+        if c <= 0:
+            sys.exit(f"[limits] cpus = {v['cpus']!r}: a number above 0, or \"none\"")
+        if c > host_cpus():  # Docker refuses more than the host has
+            print(f"warning: [limits] cpus = {c:g} but this host has {host_cpus()}; using {host_cpus()}", file=sys.stderr)
+            c = host_cpus()
+        r += ["--cpus", f"{c:g}"]
+    if v["pids"] is not None:
+        if not str(v["pids"]).isdigit() or int(v["pids"]) < 1:
+            sys.exit(f"[limits] pids = {v['pids']!r}: a whole number above 0, or \"none\"")
+        r += ["--pids-limit", str(int(v["pids"]))]
     return r
 
 
@@ -265,10 +370,11 @@ def identity_mounts(uid, gid):
     d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
     d.mkdir(parents=True, exist_ok=True)
     pw, gr = d / f"passwd-{uid}-{gid}", d / f"group-{uid}-{gid}"
-    pw.write_text("root:x:0:0:root:/root:/bin/bash\n"
-                  "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
-                  f"opencode:x:{uid}:{gid}:opencode:{HOME}:/bin/bash\n")
-    gr.write_text(f"root:x:0:\nnogroup:x:65534:\nopencode:x:{gid}:\n")
+    # with rootless Docker uid 0 is the user: list opencode first so that uid 0 resolves to it
+    me, root = f"opencode:x:{uid}:{gid}:opencode:{HOME}:/bin/bash\n", "root:x:0:0:root:/root:/bin/bash\n"
+    pw.write_text((me + root if uid == 0 else root + me) + "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
+    gme, groot = f"opencode:x:{gid}:\n", "root:x:0:\n"
+    gr.write_text((gme + groot if gid == 0 else groot + gme) + "nogroup:x:65534:\n")
     return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
 
 
@@ -360,10 +466,12 @@ def run_args(a, role, detach=False):
     # opencode ones (both kinds may run at once for the same project). /tmp is shared.
     pre = "openjail-claude" if TOOL == "claude" else "openjail"
     name = f"{pre}-{PRJ.name}-{secrets.token_hex(2)}"
-    uid = f"{os.getuid()}:{os.getgid()}"
+    ids = container_ids()
+    uid = f"{ids[0]}:{ids[1]}"
     # validate everything that can fail before touching docker
-    mounts = identity_mounts(os.getuid(), os.getgid()) + config_mounts(a) + extra_mounts()
+    mounts = identity_mounts(*ids) + config_mounts(a) + extra_mounts()
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
+    limits = limit_args()
     a.image = image_for(a)
     if TOOL == "claude" and not DRY and subprocess.run(
             ["docker", "image", "inspect", "-f", '{{index .Config.Labels "openjail.claude"}}', a.image],
@@ -376,7 +484,7 @@ def run_args(a, role, detach=False):
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tool={TOOL}",
          "--label", f"openjail.fp={fingerprint(a)}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
-         "--security-opt", "no-new-privileges:true",
+         "--security-opt", "no-new-privileges:true", *limits,
          "--add-host", "host.docker.internal:host-gateway",
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home}:{HOME}", "-v", f"{tmp}:/tmp"]
@@ -520,6 +628,9 @@ def cmd_web(a):
     """Web UI on the container's bridge IP: a fixed login if web_password is set, else a one-time link."""
     name = pick(a.name)
     pw = PRJ.cfg.get("web_password")
+    if rootless():
+        print("warning: rootless Docker: the container's IP is inside the daemon's own network namespace and is "
+              "probably not reachable from the host (untested)", file=sys.stderr)
     if DRY:
         for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0"),
                   *((("service", "set", "password", pw),) if pw else ()), ("pair",)):
@@ -592,9 +703,13 @@ def doctor_docker(d):
         d.say("PASS", "docker", f"server {v}, usable by you")
     else:
         d.say("FAIL", "docker", f"server {v}", "openjail is tested with Docker 20.10 or later")
-    sec = subprocess.run(["docker", "info", "-f", "{{json .SecurityOptions}}"], capture_output=True, text=True).stdout
-    if "rootless" in sec:
-        d.say("WARN", "docker", "rootless mode", "files written by the container may not belong to you on the host")
+    if rootless():
+        d.say("INFO", "docker", "rootless mode: containers run as their root, which is you on the host",
+              "GPU (gpu = amd) and `openjail web` are untested in this mode")
+        cg = subprocess.run(["docker", "info", "-f", "{{.CgroupVersion}}"], capture_output=True, text=True).stdout.strip()
+        if cg == "1":
+            d.say("WARN", "docker", "rootless on cgroup v1: [limits] (memory, CPUs, processes) are ignored",
+                  "cgroup v2 (default since Debian 11) with controllers delegated to users; `openjail audit` shows what applies")
     try:
         if Path("/sys/fs/selinux/enforce").read_text().strip() == "1":
             d.say("WARN", "SELinux", "enforcing", "bind mounts from your home may need relabelling (:z), not handled yet")
@@ -814,7 +929,12 @@ def local_ips():
 
 
 def listeners(port):
-    """Local addresses listening on TCP port, from /proc/net/tcp and tcp6."""
+    """Local addresses listening on TCP port."""
+    return {addr for addr, p in tcp_listeners() if p == port}
+
+
+def tcp_listeners():
+    """(address, port) of every listening TCP socket on the host, from /proc/net/tcp and tcp6."""
     out = set()
     for f, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
         try:
@@ -826,15 +946,14 @@ def listeners(port):
             if len(p) < 4 or p[3] != "0A":  # LISTEN
                 continue
             addr, prt = p[1].split(":")
-            if int(prt, 16) != port:
-                continue
             if v6:
                 words = [addr[i:i + 8] for i in range(0, 32, 8)]
                 b = b"".join(bytes.fromhex(w)[::-1] for w in words)
-                out.add("::" if b == bytes(16) else "::1" if b == bytes(15) + b"\x01" else
-                        ".".join(map(str, b[12:])) if b[:12] == bytes(10) + b"\xff\xff" else "v6:" + b.hex())
+                ip = ("::" if b == bytes(16) else "::1" if b == bytes(15) + b"\x01" else
+                      ".".join(map(str, b[12:])) if b[:12] == bytes(10) + b"\xff\xff" else "v6:" + b.hex())
             else:
-                out.add(".".join(str(x) for x in bytes.fromhex(addr)[::-1]))
+                ip = ".".join(str(x) for x in bytes.fromhex(addr)[::-1])
+            out.add((ip, int(prt, 16)))
     return out
 
 
@@ -930,48 +1049,65 @@ def no_proxy_covers(proxies, host):
     return False
 
 
-def doctor_container(d, a):
+class ProbeError(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def probe_container(a, role):
+    """Yields (name, throwaway): this project's running container, else one started with the same options as `serve`
+    and removed afterwards. Raises ProbeError when none can be started."""
     running = project_containers()
-    temp = None
     if running:
-        name = running[0]
-        print(f"\nin the container ({name}, running):")
-    else:
-        try:
-            args = run_args(a, "doctor", detach=True)
-        except SystemExit as e:
-            return d.say("FAIL", "container", f"cannot prepare one: {e}")
-        name = args[args.index("--name") + 1]
-        r = docker(*args, a.image, "sleep", "300", capture_output=True, text=True)
-        if r.returncode:
-            return d.say("FAIL", "container", "cannot start one: " + (r.stderr.strip().splitlines() or ["?"])[-1])
-        temp = name
-        docker("exec", name, "sh", "-c", SEED + "true", capture_output=True)
-        print(f"\nin a throwaway container ({name}, removed afterwards):")
+        yield running[0], False
+        return
     try:
-        for where, path in (("container home", "$HOME"), ("container /tmp", "/tmp")):
-            r = subprocess.run(["docker", "exec", name, "sh", "-c",
-                                f't={path}/.openjail-doctor-$$; cp /bin/true $t && $t; r=$?; rm -f $t; exit $r'],
-                               capture_output=True, text=True)
-            d.say("PASS" if r.returncode == 0 else "FAIL", where, "can run programs" if r.returncode == 0 else
-                  "cannot run programs (noexec?)", "" if r.returncode == 0 else "check the data dir's filesystem on the host")
-        h = subprocess.run(["docker", "exec", name, "getent", "hosts", "host.docker.internal"], capture_output=True, text=True)
-        d.say("PASS" if h.returncode == 0 else "FAIL", "host.docker.internal",
-              h.stdout.split()[0] if h.returncode == 0 else "does not resolve in the container")
-        env = subprocess.run(["docker", "exec", name, "env"], capture_output=True, text=True).stdout
-        pv = {k.lower(): v for k, v in (l.split("=", 1) for l in env.splitlines() if "=" in l)
-              if k.lower() in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")}
-        proxies = {"proxy": pv.get("https_proxy") or pv.get("http_proxy") or pv.get("all_proxy"), "no_proxy": pv.get("no_proxy")}
-        if proxies["proxy"]:
-            d.say("INFO", "proxy", f"{proxies['proxy']} (no_proxy: {proxies['no_proxy'] or 'unset'})",
-                  "injected by ~/.docker/config.json 'proxies' or [env]")
-        else:
-            proxies = {}
-        if TOOL == "opencode":
-            doctor_providers(d, a, name, proxies)
+        args = run_args(a, role, detach=True)
+    except SystemExit as e:
+        raise ProbeError(f"cannot prepare one: {e}")
+    name = args[args.index("--name") + 1]
+    r = docker(*args, a.image, "sleep", "300", capture_output=True, text=True)
+    if r.returncode:
+        err = [l for l in r.stderr.strip().splitlines() if l.strip() and "docker run --help" not in l]
+        raise ProbeError("cannot start one: " + (err or ["?"])[-1])
+    try:
+        docker("exec", name, "sh", "-c", SEED + "true", capture_output=True)
+        yield name, True
     finally:
-        if temp:
-            subprocess.run(["docker", "rm", "-f", temp], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+def doctor_container(d, a):
+    try:
+        with probe_container(a, "doctor") as (name, temp):
+            print(f"\nin a throwaway container ({name}, removed afterwards):" if temp else
+                  f"\nin the container ({name}, running):")
+            doctor_in(d, a, name)
+    except ProbeError as e:
+        d.say("FAIL", "container", str(e))
+
+
+def doctor_in(d, a, name):
+    for where, path in (("container home", "$HOME"), ("container /tmp", "/tmp")):
+        r = subprocess.run(["docker", "exec", name, "sh", "-c",
+                            f't={path}/.openjail-doctor-$$; cp /bin/true $t && $t; r=$?; rm -f $t; exit $r'],
+                           capture_output=True, text=True)
+        d.say("PASS" if r.returncode == 0 else "FAIL", where, "can run programs" if r.returncode == 0 else
+              "cannot run programs (noexec?)", "" if r.returncode == 0 else "check the data dir's filesystem on the host")
+    h = subprocess.run(["docker", "exec", name, "getent", "hosts", "host.docker.internal"], capture_output=True, text=True)
+    d.say("PASS" if h.returncode == 0 else "FAIL", "host.docker.internal",
+          h.stdout.split()[0] if h.returncode == 0 else "does not resolve in the container")
+    env = subprocess.run(["docker", "exec", name, "env"], capture_output=True, text=True).stdout
+    pv = {k.lower(): v for k, v in (l.split("=", 1) for l in env.splitlines() if "=" in l)
+          if k.lower() in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")}
+    proxies = {"proxy": pv.get("https_proxy") or pv.get("http_proxy") or pv.get("all_proxy"), "no_proxy": pv.get("no_proxy")}
+    if proxies["proxy"]:
+        d.say("INFO", "proxy", f"{proxies['proxy']} (no_proxy: {proxies['no_proxy'] or 'unset'})",
+              "injected by ~/.docker/config.json 'proxies' or [env]")
+    else:
+        proxies = {}
+    if TOOL == "opencode":
+        doctor_providers(d, a, name, proxies)
 
 
 def cmd_doctor(a):
@@ -991,6 +1127,319 @@ def cmd_doctor(a):
         doctor_container(d, a)
     print(f"\n{d.fails} problem(s), {d.warns} warning(s)")
     sys.exit(1 if d.fails else 0)
+
+
+# ----------------------------------------------------------------------------------------------------- audit
+# Checks a container of this project (the running one, else a throwaway started like `serve`) against ANSSI-FT-082
+# "Recommandations de sécurité relatives aux déploiements de conteneur Docker" (v1.0, 2020-09-23), R1-R16, plus a few
+# checks outside it (marked +). Evidence comes from `docker inspect`, `docker info` and the container's own /proc.
+
+AUDIT_LEVELS = {
+    "PASS": "meets the recommendation",
+    "PART": "partly meets it (detail says what is missing)",
+    "FAIL": "does not meet it, and openjail or this project's config could",
+    "HOST": "not met; needs the host's admin (Docker daemon or kernel setting)",
+    "DEV": "deliberate deviation (reason given)",
+    "N/A": "does not apply",
+    "INFO": "context, no verdict",
+}
+SENSITIVE_UNDER = ("/proc", "/sys", "/dev", "/boot", "/etc", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/root",
+                   "/var/lib/docker", "/run", "/var/run")
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL", re.I)
+REMOTE_LOG_DRIVERS = {"syslog", "gelf", "fluentd", "awslogs", "splunk", "gcplogs", "logentries", "etwlogs"}
+
+
+class Audit:
+    def __init__(self):
+        self.counts = {}
+
+    def say(self, rid, level, what, detail="", hint=""):
+        self.counts[level] = self.counts.get(level, 0) + 1
+        print(f"{rid:6}{level:5} {what}" + (f": {detail}" if detail else ""))
+        if hint:
+            print(f"{'':11}-> {hint}")
+
+
+def human(n):
+    for u in "bkmgt":
+        if n < 1024 or u == "t":
+            return f"{n:g}{u}" if u != "b" else f"{n}b"
+        n /= 1024
+
+
+def sensitive_source(src):
+    home = str(Path.home())
+    if src in ("/", home):
+        return True
+    if any(src == p or src.startswith(p + "/") for p in SENSITIVE_UNDER):
+        return True
+    return any(src == f"{home}/{d}" or src.startswith(f"{home}/{d}/")
+               for d in (".ssh", ".gnupg", ".docker", ".aws", ".kube", ".config/gcloud", ".password-store"))
+
+
+def audit_inside(name):
+    """Facts from inside the container: its own capabilities, no_new_privs, seccomp, LSM label, user namespaces."""
+    sh = ("grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status; "
+          "echo \"lsm: $(cat /proc/self/attr/apparmor/current 2>/dev/null || cat /proc/self/attr/current 2>/dev/null)\"; "
+          "if unshare -U true 2>/dev/null; then echo 'userns: allowed'; else echo 'userns: blocked'; fi; "
+          "for f in memory.max memory/memory.limit_in_bytes pids.max pids/pids.max cpu.max cpu/cpu.cfs_quota_us "
+          "cpu,cpuacct/cpu.cfs_quota_us; do [ -r /sys/fs/cgroup/$f ] && echo \"cg $f: $(cat /sys/fs/cgroup/$f)\"; done")
+    out = subprocess.run(["docker", "exec", name, "sh", "-c", sh], capture_output=True, text=True).stdout
+    return {k.strip(): v.strip() for k, v in (l.split(":", 1) for l in out.splitlines() if ":" in l)}
+
+
+def enforced(ins):
+    """What the kernel applies, from the container's cgroup files: {memory, pids, cpu: True/False}, None if unknown.
+    (Rootless Docker on cgroup v1, or without delegated controllers, accepts limits and ignores them.)"""
+    def first(*names):
+        return next((ins[f"cg {n}"] for n in names if f"cg {n}" in ins), None)
+    mem, pids = first("memory.max", "memory/memory.limit_in_bytes"), first("pids.max", "pids/pids.max")
+    cpu = first("cpu.max", "cpu/cpu.cfs_quota_us", "cpu,cpuacct/cpu.cfs_quota_us")
+    return {"memory": None if mem is None else mem != "max" and int(mem) < 1 << 62,
+            "pids": None if pids is None else pids != "max",
+            "cpu": None if cpu is None else cpu.split()[0] not in ("max", "-1")}
+
+
+def audit_host(au, info):
+    print(f"host: Docker {info.get('ServerVersion', '?')}, {'rootless' if rootless() else 'rootful'}, "
+          f"cgroup v{info.get('CgroupVersion', '?')}, log driver {info.get('LoggingDriver', '?')}")
+    for w in info.get("Warnings") or []:
+        print(f"      docker info: {w.strip()}")
+    print()
+
+
+def audit_container(au, a, name, temp, info):
+    c = json.loads(subprocess.run(["docker", "inspect", name], capture_output=True, text=True, check=True).stdout)[0]
+    hc, cfg = c["HostConfig"], c["Config"]
+    ins = audit_inside(name)
+    sec = " ".join(info.get("SecurityOptions") or [])
+    mounts = c.get("Mounts") or []
+    nets = list((c.get("NetworkSettings") or {}).get("Networks") or {})
+    netmode = hc.get("NetworkMode") or ""
+    print(f"container: {name} ({'throwaway, removed afterwards' if temp else 'running'}), image {cfg.get('Image')}, "
+          f"role {cfg.get('Labels', {}).get('openjail.role')}\n")
+
+    # 2.1 file systems and devices
+    bad = [m["Source"] for m in mounts if m.get("Source") in ("/", "/proc", "/sys", "/dev")
+           or any(m.get("Source", "").startswith(p + "/") for p in ("/proc", "/sys", "/dev"))]
+    if hc.get("Privileged"):
+        au.say("R1", "FAIL", "privileged container")
+    elif bad:
+        au.say("R1", "FAIL", "host system directories mounted", ", ".join(bad), "remove them from [[mounts]]")
+    else:
+        au.say("R1", "PASS", "not privileged; no host /, /proc, /sys or /dev mounted")
+    devs = hc.get("Devices") or []
+    if not devs:
+        au.say("R2", "PASS", "no host devices")
+    else:
+        au.say("R2", "PART", "host devices", ", ".join(f"{d['PathOnHost']} ({d.get('CgroupPermissions')})" for d in devs)
+               + (f"; extra groups {', '.join(hc.get('GroupAdd') or [])}" if hc.get("GroupAdd") else ""),
+               "gpu = amd needs them for ROCm; all of /dev/dri with rwm is wider than the render nodes it uses")
+
+    # 2.2 namespaces and network
+    if netmode == "host":
+        au.say("R3", "FAIL", "host network")
+    elif netmode in ("default", "bridge") or "bridge" in nets:
+        au.say("R3", "FAIL", "on Docker's default bridge (docker0)", "",
+               "openjail has no per-project network yet; the daemon-side fix (--bridge=none) needs the host's admin")
+    elif netmode == "none":
+        au.say("R3", "PASS", "no network")
+    else:
+        au.say("R3", "PASS", f"network {', '.join(nets) or netmode}")
+    au.say("R4", "FAIL" if netmode == "host" else "PASS", "host network shared" if netmode == "host" else
+           "own network interface (not --network host)")
+    ports = {k: v for k, v in (hc.get("PortBindings") or {}).items() if v}
+    detail = ("published ports: " + ", ".join(ports)) if ports else "no published ports"
+    others, icc = [], "true"
+    for n in nets:
+        r = subprocess.run(["docker", "network", "inspect", n, "-f", "{{json .}}"], capture_output=True, text=True)
+        if r.returncode == 0:
+            ni = json.loads(r.stdout)
+            others += [v.get("Name") for k, v in (ni.get("Containers") or {}).items() if k != c["Id"]]
+            icc = (ni.get("Options") or {}).get("com.docker.network.bridge.enable_icc", "true")
+    if nets and icc == "true":
+        au.say("R5", "PART", detail + f"; network shared with every container on it, traffic between them allowed "
+               f"({len(others)} other(s) now" + (": " + ", ".join(others[:5]) if others else "") + ")",
+               "a per-project network would isolate it (planned)")
+    else:
+        au.say("R5", "PART" if ports else "PASS", detail)
+    if not temp and TOOL == "opencode":
+        st = subprocess.run(["docker", "exec", name, "opencode", "service", "status"], capture_output=True, text=True)
+        if "0.0.0.0" in st.stdout + st.stderr:
+            au.say("R5", "PART", "opencode service listens on all container addresses (set by `openjail web`)", "",
+                   "reachable from the host and every container on its network; only the login protects it")
+    modes = {k: hc.get(f"{k}Mode") or "private" for k in ("Pid", "Ipc", "UTS")}
+    if "host" in modes.values():
+        au.say("R6", "FAIL", "host namespace shared", ", ".join(f"{k} host" for k, v in modes.items() if v == "host"))
+    elif any(v.startswith("container:") for v in modes.values()):
+        au.say("R6", "PART", "namespace shared with another container", ", ".join(f"{k} {v}" for k, v in modes.items()))
+    else:
+        au.say("R6", "PASS", "own PID, IPC and UTS namespaces", ", ".join(f"{k.lower()} {v}" for k, v in modes.items()))
+    remap = "name=userns" in sec and hc.get("UsernsMode") != "host"
+    if rootless():
+        au.say("R7", "PASS", "rootless Docker: the container's root is your own uid on the host")
+    elif remap:
+        au.say("R7", "PASS", "user namespace remapping (userns-remap)")
+    else:
+        au.say("R7", "HOST", "host user namespace shared (no userns-remap, no rootless Docker)", "",
+               "daemon setting; userns-remap breaks openjail's file ownership, rootless Docker is the workable route")
+    blocked = ins.get("userns") == "blocked"
+    au.say("R7", "PASS" if blocked else "FAIL", "new user namespaces inside the container",
+           "blocked (seccomp)" if blocked else ins.get("userns", "not checked"))
+    uns = None
+    for f in ("/proc/sys/kernel/unprivileged_userns_clone", "/proc/sys/user/max_user_namespaces"):
+        try:
+            uns = (f, Path(f).read_text().strip())
+            break
+        except OSError:
+            pass
+    if rootless():
+        au.say("R7+", "N/A", "rootless Docker needs unprivileged user namespaces on the host")
+    elif uns and uns[1] == "0":
+        au.say("R7+", "PASS", f"unprivileged user namespaces disabled ({uns[0]} = 0)")
+    else:
+        au.say("R7+", "HOST", "unprivileged user namespaces allowed on the host",
+               f"{uns[0]} = {uns[1]}" if uns else "setting not found",
+               "disable them by sysctl (admin); this rules out rootless Docker and breaks Chromium/Electron sandboxes")
+    user = cfg.get("User") or "0"
+    nonroot = rootless() or user.split(":")[0] not in ("0", "root")
+    capeff = int(ins.get("CapEff", "1"), 16) if re.fullmatch(r"[0-9a-fA-F]+", ins.get("CapEff", "")) else None
+    nnp = ins.get("NoNewPrivs") == "1"
+    if rootless() or remap:
+        au.say("R7-", "N/A", "the host user namespace is not shared")
+    else:
+        mit = [f"uid {user.split(':')[0]}" + ("" if nonroot else " (root!)"), "no capabilities" if capeff == 0 else
+               "capabilities left", "no-new-privileges" if nnp else "privileges can be gained"]
+        au.say("R7-", "PASS" if nonroot and capeff == 0 and nnp else "FAIL",
+               "host user namespace shared, mitigated", ", ".join(mit))
+
+    # 2.3 capabilities
+    added = hc.get("CapAdd") or []
+    dropped_all = any(x.upper() in ("ALL", "CAP_ALL") for x in hc.get("CapDrop") or [])
+    if added:
+        au.say("R8", "FAIL", "capabilities added", ", ".join(added))
+    elif dropped_all and capeff == 0:
+        au.say("R8", "PASS", "--cap-drop ALL; effective capabilities 0")
+    else:
+        au.say("R8", "FAIL", "capabilities left", f"cap-drop ALL: {dropped_all}, CapEff {ins.get('CapEff', '?')}")
+    au.say("R8-", "N/A", "no capability added")
+
+    # 2.4 resources
+    cp = hc.get("CgroupParent") or ""
+    au.say("R9", "FAIL" if cp else "PASS", f"cgroup parent {cp}" if cp else "own control groups (no --cgroup-parent)")
+    enf = enforced(ins)
+    lost = "set but not applied by the kernel"
+    lost_hint = "rootless Docker needs cgroup v2 with the controllers delegated to the user (systemd Delegate=, admin)"
+    mem, swap = hc.get("Memory") or 0, hc.get("MemorySwap") or 0
+    noswap = any("swap limit" in w.lower() for w in info.get("Warnings") or [])
+    if mem and enf["memory"] is False:
+        au.say("R10", "HOST", f"memory {human(mem)} {lost}", "", lost_hint)
+    elif not mem:
+        au.say("R10", "FAIL", "no memory limit", "", '[limits] memory in openjail.toml (default: 3/4 of host RAM; "none" removes it)')
+    else:
+        s = "no swap" if swap == mem else "unlimited swap" if swap == -1 else f"RAM + swap {human(swap)}" if swap else "swap: Docker default (2x)"
+        lvl = "PART" if swap in (-1, 0) or noswap else "PASS"
+        au.say("R10", lvl, f"memory {human(mem)}, {s}" + ("; this kernel does not enforce swap limits" if noswap else ""))
+    cpus = (hc.get("NanoCpus") or 0) / 1e9 or ((hc.get("CpuQuota") or 0) / (hc.get("CpuPeriod") or 100000))
+    if cpus and enf["cpu"] is False:
+        au.say("R11", "HOST", f"{cpus:g} CPU(s) {lost}", "", lost_hint)
+    else:
+        au.say("R11", "PASS" if cpus else "FAIL", f"{cpus:g} CPU(s)" if cpus else "no CPU limit",
+               "" if cpus else '[limits] cpus in openjail.toml (default: 3/4 of host CPUs; "none" removes it)')
+    pl = hc.get("PidsLimit") or 0
+    if pl > 0 and enf["pids"] is False:
+        au.say("+pids", "HOST", f"process limit {pl} {lost}", "", lost_hint)
+    else:
+        au.say("+pids", "PASS" if pl > 0 else "FAIL", f"process limit {pl}" if pl > 0 else "no process limit (CIS 5.28)",
+               "" if pl > 0 else '[limits] pids in openjail.toml (default 4096)')
+    ro = bool(hc.get("ReadonlyRootfs"))
+    au.say("R12", "PASS" if ro else "FAIL", "read-only root filesystem" if ro else "writable root filesystem")
+    au.say("R12-", "N/A", "root filesystem read-only")
+    au.say("R12--", "N/A", "root filesystem read-only")
+    tmp = next((m for m in mounts if m.get("Destination") == "/tmp"), None)
+    if "/tmp" in (hc.get("Tmpfs") or {}) or (tmp and tmp.get("Type") == "tmpfs"):
+        au.say("R13", "PASS", "/tmp is a tmpfs")
+    else:
+        au.say("R13", "DEV", "/tmp is a host directory", (tmp or {}).get("Source", "?"),
+               "deliberate: a tmpfs /tmp broke opencode; `openjail gc` deletes old files in it")
+    std = {"/workspace", HOME, "/tmp"}
+    rw = [m for m in mounts if m.get("RW")]
+    extra_rw = [m["Destination"] for m in rw if m["Destination"] not in std]
+    au.say("R14", "PART", "writable bind mounts without a size limit",
+           ", ".join(m["Destination"] for m in rw) + f"; {len(mounts) - len(rw)} read-only mount(s)",
+           "Docker cannot cap a bind mount: disk quotas on the host's filesystem (admin)")
+    own = (str(data_dir()) + "/", str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail") + "/")
+    sens = [m["Source"] for m in mounts if sensitive_source(m.get("Source", "")) and not m["Source"].startswith(own)]
+    secrets_env = sorted({e.split("=", 1)[0] for e in cfg.get("Env") or [] if SECRET_ENV.search(e.split("=", 1)[0])})
+    if sens:
+        au.say("R15", "FAIL", "sensitive host paths mounted", ", ".join(sens), "remove them from [[mounts]]")
+    elif extra_rw:
+        au.say("R15", "PART", "extra writable mounts", ", ".join(extra_rw), "rw = true in [[mounts]]: keep it to what the agent must change")
+    else:
+        au.say("R15", "PASS", "no sensitive host paths; config and identity files mounted read-only")
+    if secrets_env:
+        au.say("R15", "INFO", "environment variables that look like secrets, readable by the agent", ", ".join(secrets_env))
+    if PRJ.cfg.get("web_password"):
+        au.say("R15", "INFO", "web_password is readable by the agent (service settings in its home)")
+
+    # 2.5 logging
+    drv = (hc.get("LogConfig") or {}).get("Type", "?")
+    note = ("little reaches it: nothing for serve/run, the TUI screen for `openjail opencode`; opencode's own log is "
+            "<data dir>/<hash>/home/.local/share/opencode/log/")
+    if drv in REMOTE_LOG_DRIVERS:
+        au.say("R16", "PASS", f"log driver {drv}", "", note)
+    else:
+        au.say("R16", "HOST", f"log driver {drv}: logs stay on this host"
+               + (" and go with the container (--rm)" if drv in ("json-file", "local") else ""), "",
+               "daemon setting (log-driver in daemon.json, admin); " + note)
+    au.say("R16-", "N/A", "no log shipping inside the container (air-gapped targets)")
+
+    # outside the note
+    au.say("+user", "PASS" if nonroot else "FAIL", f"runs as uid {user}" + (" (rootless: you on the host)" if rootless() else ""))
+    au.say("+nnp", "PASS" if nnp else "FAIL", "no-new-privileges" + ("" if nnp else ": off"))
+    so = " ".join(hc.get("SecurityOpt") or [])
+    sc = ins.get("Seccomp")
+    au.say("+secc", "PASS" if sc == "2" and "seccomp=unconfined" not in so else "FAIL",
+           "seccomp filter (Docker's default profile)" if sc == "2" else f"seccomp mode {sc or '?'}")
+    aa, lsm = c.get("AppArmorProfile") or "", ins.get("lsm", "")
+    if aa and aa != "unconfined":
+        au.say("+lsm", "PASS", f"AppArmor profile {aa}")
+    elif c.get("ProcessLabel"):
+        au.say("+lsm", "PASS", f"SELinux label {c['ProcessLabel']}")
+    else:
+        au.say("+lsm", "HOST", "no AppArmor or SELinux confinement", lsm and f"label {lsm}",
+               "advised by the note (out of its scope): AppArmor enabled on the host gives Docker's default profile")
+    if rootless():
+        au.say("+sock", "PASS", "rootless daemon: Docker access is not root on the host")
+    else:
+        au.say("+sock", "HOST", "you can drive a rootful Docker daemon: that is root-equivalent on this host", "",
+               "residual risk named by the note; rootless Docker removes it")
+    if any(h.startswith("host.docker.internal:") for h in hc.get("ExtraHosts") or []):
+        gw = gateway_ip()
+        ports = sorted({p for ip, p in tcp_listeners() if ip in ("0.0.0.0", "::", gw)})
+        au.say("+host", "INFO", "host.docker.internal: host services on all addresses or the bridge gateway "
+               f"({gw}) are reachable", "TCP ports " + (", ".join(map(str, ports)) or "none") + " (seen from this host's network namespace)")
+
+
+def cmd_audit(a):
+    """Check a container of this project against ANSSI-FT-082 (Docker deployment recommendations); exit 1 on a FAIL."""
+    if DRY:
+        return print("docker", *run_args(a, "audit", detach=True))
+    au = Audit()
+    print("openjail audit: ANSSI-FT-082 v1.0 (2020), recommendations R1-R16; + = outside the note\n")
+    r = subprocess.run(["docker", "info", "-f", "{{json .}}"], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("docker is not usable: run `openjail doctor`")
+    info = json.loads(r.stdout)
+    audit_host(au, info)
+    try:
+        with probe_container(a, "audit") as (name, temp):
+            audit_container(au, a, name, temp, info)
+    except ProbeError as e:
+        sys.exit(f"no container to audit: {e}")
+    print("\n" + ", ".join(f"{au.counts[k]} {k}" for k in AUDIT_LEVELS if k in au.counts))
+    print("levels: " + "; ".join(f"{k} {v}" for k, v in AUDIT_LEVELS.items()))
+    sys.exit(1 if au.counts.get("FAIL") else 0)
 
 
 def cmd_gc(a):
@@ -1283,6 +1732,7 @@ def main():
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("doctor", cmd_doctor, "check host, Docker, project config and model providers; print fixes")
+    add("audit", cmd_audit, "check this project's container against ANSSI's Docker recommendations (ANSSI-FT-082)")
     add("migrate", cmd_migrate, "one-time: copy the old per-project Docker volumes into the data dir (~/.local/share/openjail)",
         project=False).add_argument("--remove", action="store_true", help="delete each volume once copied")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
