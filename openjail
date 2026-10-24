@@ -1150,14 +1150,20 @@ REMOTE_LOG_DRIVERS = {"syslog", "gelf", "fluentd", "awslogs", "splunk", "gcplogs
 
 
 class Audit:
-    def __init__(self):
-        self.counts = {}
+    def __init__(self, as_json=False):
+        self.counts, self.results, self.facts, self.json = {}, [], {}, as_json
 
     def say(self, rid, level, what, detail="", hint=""):
         self.counts[level] = self.counts.get(level, 0) + 1
-        print(f"{rid:6}{level:5} {what}" + (f": {detail}" if detail else ""))
-        if hint:
-            print(f"{'':11}-> {hint}")
+        self.results.append({"id": rid, "level": level, "what": what, "detail": detail, "hint": hint})
+        if not self.json:
+            print(f"{rid:6}{level:5} {what}" + (f": {detail}" if detail else ""))
+            if hint:
+                print(f"{'':11}-> {hint}")
+
+    def text(self, line=""):
+        if not self.json:
+            print(line)
 
 
 def human(n):
@@ -1201,11 +1207,14 @@ def enforced(ins):
 
 
 def audit_host(au, info):
-    print(f"host: Docker {info.get('ServerVersion', '?')}, {'rootless' if rootless() else 'rootful'}, "
-          f"cgroup v{info.get('CgroupVersion', '?')}, log driver {info.get('LoggingDriver', '?')}")
+    au.facts["host"] = {"docker": info.get("ServerVersion"), "rootless": rootless(), "cgroup": info.get("CgroupVersion"),
+                        "log_driver": info.get("LoggingDriver"), "security_options": info.get("SecurityOptions") or [],
+                        "warnings": [w.strip() for w in info.get("Warnings") or []]}
+    au.text(f"host: Docker {info.get('ServerVersion', '?')}, {'rootless' if rootless() else 'rootful'}, "
+            f"cgroup v{info.get('CgroupVersion', '?')}, log driver {info.get('LoggingDriver', '?')}")
     for w in info.get("Warnings") or []:
-        print(f"      docker info: {w.strip()}")
-    print()
+        au.text(f"      docker info: {w.strip()}")
+    au.text()
 
 
 def audit_container(au, a, name, temp, info):
@@ -1216,8 +1225,10 @@ def audit_container(au, a, name, temp, info):
     mounts = c.get("Mounts") or []
     nets = list((c.get("NetworkSettings") or {}).get("Networks") or {})
     netmode = hc.get("NetworkMode") or ""
-    print(f"container: {name} ({'throwaway, removed afterwards' if temp else 'running'}), image {cfg.get('Image')}, "
-          f"role {cfg.get('Labels', {}).get('openjail.role')}\n")
+    au.facts["container"] = {"name": name, "throwaway": temp, "image": cfg.get("Image"), "tool": TOOL,
+                             "role": (cfg.get("Labels") or {}).get("openjail.role")}
+    au.text(f"container: {name} ({'throwaway, removed afterwards' if temp else 'running'}), image {cfg.get('Image')}, "
+            f"role {cfg.get('Labels', {}).get('openjail.role')}\n")
 
     # 2.1 file systems and devices
     bad = [m["Source"] for m in mounts if m.get("Source") in ("/", "/proc", "/sys", "/dev")
@@ -1425,8 +1436,8 @@ def cmd_audit(a):
     """Check a container of this project against ANSSI-FT-082 (Docker deployment recommendations); exit 1 on a FAIL."""
     if DRY:
         return print("docker", *run_args(a, "audit", detach=True))
-    au = Audit()
-    print("openjail audit: ANSSI-FT-082 v1.0 (2020), recommendations R1-R16; + = outside the note\n")
+    au = Audit(a.json)
+    au.text("openjail audit: ANSSI-FT-082 v1.0 (2020), recommendations R1-R16; + = outside the note\n")
     r = subprocess.run(["docker", "info", "-f", "{{json .}}"], capture_output=True, text=True)
     if r.returncode:
         sys.exit("docker is not usable: run `openjail doctor`")
@@ -1437,8 +1448,13 @@ def cmd_audit(a):
             audit_container(au, a, name, temp, info)
     except ProbeError as e:
         sys.exit(f"no container to audit: {e}")
-    print("\n" + ", ".join(f"{au.counts[k]} {k}" for k in AUDIT_LEVELS if k in au.counts))
-    print("levels: " + "; ".join(f"{k} {v}" for k, v in AUDIT_LEVELS.items()))
+    if au.json:
+        print(json.dumps({"format": "openjail-audit/1", "reference": "ANSSI-FT-082 v1.0 (2020-09-23)",
+                          "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "project": str(PRJ.root),
+                          **au.facts, "counts": au.counts, "levels": AUDIT_LEVELS, "results": au.results}, indent=2))
+    else:
+        print("\n" + ", ".join(f"{au.counts[k]} {k}" for k in AUDIT_LEVELS if k in au.counts))
+        print("levels: " + "; ".join(f"{k} {v}" for k, v in AUDIT_LEVELS.items()))
     sys.exit(1 if au.counts.get("FAIL") else 0)
 
 
@@ -1732,7 +1748,8 @@ def main():
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("doctor", cmd_doctor, "check host, Docker, project config and model providers; print fixes")
-    add("audit", cmd_audit, "check this project's container against ANSSI's Docker recommendations (ANSSI-FT-082)")
+    add("audit", cmd_audit, "check this project's container against ANSSI's Docker recommendations (ANSSI-FT-082)"
+        ).add_argument("--json", action="store_true", help="machine-readable output (one JSON document on stdout)")
     add("migrate", cmd_migrate, "one-time: copy the old per-project Docker volumes into the data dir (~/.local/share/openjail)",
         project=False).add_argument("--remove", action="store_true", help="delete each volume once copied")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")

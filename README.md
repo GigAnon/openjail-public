@@ -60,7 +60,7 @@ openjail web [name]            # browser UI on the container's IP: one-time link
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
-openjail audit                 # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
+openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -142,7 +142,9 @@ Docker access, process limit, host services reachable through `host.docker.inter
 `docker inspect`, `docker info` and the container's own `/proc` and cgroup files, so a limit the kernel does not apply
 is reported as such. Levels: PASS, PART (partly met), FAIL (openjail or the project's config could meet it), HOST
 (needs the host's admin: daemon or kernel setting), DEV (deliberate deviation, reason given), N/A, INFO. Exit code 1
-on any FAIL. Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
+on any FAIL. `--json` prints one JSON document instead (`"format": "openjail-audit/1"`: host and container facts,
+`counts`, `levels`, and `results`, a list of `{id, level, what, detail, hint}`); errors still go to stderr as text.
+Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
 
 ## What it does
 
