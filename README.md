@@ -60,6 +60,7 @@ openjail web [name]            # browser UI on the container's IP: one-time link
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
+openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
@@ -119,7 +120,7 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
 Run it from the project. It checks, and prints a fix for each problem (exit code 1 if anything failed):
 
 - Docker: installed, daemon reachable, usable by you (else: the `docker` group), version 20.10 or later; rootless
-  mode and SELinux enforcing are flagged.
+  mode (and rootless on cgroup v1, which ignores `[limits]`) and SELinux enforcing are flagged.
 - Python 3.11+ (checked by the script itself before anything else runs).
 - The data dir and the workspace can run programs (a `noexec` mount breaks opencode); network filesystems are flagged.
 - Project: which opencode config root is used and why, files misplaced in `config/`, the template's placeholder git
@@ -132,10 +133,26 @@ Run it from the project. It checks, and prints a fix for each problem (exit code
 
 It only contacts the hosts named in your provider config.
 
+## Security audit: `openjail audit`
+
+Checks a container of this project (the running one, else a throwaway one started like `serve`) against ANSSI-FT-082,
+"Recommandations de sécurité relatives aux déploiements de conteneur Docker" (v1.0, 2020), one line per
+recommendation R1-R16, plus checks outside the note (marked `+`: user, no-new-privileges, seccomp, AppArmor/SELinux,
+Docker access, process limit, host services reachable through `host.docker.internal`). Evidence comes from
+`docker inspect`, `docker info` and the container's own `/proc` and cgroup files, so a limit the kernel does not apply
+is reported as such. Levels: PASS, PART (partly met), FAIL (openjail or the project's config could meet it), HOST
+(needs the host's admin: daemon or kernel setting), DEV (deliberate deviation, reason given), N/A, INFO. Exit code 1
+on any FAIL. `--json` prints one JSON document instead (`"format": "openjail-audit/1"`: host and container facts,
+`counts`, `levels`, and `results`, a list of `{id, level, what, detail, hint}`); errors still go to stderr as text.
+Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
+
 ## What it does
 
-- Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic).
+- Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected
+  from `docker info`; `OPENJAIL_ROOTLESS=1|0` overrides), the container runs as its uid 0, which the daemon maps to
+  you: files it writes are yours on the host. GPU access and `openjail web` are untested in that mode.
 - Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, default bridge network.
+- Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default.
 - Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
   else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
   `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
@@ -183,10 +200,19 @@ GIT_AUTHOR_NAME = "Your Name"         # git identity (filled from the host's git
 GIT_AUTHOR_EMAIL = "you@example.com"
 GIT_COMMITTER_NAME = "Your Name"
 GIT_COMMITTER_EMAIL = "you@example.com"
+[limits]                               # resource caps; a missing key gets a default computed from the host
+memory = "24g"                         # default: 3/4 of the host's RAM
+memory_swap = "24g"                    # RAM + swap; default: same as memory (no swap); "-1" = unlimited swap
+cpus = 12                              # default: 3/4 of the host's CPUs (more than the host has is lowered to it)
+pids = 4096                            # processes and threads; default 4096
 [[mounts]]
 src = "~/models"
 dst = "/models"                        # read-only unless rw = true
 ```
+
+`"none"` removes a limit. The defaults are computed on each start from the host running the container, so a jail dir
+moved to another machine adapts; `openjail init` writes them, commented, for the host it runs on. Rootless Docker
+applies limits only on cgroup v2 with the controllers delegated to users (`openjail doctor` warns on cgroup v1).
 
 The config root's `plugin/` and `plugins/` folders are created if missing, so they are always mounted. A running container keeps the config it started with: `run`, `join` and `opencode` only attach. Use
 `openjail reload` after editing the toml, the Dockerfile or the opencode config root (openjail warns when
