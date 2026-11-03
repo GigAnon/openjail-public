@@ -146,7 +146,30 @@ on any FAIL. `--json` prints one JSON document instead (`"format": "openjail-aud
 `counts`, `levels`, and `results`, a list of `{id, level, what, detail, hint}`); errors still go to stderr as text.
 Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
 
-## What it does
+## Podman
+
+openjail runs on Podman as well as Docker, from the same script and image. The engine is `$OPENJAIL_ENGINE`
+(`docker` or `podman`), else `docker` if it is on PATH (Podman's `docker` shim from `podman-docker` counts as Podman),
+else `podman`. `openjail doctor` says which one it uses.
+
+Rootless Podman (the default for a normal user) is the main reason to use it: no daemon and no `docker` group, which is
+root-equivalent on the host. With it, openjail adds `--userns=keep-id` (the container runs as your uid, files it writes
+are yours) and a seccomp profile derived from Podman's default with Docker's rules for `clone`, `clone3`, `unshare`
+and `setns`: Podman's own profile lets a process in the container create user namespaces, Docker's does not. The
+derived profile is written to `~/.cache/openjail/`. `export` from Podman saves images under `docker.io/<name>`, so a
+bundle made with either engine loads into the other under the names openjail expects.
+
+Differences, rootless Podman:
+- `openjail web` does not work: the container's address is not reachable from the host (the port would have to be
+  published; not done).
+- Resource limits need cgroup v2 with the controllers delegated to users; on cgroup v1 Podman drops them (doctor
+  warns, audit reports HOST).
+- `gpu = "amd"` uses `--group-add keep-groups`, which needs the crun runtime (untested).
+- Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
+- `host.docker.internal` is added by `--add-host ...:host-gateway`, which Podman accepts from 4.7 or so (4.9 tested;
+  Debian 12's 4.3 untested).
+- Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
+
 
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected
   from `docker info`; `OPENJAIL_ROOTLESS=1|0` overrides), the container runs as its uid 0, which the daemon maps to
