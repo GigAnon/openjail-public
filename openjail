@@ -42,24 +42,68 @@ OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export
 ENGINE = None
 
 
+ENGINE_WHY = ""
+_PODMAN_INFO = {}
+
+
+def podman_shim():
+    """True when `docker` on PATH is Podman's shim (package podman-docker)."""
+    if "shim" not in _PODMAN_INFO:
+        v = ""
+        if shutil.which("docker"):
+            try:
+                v = subprocess.run(["docker", "--version"], capture_output=True, text=True, timeout=10).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        _PODMAN_INFO["shim"] = "podman" in v.lower()
+    return _PODMAN_INFO["shim"]
+
+
+def podman_rootless_ok():
+    """`podman info` answers and runs rootless (as a normal user). Its JSON is kept for engine_info()."""
+    if "ok" not in _PODMAN_INFO:
+        ok = False
+        if shutil.which("podman"):
+            try:
+                r = subprocess.run(["podman", "info", "--format", "{{json .}}"], capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    _PODMAN_INFO["json"] = r.stdout
+                    ok = bool(((json.loads(r.stdout).get("host") or {}).get("security") or {}).get("rootless"))
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pass
+        _PODMAN_INFO["ok"] = ok
+    return _PODMAN_INFO["ok"]
+
+
 def engine():
-    """The container engine's command: $OPENJAIL_ENGINE (docker or podman), else `docker` if it is on PATH (Podman's
-    `docker` shim counts as podman), else `podman`."""
-    global ENGINE
+    """The container engine: $OPENJAIL_ENGINE, else `engine` in the project's openjail.toml, else rootless Podman when
+    it works (no daemon, no root-equivalent group), else Docker, else Podman (rootful, e.g. as root)."""
+    global ENGINE, ENGINE_WHY
     if ENGINE is None:
-        e = os.environ.get("OPENJAIL_ENGINE", "").strip().lower()
-        if e and e not in ("docker", "podman"):
-            sys.exit(f"OPENJAIL_ENGINE={e}: docker or podman")
-        if not e:
-            e = "docker" if shutil.which("docker") or not shutil.which("podman") else "podman"
-            if e == "docker" and shutil.which("podman"):
-                try:
-                    v = subprocess.run(["docker", "--version"], capture_output=True, text=True, timeout=10).stdout
-                except (OSError, subprocess.TimeoutExpired):
-                    v = ""
-                e = "podman" if "podman" in v.lower() else e
-        ENGINE = e
+        for e, why in ((os.environ.get("OPENJAIL_ENGINE"), "OPENJAIL_ENGINE"),
+                       ((PRJ.cfg.get("engine") if PRJ else None), "engine in openjail.toml")):
+            if e:
+                e = str(e).strip().lower()
+                if e not in ("docker", "podman"):
+                    sys.exit(f"{why} = {e}: docker or podman")
+                break
+        else:
+            if podman_rootless_ok():
+                e, why = "podman", "rootless Podman found"
+            elif shutil.which("docker") and not podman_shim():
+                e, why = "docker", "Docker found" + (" (Podman not usable rootless)" if shutil.which("podman") else "")
+            else:
+                e, why = "podman", "only Podman found"
+        ENGINE, ENGINE_WHY = e, why
     return ENGINE
+
+
+def other_engine():
+    """The other engine, when it is installed separately (Podman's docker shim is the same store): else None."""
+    o = "docker" if podman() else "podman"
+    if not shutil.which(o) or (o == "docker" and podman_shim()) or (o == "podman" and podman_shim()):
+        return None
+    return o
 
 
 def podman():
@@ -147,10 +191,14 @@ def host_alias_args():
 
 
 def _engine_info():
-    r = subprocess.run([engine(), "info", "--format", "{{json .}}"], capture_output=True, text=True)
-    if r.returncode:
-        return None
-    i = json.loads(r.stdout)
+    if podman() and _PODMAN_INFO.get("json"):
+        out = _PODMAN_INFO["json"]
+    else:
+        r = subprocess.run([engine(), "info", "--format", "{{json .}}"], capture_output=True, text=True)
+        if r.returncode:
+            return None
+        out = r.stdout
+    i = json.loads(out)
     if not podman():
         return i
     h = i.get("host") or {}
@@ -250,6 +298,7 @@ def phash(p):
 
 TEMPLATE = """# openjail project config. This directory is never mounted into the container.
 # gpu = "amd"
+# engine = "podman"                   # docker or podman; default: rootless Podman if it works, else Docker
 # config_dir = "~/.config/opencode"   # opencode config root; default: this jail's opencode/ folder if it exists
 #                                     # (next to config/ and workspace/), else ~/.config/opencode
 # web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
@@ -532,14 +581,19 @@ def check_fingerprint(a, name):
               "`openjail reload` to apply the current one", file=sys.stderr)
 
 
-def labelled(label, all_=False):
+def labelled(label, all_=False, eng=None):
     """Containers with that label: [(name, labels, status)]. ps lists the ids, inspect the rest (Docker's and Podman's
-    ps templates differ; their inspect output agrees on these fields)."""
-    ids = subprocess.run([engine(), "ps", "-q", *(["-a"] if all_ else []), "--filter", f"label={label}"],
-                         capture_output=True, text=True, check=True).stdout.split()
+    ps templates differ; their inspect output agrees on these fields). eng: another engine, best effort."""
+    e = eng or engine()
+    try:
+        r = subprocess.run([e, "ps", "-q", *(["-a"] if all_ else []), "--filter", f"label={label}"],
+                           capture_output=True, text=True, check=not eng, timeout=None if not eng else 20)
+    except subprocess.TimeoutExpired:
+        return []
+    ids = r.stdout.split() if r.returncode == 0 else []
     if not ids:
         return []
-    r = subprocess.run([engine(), "inspect", *ids], capture_output=True, text=True)  # a container may be gone by now
+    r = subprocess.run([e, "inspect", *ids], capture_output=True, text=True)  # a container may be gone by now
     try:
         found = json.loads(r.stdout or "[]")
     except ValueError:
@@ -603,6 +657,33 @@ def prepare_home(a, home):
             t.touch()
 
 
+def other_engine_guard():
+    """One container per project and tool: refuse to start one while the other engine runs it (each engine sees only
+    its own containers, and both would share the project's home)."""
+    o = other_engine()
+    if not o:
+        return
+    there = [n for n, lab, _ in labelled(f"openjail.project={PRJ.hash}", eng=o)
+             if (lab.get("openjail.tool") or "opencode") == TOOL]
+    if there:
+        sys.exit(f"this project runs under {o} ({', '.join(there)}): stop it with `OPENJAIL_ENGINE={o} openjail stop`, "
+                 f"or keep using {o} (OPENJAIL_ENGINE={o}, or engine = \"{o}\" in openjail.toml)")
+
+
+def check_image(img):
+    """A missing image is an error (never pulled); say how to get it, from the other engine if it has it."""
+    if subprocess.run([engine(), "image", "inspect", img], capture_output=True).returncode == 0:
+        return
+    o = other_engine()
+    if o and subprocess.run([o, "image", "inspect", img], capture_output=True).returncode == 0:
+        how = (f"docker save {img} | podman load" if o == "docker" else
+               f"OPENJAIL_ENGINE=podman openjail export -o b.tar, then OPENJAIL_ENGINE=docker openjail import "
+               "<the bundle's images.tar.gz>")
+        sys.exit(f"{img} is in {o}, not in {engine()} (separate image stores; openjail uses {engine()}: {ENGINE_WHY}).\n"
+                 f"  copy it: {how}\n  or use {o}: OPENJAIL_ENGINE={o}, or engine = \"{o}\" in openjail.toml")
+    sys.exit(f"{img} not found in {engine()}: openjail build, or openjail import (images are never pulled)")
+
+
 def run_args(a, role, detach=False):
     # Claude Code containers get their own name prefix and home: their mount stubs and state never meet the
     # opencode ones (both kinds may run at once for the same project). /tmp is shared.
@@ -615,6 +696,9 @@ def run_args(a, role, detach=False):
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     limits = limit_args()
     security = userns_args() + seccomp_args()
+    if not DRY:
+        other_engine_guard()
+        check_image(a.image)
     a.image = image_for(a)
     if TOOL == "claude" and not DRY and subprocess.run(
             [engine(), "image", "inspect", "-f", '{{index .Config.Labels "openjail.claude"}}', a.image],
@@ -849,9 +933,9 @@ def doctor_docker(d):
     n = tuple(int(x) for x in re.findall(r"\d+", v)[:2])
     need, tested = ((4, 0), "4.9") if podman() else ((20, 10), "20.10")
     if len(n) == 2 and n >= need:
-        d.say("PASS", e, f"{'podman' if podman() else 'server'} {v}, usable by you"
-              + (f" (engine chosen {'by OPENJAIL_ENGINE' if os.environ.get('OPENJAIL_ENGINE') else 'automatically'})"
-                 if podman() else ""))
+        d.say("PASS", e, f"{'podman' if podman() else 'server'} {v}, usable by you; engine: {ENGINE_WHY}",
+              (f"{other_engine()} is installed too: pin a project with engine = \"...\" in openjail.toml, "
+               "or set OPENJAIL_ENGINE") if other_engine() else "")
     else:
         d.say("FAIL", e, f"version {v}", f"openjail is tested with {e} {tested} or later")
     if rootless():
@@ -1876,15 +1960,16 @@ def cmd_init(a):
 
 
 def cmd_list(a):
+    """openjail containers of this engine and, when installed, of the other one."""
     if DRY:
         return print(engine(), "ps", *(["-a"] if a.all else []), "--filter", "label=openjail=1")
-    rows = [("NAMES", "TOOL", "ROLE", "PATH", "STATUS")] + [
-        (n, lab.get("openjail.tool") or "opencode", lab.get("openjail.role", ""), lab.get("openjail.path", ""), st)
-        for n, lab, st in labelled("openjail=1", a.all)]
-    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    rows = [("NAMES", "ENGINE", "TOOL", "ROLE", "PATH", "STATUS")]
+    for e in filter(None, (engine(), other_engine())):
+        rows += [(n, e, lab.get("openjail.tool") or "opencode", lab.get("openjail.role", ""), lab.get("openjail.path", ""), st)
+                 for n, lab, st in labelled("openjail=1", a.all, eng=None if e == engine() else e)]
+    w = [max(len(r[i]) for r in rows) for i in range(5)]
     for r in rows:
-        print("   ".join(c.ljust(w[i]) for i, c in enumerate(r[:4])) + "   " + r[4])
-
+        print("   ".join(c.ljust(w[i]) for i, c in enumerate(r[:5])) + "   " + r[5])
 
 def main():
     global DRY, PRJ

@@ -2,7 +2,7 @@
 # Inside the test box, as the unprivileged user: openjail on rootless Podman. One line per check, exit 1 on any FAIL.
 set -u
 O=/opt/openjail/openjail
-export OPENJAIL_ENGINE=podman
+unset OPENJAIL_ENGINE  # the automatic choice must pick rootless Podman
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); echo "PASS  $*"; }
 bad() { fail=$((fail + 1)); echo "FAIL  $*"; }
@@ -13,6 +13,7 @@ echo "--- $PRETTY_NAME, $(podman --version), runtime $(podman info -f '{{.Host.O
      "cgroup $(podman info -f '{{.Host.CgroupsVersion}}'), network $(podman info -f '{{.Host.NetworkBackend}}' 2>/dev/null)"
 cd ~ && rm -rf j && $O init j >/dev/null && cd j/workspace || exit 1
 echo "--- doctor"; $O doctor 2>&1 | grep -E '^(PASS|WARN|FAIL|INFO)' | grep -vE 'config root|git identity|providers|opencode config'
+check "engine chosen automatically: rootless Podman" sh -c "$O doctor 2>&1 | grep -q 'engine: rootless Podman found'"
 check "serve" $O serve
 check "list shows the container" sh -c "$O list | grep -q 'server'"
 check "runs as the caller's uid" test "$($O exec id -u 2>/dev/null)" = "$(id -u)"

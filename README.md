@@ -148,9 +148,15 @@ Today a default setup fails R3 (default bridge network): openjail has no per-pro
 
 ## Podman
 
-openjail runs on Podman as well as Docker, from the same script and image. The engine is `$OPENJAIL_ENGINE`
-(`docker` or `podman`), else `docker` if it is on PATH (Podman's `docker` shim from `podman-docker` counts as Podman),
-else `podman`. `openjail doctor` says which one it uses.
+openjail runs on Podman as well as Docker, from the same script and image. Engine, first match:
+`$OPENJAIL_ENGINE` (`docker` or `podman`), `engine = "..."` in the project's openjail.toml, rootless Podman if it
+works (it does for a normal user with a subordinate id range), Docker if installed, else Podman. Podman's `docker` shim
+(`podman-docker`) counts as Podman. `openjail doctor` says which engine is used and why.
+
+With both installed, each engine sees only its own containers and images: openjail refuses to start a project that is
+running under the other engine (both would share its home), `openjail list` shows both, and a missing image that the
+other engine has comes with the copy command (`docker save openjail/opencode:latest | podman load`). Pin a project to
+one engine with `engine` in its toml. Images are never pulled (`--pull never`): a missing one is an error.
 
 Rootless Podman (the default for a normal user) is the main reason to use it: no daemon and no `docker` group, which is
 root-equivalent on the host. With it, openjail adds `--userns=keep-id` (the container runs as your uid, files it writes
