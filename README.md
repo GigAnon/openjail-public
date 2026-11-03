@@ -166,9 +166,15 @@ Differences, rootless Podman:
   warns, audit reports HOST).
 - `gpu = "amd"` uses `--group-add keep-groups`, which needs the crun runtime (untested).
 - Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
-- `host.docker.internal` is added by `--add-host ...:host-gateway`, which Podman accepts from 4.7 or so (4.9 tested;
-  Debian 12's 4.3 untested).
+- `host.docker.internal`: `--add-host ...:host-gateway` from Podman 4.7; older Podman (Debian 12's 4.3) refuses it,
+  so openjail passes the host's own address instead (what Podman uses for `host.containers.internal`).
 - Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
+
+Test bench without installing Podman on the host: `tests/podman/run.sh [12] [13]` builds Debian 12 and 13 boxes with
+rootless Podman inside a `--privileged` Docker container (a throwaway test box), loads the host's
+`openjail/opencode:latest` into it and runs `tests/podman/check.sh` as a normal user: start, ownership, user namespaces
+blocked, a host server reached through `host.docker.internal`, audit without FAIL, reload, stop, export. `KEEP=1` keeps
+the boxes (`docker exec -it ojpt-13 bash`). Resource limits are not applied inside the box (no systemd there).
 
 
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected

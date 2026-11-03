@@ -107,9 +107,46 @@ def userns_args():
     return ["--userns=keep-id"] if rootless() and podman() else []
 
 
+_INFO = {}
+
+
 def engine_info():
     """`docker info`'s fields used by doctor and audit, for either engine (Podman's are translated): ServerVersion,
     CgroupVersion ("1" or "2"), LoggingDriver, SecurityOptions ("name=..." strings), Warnings. None on failure."""
+    if "v" not in _INFO:
+        _INFO["v"] = _engine_info()
+    return _INFO["v"]
+
+
+def engine_version():
+    return tuple(int(x) for x in re.findall(r"\d+", (engine_info() or {}).get("ServerVersion") or "")[:2])
+
+
+def primary_ip():
+    """This host's main IPv4 address (the source of its default route; no packet is sent), else any non-loopback one."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))
+            return sk.getsockname()[0]
+    except OSError:
+        return next((ip for ip in sorted(local_ips()) if not ip.startswith("127.")), None)
+
+
+def host_alias_args():
+    """host.docker.internal for the container. Docker, and Podman from 4.7: the engine's host-gateway. Older Podman
+    (Debian 12 has 4.3) refuses host-gateway: the host's own address, which is what it uses for
+    host.containers.internal."""
+    if podman() and engine_version() and engine_version() < (4, 7):
+        ip = primary_ip()
+        if not ip:
+            print("warning: no address for host.docker.internal (no non-loopback IPv4 on this host)", file=sys.stderr)
+            return []
+        return ["--add-host", f"host.docker.internal:{ip}"]
+    return ["--add-host", "host.docker.internal:host-gateway"]
+
+
+def _engine_info():
     r = subprocess.run([engine(), "info", "--format", "{{json .}}"], capture_output=True, text=True)
     if r.returncode:
         return None
@@ -591,7 +628,7 @@ def run_args(a, role, detach=False):
          "--label", f"openjail.fp={fingerprint(a)}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true", *security, *limits,
-         "--add-host", "host.docker.internal:host-gateway",
+         *host_alias_args(),
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home}:{HOME}", "-v", f"{tmp}:/tmp"]
     r += mounts
