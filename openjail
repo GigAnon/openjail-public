@@ -622,7 +622,8 @@ def run_args(a, role, detach=False):
         sys.exit(f"{a.image} has no Claude Code: rebuild with `openjail build --claude`")
     home, tmp = state_dirs()
     prepare_home(a, home)  # only safe while no container of this project and tool runs (callers check)
-    r = ["run", "--rm", "--init", "--name", name,
+    # --pull never: a missing image is an error, never a download of whatever a registry has under that name
+    r = ["run", "--rm", "--init", "--pull", "never", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tool={TOOL}",
          "--label", f"openjail.fp={fingerprint(a)}",
@@ -684,7 +685,9 @@ def start_server(a):
         return running[0]
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
-    docker(*args, a.image, "sleep", "infinity", check=True, stdout=subprocess.DEVNULL)
+    if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
+        sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
+                 "openjail build, or openjail import")
     if TOOL == "claude":  # no background service: each `join`/`run`/`claude` execs a new Claude Code session
         print(name)
         return name
