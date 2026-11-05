@@ -1,0 +1,70 @@
+# openjail-llm: one inference container per host (`openjail llm ...`).
+# Default location: ~/.config/openjail/llm.toml (or $OPENJAIL_LLM_CONFIG). `openjail llm init` writes this file.
+# The whole file is mounted read-only into the container; [container] and [limits] are read by the
+# openjail script, [gate], [server] and [models.*] by the gate inside the container.
+
+[container]
+# amd (ROCm image), nvidia (--gpus all: needs the NVIDIA container toolkit configured on the host),
+# nvidia-cdi (--device nvidia.com/gpu=all: needs a CDI spec, /etc/cdi/nvidia.yaml), or none (CPU image).
+gpu = "amd"
+# Host directory with the GGUF files, mounted read-only at /models.
+models_dir = "~/models"
+# Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
+# image = "openjail/llm:rocm"
+# Inference port, published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
+# address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
+# the gate has no API keys yet.
+port = 11435
+bind = ["127.0.0.1", "docker0"]
+# Control port (/gate/*), published on 127.0.0.1 only.
+control_port = 11436
+# "host": /gate/* only on the control port (default; air-gapped machines).
+# "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (client on dev host).
+control = "host"
+# Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+
+# Same keys as a project's [limits] (memory, memory_swap, cpus, pids); unset keys default to 3/4 of
+# the host's RAM and CPUs and 4096 processes, "none" removes a limit.
+[limits]
+# memory = "24g"
+
+[gate]
+# State when the container starts: running, or paused (nothing loads until a resume).
+default_state = "running"
+# Pause lease (seconds) for POST /gate/pause without ?ttl=; 0 = such pauses never expire.
+default_ttl = 3600
+# Unload the model after this many seconds without inference; 0 = never.
+idle_unload = 0
+# Seconds allowed for a model load (a 29 GB GGUF from a cold page cache takes a while).
+load_timeout = 900
+# Seconds a pause+unload waits for running requests before answering 409 "busy".
+drain_timeout = 120
+# Seconds between SIGTERM and SIGKILL when stopping llama-server.
+stop_timeout = 30
+# Log a gap of this many seconds without upstream bytes mid-response (0 = off).
+stall_log = 30
+# After a failed load, requests get 503 for this long instead of starting it again.
+failure_backoff = 30
+# Endpoints beyond the default inference allowlist, as "METHOD /path".
+# extra_paths = ["POST /tokenize"]
+
+[server]
+# Arguments for every model. --model, --host, --port, --alias and --no-webui are set by the gate;
+# the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
+args = ["--flash-attn", "on", "--jinja"]
+
+# One table per model; with several, exactly one has default = true (the model loaded on demand).
+# file: GGUF path relative to models_dir (or absolute inside the container, under /models).
+# Paths inside args are container paths too: models_dir is /models.
+[models.qwen38]
+file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
+args = [
+    "--ctx-size", "262144",
+    "--n-gpu-layers", "999",
+    "--split-mode", "layer",
+    "--cache-type-k", "q8_0",
+    "--cache-type-v", "q8_0",
+    "--parallel", "1",
+    "--chat-template-file", "/models/qwen3.8-froggeric.jinja",
+]
