@@ -60,6 +60,7 @@ openjail web [name]            # browser UI on the container's IP: one-time link
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
+openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
@@ -114,6 +115,17 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
   `--image` in a separate jail dir (`openjail init ~/claude-test`), so no state is shared with your projects.
 - opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
+
+## Where things are: `openjail info`
+
+Facts about the project in the current directory, without creating, building or starting anything (the first `podman`
+command of a new user still sets up Podman's own storage): the engine and why, the state folders (home, claude-home,
+tmp) with their container paths and the opencode log, the config root and its read-only entries, `[[mounts]]`, the
+identity files, env names (never values), the effective limits and security options, the image (base image with its
+opencode version, baked plugins and Claude Code version, or "no image" and how to get it; the project image from
+`config/Dockerfile`, built or due at the next start) and the project's running containers in both engines, with
+whether they run the current config. `--sizes` measures the state folders; `--json` prints one document
+(`"format": "openjail-info/1"`).
 
 ## Troubleshooting: `openjail doctor`
 

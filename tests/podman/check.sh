@@ -16,6 +16,10 @@ echo "--- doctor"; $O doctor 2>&1 | grep -E '^(PASS|WARN|FAIL|INFO)' | grep -vE 
 check "engine chosen automatically: rootless Podman" sh -c "$O doctor 2>&1 | grep -q 'engine: rootless Podman found'"
 check "serve" $O serve
 check "list shows the container" sh -c "$O list | grep -q 'server'"
+check "info: JSON, podman, container running with the current config" python3 -c '
+import json, subprocess, sys
+d = json.loads(subprocess.run([sys.argv[1], "info", "--json"], capture_output=True, text=True).stdout)
+assert d["engine"]["name"] == "podman" and d["running"] and d["running"][0]["current_config"] is True, d' "$O"
 check "runs as the caller's uid" test "$($O exec id -u 2>/dev/null)" = "$(id -u)"
 check "file written in /workspace belongs to the caller" sh -c "$O exec touch /workspace/f && test \$(stat -c %u ~/j/workspace/f) = $(id -u)"
 check "home is writable and executable" $O exec sh -c 'cp /bin/true $HOME/t && $HOME/t'
