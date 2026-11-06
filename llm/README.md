@@ -114,6 +114,11 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
   prompt re-processed 4 tokens).
 - `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1 (attention is split by heads,
   4 KV heads): keep 1:1. 262K in tensor split needs a smaller quantization (Q6_K: ~6.6 GB less).
+- Vision (`--mmproj`, the model repo's F16 projector, 0.9 GB) works together with tensor split and MTP: a 1536x1024
+  three-panel character sheet was described correctly; ~1500 image tokens, the whole 1553-token prompt (image encoding
+  included) in 2.9 s, then 68 tok/s. The projector and its buffers (~1.4 GB) all go to the first device (GPU0: 0.4 GB
+  free at 200K, GPU1 3.1 GB): 200K with vision, 224K without. llama-server warns that Qwen-VL grounding wants
+  `--image-min-tokens 1024`; description did not need it.
 - Unload (process end) gives all the VRAM back under ROCm: GPU1 27 MB, GPU0 1.2 GB (the desktop).
 - Load: 21 s from the page cache, 36 s from disk.
 
