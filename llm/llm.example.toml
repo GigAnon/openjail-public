@@ -4,8 +4,10 @@
 # openjail script, [gate], [server] and [models.*] by the gate inside the container.
 
 [container]
-# amd (ROCm image), nvidia (--gpus all: needs the NVIDIA container toolkit configured on the host),
-# nvidia-cdi (--device nvidia.com/gpu=all: needs a CDI spec, /etc/cdi/nvidia.yaml), or none (CPU image).
+# amd (ROCm image); nvidia-host (CUDA image, no NVIDIA container toolkit needed: the /dev/nvidia* nodes are
+# passed and the host's own driver libraries mounted read-only, found with ldconfig); nvidia (--gpus all:
+# needs the toolkit configured on the host); nvidia-cdi (--device nvidia.com/gpu=all: needs a CDI spec,
+# /etc/cdi/nvidia.yaml); none (CPU image). Pick GPUs with env CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES.
 gpu = "amd"
 # Host directory with the GGUF files, mounted read-only at /models.
 models_dir = "~/models"

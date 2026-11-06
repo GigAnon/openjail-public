@@ -51,10 +51,11 @@ RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
 # ---------------------------------------------------------------------------- build: CUDA
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build-cuda
 ARG CMAKE_COMMON
-# 52 = Maxwell (GTX 980 Ti, smoke tests), 86 = Ampere (RTX A6000). "-real" = machine code (SASS), so
-# no PTX JIT is needed and CUDA minor-version compatibility applies; 86-virtual (PTX) lets newer
+# 52 = Maxwell (GTX 980 Ti, smoke tests), 86 = Ampere (RTX A6000), 89 = Ada (RTX 6000 Ada).
+# "-real" = machine code (SASS): no PTX JIT at start (the container's HOME is a tmpfs, a JIT cache
+# would not survive) and CUDA minor-version compatibility applies. 89-virtual (PTX) lets newer
 # GPUs JIT-compile it when the driver is recent enough.
-ARG CUDA_ARCHS="52-real;86-real;86-virtual"
+ARG CUDA_ARCHS="52-real;86-real;89-real;89-virtual"
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake gcc-14 g++-14 \
     && rm -rf /var/lib/apt/lists/*
 ENV CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14
@@ -85,6 +86,12 @@ RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
 # gfx1100 is a later, measured step).
 FROM ${ROCM_IMAGE} AS run-rocm
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS run-cuda
+# The host's driver libraries (libcuda...) and nvidia-smi are bind-mounted here by
+# `openjail llm up` with gpu = "nvidia-host" (no NVIDIA container toolkit on the host). The
+# toolkit modes put them in standard paths instead; this path is then simply empty.
+RUN mkdir -p /usr/local/nvidia/lib64 /usr/local/nvidia/bin
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
+    PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS run-cpu
 
 FROM build-${BACKEND} AS build
@@ -95,7 +102,7 @@ ARG BACKEND
 ARG LLAMA_CPP_REF=b12124
 ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
 ARG GPU_TARGETS=gfx1100
-ARG CUDA_ARCHS="52-real;86-real;86-virtual"
+ARG CUDA_ARCHS="52-real;86-real;89-real;89-virtual"
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-aiohttp libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/openjail-llm /models /opt/openjail-llm

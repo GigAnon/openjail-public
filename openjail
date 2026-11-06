@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import glob
 import gzip
 import hashlib
 import io
@@ -1704,7 +1705,11 @@ LLM_IMAGE = "openjail/llm"
 LLM_NAME = "openjail-llm"
 LLM_DATA, LLM_CONTROL = 11435, 11436  # ports inside the container
 LLM_PIN = ("b12124", "8bed7cfb999cebc03d2cc5b78911026a8d57549a")  # llama.cpp tag, commit
-LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "none": "cpu"}
+LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-host": "cuda", "none": "cpu"}
+# gpu = "nvidia-host": driver libraries taken from the host (no NVIDIA container toolkit), by soname. libcuda is
+# required; the others are loaded by libcuda or nvidia-smi when present.
+NVIDIA_HOST_LIBS = (r"libcuda\.so\.1", r"libnvidia-ptxjitcompiler\.so\.1", r"libnvidia-nvvm\.so\.\d+",
+                    r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-ml\.so\.1")
 LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
 
 
@@ -1836,12 +1841,56 @@ def cmd_llm_build(a):
     print("tags: " + ", ".join(tags))
 
 
+def nvidia_host_libs(ldconfig_text):
+    """{soname: host path} of the driver libraries in `ldconfig -p` output (64-bit entries only)."""
+    found = {}
+    for line in ldconfig_text.splitlines():
+        m = re.match(r"\s*(\S+) \(([^)]*)\) => (\S+)", line)
+        if not m or "x86-64" not in m[2]:
+            continue
+        for pattern in NVIDIA_HOST_LIBS:
+            if re.fullmatch(pattern, m[1]) and m[1] not in found:
+                found[m[1]] = m[3]
+    return found
+
+
+def nvidia_host_args():
+    """--device for the NVIDIA device nodes and read-only mounts of the host's driver libraries (and nvidia-smi) into
+    /usr/local/nvidia, which the CUDA image puts on its library path: GPUs without the NVIDIA container toolkit,
+    without root. The libraries always match the host's kernel driver, since they are the host's own."""
+    gpus = sorted((p for p in glob.glob("/dev/nvidia*") if re.fullmatch(r"/dev/nvidia\d+", p)),
+                  key=lambda p: int(p[len("/dev/nvidia"):]))
+    if not gpus:
+        sys.exit('gpu = "nvidia-host": no /dev/nvidia<N> (is the NVIDIA driver loaded?)')
+    if not os.path.exists("/dev/nvidia-uvm"):
+        sys.exit('gpu = "nvidia-host": /dev/nvidia-uvm missing: CUDA needs the nvidia_uvm module, which the host loads '
+                 "on its first CUDA program (e.g. `nvidia-smi -L` does not, `ollama run` does)")
+    devices = gpus + [d for d in ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools") if os.path.exists(d)]
+    args = [x for d in devices for x in ("--device", d)]
+    for gid in sorted({os.stat(d).st_gid for d in devices if not os.access(d, os.R_OK | os.W_OK)}):
+        args += ["--group-add", str(gid)]  # nodes not world-writable: give the container their group
+    ldconfig = shutil.which("ldconfig") or next((p for p in ("/sbin/ldconfig", "/usr/sbin/ldconfig")
+                                                 if os.path.exists(p)), None)
+    if not ldconfig:
+        sys.exit('gpu = "nvidia-host": ldconfig not found, cannot locate the driver libraries')
+    libs = nvidia_host_libs(subprocess.run([ldconfig, "-p"], capture_output=True, text=True).stdout)
+    if "libcuda.so.1" not in libs:
+        sys.exit('gpu = "nvidia-host": libcuda.so.1 not in `ldconfig -p`: is the NVIDIA driver installed on this host?')
+    for name, host_path in libs.items():
+        args += ["-v", f"{os.path.realpath(host_path)}:/usr/local/nvidia/lib64/{name}:ro"]
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        args += ["-v", f"{os.path.realpath(smi)}:/usr/local/nvidia/bin/nvidia-smi:ro"]
+    return args
+
+
 def llm_run_args(path, c):
     if not c["models_dir"].is_dir():
         sys.exit(f"models_dir not found: {c['models_dir']}")
     ids = container_ids()
     gpu = {"amd": lambda: gpu_args("amd"), "nvidia": lambda: ["--gpus", "all"],
-           "nvidia-cdi": lambda: ["--device", "nvidia.com/gpu=all"], "none": lambda: []}[c["gpu"]]()
+           "nvidia-cdi": lambda: ["--device", "nvidia.com/gpu=all"], "nvidia-host": nvidia_host_args,
+           "none": lambda: []}[c["gpu"]]()
     limits = limit_args(tomllib.loads(path.read_text()).get("limits", {}), str(path))
     ports = []
     for b in c["bind"]:
@@ -1980,7 +2029,7 @@ def add_llm_parser(s):
     bp.add_argument("--rocm-image", help="ROCm base image (default docker.io/rocm/dev-ubuntu-24.04:10.0.0-full)")
     bp.add_argument("--gpu-targets", help="AMD GPU targets (default gfx1100)")
     bp.add_argument("--cuda-version", help="CUDA version of the nvidia/cuda base images (default 12.8.1)")
-    bp.add_argument("--cuda-archs", help='CUDA architectures (default "52-real;86-real;86-virtual")')
+    bp.add_argument("--cuda-archs", help='CUDA architectures (default "52-real;86-real;89-real;89-virtual")')
     add("up", cmd_llm_up, "start the container (models load on the first request)")
     add("down", cmd_llm_down, "stop and remove the container (llama-server is stopped first)")
     add("restart", cmd_llm_restart, "down + up: applies config changes")

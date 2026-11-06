@@ -22,7 +22,7 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 
 | Path | What |
 |---|---|
-| `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_52 + sm_86), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
+| `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_52 + sm_86 + sm_89), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
 | `gate/llm_gate.py` | The gate (aiohttp). Port of the previous gate: same `/gate/*` lease contract, plus llama-server supervision. Doc at the top of the file. |
 | `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
 | `llm.example.toml` | Config template, every key commented. |
@@ -44,7 +44,14 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
   tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 2`, `backend`, `inflight`;
   the default state is `running`; no Ollama-native `/api/*`.
 
+## NVIDIA without the container toolkit
+
+`gpu = "nvidia-host"`: `up` passes `/dev/nvidia<N>`, `nvidiactl`, `nvidia-uvm(-tools)` and mounts the host's driver
+libraries (`libcuda.so.1`, and `libnvidia-ptxjitcompiler`, `-nvvm`, `-gpucomp`, `-ml` when present, found with
+`ldconfig -p`) plus `nvidia-smi` read-only into `/usr/local/nvidia`, on the CUDA image's library path. No root, no host
+configuration; they always match the host's driver. Device nodes that are not world-writable get their group added.
+`/dev/nvidia-uvm` only exists once the host has run a CUDA program since boot.
+
 ## Not done yet
 
-`export`/`import` of the LLM image, `doctor`/`audit` coverage, API keys for a LAN bind, NVIDIA without the container
-toolkit (device nodes + host driver libraries), a trimmed ROCm runtime image.
+`export`/`import` of the LLM image, `doctor`/`audit` coverage, API keys for a LAN bind, a trimmed ROCm runtime image.
