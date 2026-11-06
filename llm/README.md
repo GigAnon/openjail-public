@@ -26,6 +26,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 | `gate/llm_gate.py` | The gate (aiohttp). Port of the previous gate: same `/gate/*` lease contract, plus llama-server supervision. Doc at the top of the file. |
 | `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
 | `llm.example.toml` | Config template, every key commented. |
+| `check-deps.sh` | Run at the end of the image build: fails it when a llama.cpp binary or library has an unresolved shared library (libcuda excepted, it comes from the host). |
+| `trim.sh` | `openjail llm build --rocm-runtime trim`: copies only what llama.cpp needs from the ROCm image (see below). |
 
 ## Gate in short
 
@@ -68,6 +70,54 @@ tell this apart from a gate that does not answer, and give the rule:
     sudo iptables -I OUTPUT -o docker0 -j ACCEPT      # host -> containers (published ports)
     sudo iptables -I INPUT  -i docker0 -j ACCEPT      # containers -> host (jails -> host.docker.internal)
 
+## GPU checks
+
+llama.cpp loads its GPU backend at run time and silently falls back to the CPU when it cannot (a missing library, no
+usable device): a 27B model then "works" at 1 token/s. Three guards:
+- the image build fails on an unresolved shared library (`check-deps.sh`); ROCm 7.14+ images keep their libraries in
+  `/opt/rocm/core-<version>/lib`, which the build registers with the dynamic linker;
+- `openjail llm up` lists the devices llama-server sees and fails when `gpu` is set and it sees none; `openjail doctor`
+  checks the same;
+- the gate (`OPENJAIL_LLM_EXPECT_GPU`, set by `up` unless `gpu = "none"`) refuses to load a model when llama-server
+  sees no GPU (503 `no_gpu`) instead of running it on the CPU.
+
+When llama-server fails (out of memory on a device, an assertion), its last error lines are in `openjail llm status`
+(`last error`); the whole output is in `openjail llm logs`.
+
+## Trimmed ROCm runtime
+
+`openjail llm build --rocm-runtime trim [--gpu-targets gfx1100]` (tags `...-rocm10.0.0-trim`, `rocm-trim`): a plain
+Ubuntu base with only what llama.cpp needs from the ROCm image: the libraries its binaries and backends link to,
+recursively, the HIP runtime and the libraries HIP loads at run time (comgr, HSA), and in the libraries' kernel
+directories (`rocblas/library`, `hipblaslt/library`...) only the files of the target architectures. The manifest with
+sizes is `/opt/openjail-llm/trim-manifest.txt` in the image. A missing kernel file only shows when a matrix shape needs
+it: compare the trimmed and the full image with `llama-bench` across prompt and batch sizes (same results, same speed)
+before using it. Tested here on a fake ROCm tree only.
+
+## Offline (air-gapped) hosts
+
+`openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`
+loads it and says so; `openjail llm init` then works from the extracted bundle. Model files are not in the bundle.
+
+## Measured (dev host, 2x RX 7900 XTX, no peer access, Qwen3.8-27B Q8_0, b12124, 2026-11-06)
+
+| Setup | Generation (free prose) | Prefill (23K prompt) | Context that fits |
+|---|---|---|---|
+| layer split, q8 KV | 22.8 tok/s | | 262K |
+| layer split + MTP | 42 tok/s | 1243 tok/s | 262K (GPU1 ~1.4 GB free) |
+| tensor split 1:1 + MTP, f16 KV | 58-65 tok/s (68-78 at 23K context, summarising) | 941 tok/s | 240K (GPU0 ~0.6 GB free), 224K recommended |
+
+- MTP: `--spec-type draft-mtp` with a GGUF that keeps the MTP block (the "fused" files): ~2.5 tokens per step at 50%
+  acceptance on prose.
+- Tensor split needs `-fit off` and an f16 KV cache (quantized KV is refused); costs ~25% of prefill without peer access,
+  gains ~1.5x in generation: the better trade for agents (the prompt cache makes most prefills small; a repeated 23K
+  prompt re-processed 4 tokens).
+- `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1 (attention is split by heads,
+  4 KV heads): keep 1:1. 262K in tensor split needs a smaller quantization (Q6_K: ~6.6 GB less).
+- Unload (process end) gives all the VRAM back under ROCm: GPU1 27 MB, GPU0 1.2 GB (the desktop).
+- Load: 21 s from the page cache, 36 s from disk.
+
 ## Not done yet
 
-`export`/`import` of the LLM image, `doctor`/`audit` coverage, API keys for a LAN bind, a trimmed ROCm runtime image.
+Several instances per host, the config in a Docker volume, typed model keys and `openjail llm reload`, per-request
+statistics and `openjail llm bench`, `audit` coverage, API keys for a LAN bind, `network = "host"`.

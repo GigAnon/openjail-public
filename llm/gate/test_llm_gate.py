@@ -45,6 +45,7 @@ def pid_alive(pid: int) -> bool:
 class GateCase(unittest.IsolatedAsyncioTestCase):
     gate_toml = 'default_state = "running"\nfailure_backoff = 30\n'
     fake_env: dict = {}
+    gate_env: dict = {}
     control_on_data = False
     models_toml = '''
 [models.alpha]
@@ -68,6 +69,7 @@ file = "/abs/beta.gguf"
         env = {"OPENJAIL_LLM_BACKEND_PORT": str(free_port()), "OPENJAIL_LLM_MODELS_DIR": str(tmp)}
         if self.control_on_data:
             env["OPENJAIL_LLM_CONTROL_ON_DATA"] = "1"
+        env.update(self.gate_env)
         self.settings = llm_gate.load_settings(cfg, env)
         self.gate = llm_gate.Gate(self.settings)
         await self.gate.startup()
@@ -484,6 +486,49 @@ class FailureTests(GateCase):
         self.assertEqual(s, 502)
         self.assertEqual(len(self.pids()), 2, "an explicit load retries at once")
         self.assertEqual((await self.status())["backend"]["phase"], "failed")
+
+
+class ErrorTailTests(GateCase):
+    fake_env = {"FAKE_LLAMA_EXIT": "6"}
+
+    async def test_llama_server_error_lines_are_quoted(self):
+        s, body = await self.chat()
+        self.assertEqual(s, 502)
+        self.assertIn("cudaMalloc failed: out of memory", body["message"])
+        self.assertIn("GGML_ASSERT", body["message"])
+        self.assertNotIn("initializing", body["message"])
+        self.assertIn("out of memory", (await self.status())["backend"]["last_error"])
+
+
+class GpuExpectedTests(GateCase):
+    gate_env = {"OPENJAIL_LLM_EXPECT_GPU": "1"}
+
+    async def test_devices_checked_once_and_reported(self):
+        self.assertEqual((await self.chat())[0], 200)
+        await self.ctl("POST", "/gate/unload")
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(len(self.events("list-devices")), 1, "checked once, until it succeeds")
+        self.assertEqual((await self.status())["backend"]["devices"], ["Fake0: Fake GPU (1024 MiB, 1000 MiB free)"])
+
+
+class NoGpuTests(GateCase):
+    gate_env = {"OPENJAIL_LLM_EXPECT_GPU": "1"}
+    fake_env = {"FAKE_LLAMA_DEVICES": "none"}
+
+    async def test_load_refused_when_no_gpu_is_visible(self):
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (503, "no_gpu"))
+        self.assertIn("no usable GPU found", body["message"])
+        self.assertEqual(self.pids(), [], "llama-server must not start on the CPU")
+        self.assertEqual((await self.status())["backend"]["phase"], "failed")
+
+
+class NoGpuNotExpectedTests(GateCase):
+    fake_env = {"FAKE_LLAMA_DEVICES": "none"}
+
+    async def test_cpu_instances_do_not_check(self):
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(self.events("list-devices"), [])
 
 
 class LoadTimeoutTests(GateCase):

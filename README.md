@@ -70,6 +70,8 @@ openjail exec COMMAND...      # run a command in the running container (scripts,
 openjail bash|stop [container]
 openjail llm init|build|up|down|restart|status|logs   # the host's inference container (llama-server + gate), see llm/README.md
 openjail llm pause|resume|unload|load                 # its gate: pause inference, free the GPUs, (re)load a model
+openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
+openjail uninstall                                    # list what openjail put on this host (sizes), remove it on confirmation
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.

@@ -51,7 +51,12 @@ Control plane (all parameters are query-string parameters unless noted):
 Configuration: TOML file (OPENJAIL_LLM_CONFIG, default /etc/openjail-llm/llm.toml) with [gate],
 [server] and [models.<name>] tables; see llm.example.toml. Environment overrides:
 OPENJAIL_LLM_LISTEN, OPENJAIL_LLM_DATA_PORT, OPENJAIL_LLM_CONTROL_PORT, OPENJAIL_LLM_BACKEND_PORT,
-OPENJAIL_LLM_MODELS_DIR, OPENJAIL_LLM_CONTROL_ON_DATA, OPENJAIL_LLM_LOG_LEVEL.
+OPENJAIL_LLM_MODELS_DIR, OPENJAIL_LLM_CONTROL_ON_DATA, OPENJAIL_LLM_LOG_LEVEL, OPENJAIL_LLM_EXPECT_GPU (set by
+`openjail llm up` when the container has a GPU: a load is refused when llama-server sees none, instead of silently
+running on the CPU).
+
+llama-server's output goes through the gate to the container log; its last error lines are quoted in
+/gate/status backend.last_error when it fails.
 
 Requires Python 3.11+ and aiohttp.
 """
@@ -61,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+from collections import deque
 import json
 import logging
 import math
@@ -155,6 +161,7 @@ class Settings:
     backend_port: int = 8000
     models_dir: str = "/models"
     control_on_data: bool = False
+    expect_gpu: bool = False
 
     def model_path(self, m: ModelConfig) -> str:
         return m.file if m.file.startswith("/") else str(Path(self.models_dir) / m.file)
@@ -280,6 +287,7 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
                 raise ConfigError(f"{var}: a port number")
     s.models_dir = env.get("OPENJAIL_LLM_MODELS_DIR", s.models_dir)
     s.control_on_data = _truthy(env.get("OPENJAIL_LLM_CONTROL_ON_DATA"))
+    s.expect_gpu = _truthy(env.get("OPENJAIL_LLM_EXPECT_GPU"))
     return s
 
 
@@ -386,6 +394,9 @@ class Backend:
         self._op_lock = asyncio.Lock()
         self._load_task: Optional[asyncio.Task] = None
         self._load_target: Optional[str] = None
+        self._out: deque = deque(maxlen=300)       # llama-server's last output lines
+        self._reader: Optional[asyncio.Task] = None
+        self.devices: Optional[list[str]] = None  # from llama-server --list-devices, once a GPU was expected
         self._watch_task: Optional[asyncio.Task] = None
         self._expected_exit = False
         self.session: Optional[ClientSession] = None
@@ -421,6 +432,7 @@ class Backend:
             "load_seconds": round(self.load_seconds, 1) if self.load_seconds is not None else None,
             "loads": self.loads,
             "last_error": self.last_error,
+            "devices": self.devices,
             "url": self.url,
         }
 
@@ -490,12 +502,22 @@ class Backend:
             self.ready_at = None
             self._expected_exit = False
             try:
+                await self._check_devices()
+            except BackendError as e:
+                self._failed(e.message)
+                raise
+            self._out.clear()
+            try:
+                # output through the gate (to the container log, line by line), so that the last error lines can be
+                # quoted in last_error
                 self.proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
+                    *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT, start_new_session=True)
             except OSError as e:
                 self._failed(f"cannot start {cmd[0]}: {e}")
                 raise BackendError(502, "backend_start_failed", self.last_error)
             self.loads += 1
+            self._reader = asyncio.create_task(self._pump(self.proc))
             self._watch_task = asyncio.create_task(self._watch(self.proc))
             try:
                 await self._wait_healthy(self.proc)
@@ -518,8 +540,8 @@ class Backend:
         while True:
             if proc.returncode is not None:
                 raise BackendError(502, "backend_exited",
-                                   f"llama-server exited during load with code {proc.returncode} "
-                                   "(see the container log)")
+                                   f"llama-server exited during load with code {proc.returncode}"
+                                   + await self._error_tail())
             try:
                 async with self.session.get(self.url + "/health") as r:
                     if r.status == 200:
@@ -536,9 +558,58 @@ class Backend:
         code = await proc.wait()
         if proc is not self.proc or self._expected_exit:
             return
-        msg = f"llama-server exited unexpectedly with code {code}"
+        msg = f"llama-server exited unexpectedly with code {code}" + await self._error_tail()
         log.error("%s (model %s)", msg, self.model)
         self._failed(msg)
+
+    async def _pump(self, proc) -> None:
+        """Copy llama-server's output to the gate's stdout as it comes, keeping the last lines."""
+        partial = b""
+        out = sys.stdout.buffer
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            out.flush()
+            *lines, partial = (partial + chunk).split(b"\n")
+            self._out.extend(line.decode("utf-8", "replace").rstrip() for line in lines)
+        if partial:
+            self._out.append(partial.decode("utf-8", "replace").rstrip())
+
+    async def _error_tail(self) -> str:
+        """': <last error lines of llama-server>', or '' (after an exit, once its output is read to the end)."""
+        if self._reader is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(self._reader), 2)
+        found = [l.strip() for l in self._out if _ERROR_LINE.search(l)]
+        tail = list(dict.fromkeys(found))[-3:]  # last three distinct
+        return (": " + " | ".join(l[:240] for l in tail)) if tail else " (see the container log)"
+
+    async def _check_devices(self) -> None:
+        """When the container was started for a GPU, refuse to load on the CPU: llama.cpp silently falls back to it
+        when its GPU backend cannot load (missing libraries) or sees no device. Checked once, until it succeeds."""
+        if not self.s.expect_gpu or self.devices:
+            return
+        try:
+            p = await asyncio.create_subprocess_exec(
+                *self.s.command, "--list-devices", stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            raw, _ = await asyncio.wait_for(p.communicate(), 120)
+        except (OSError, asyncio.TimeoutError) as e:
+            raise BackendError(502, "backend_start_failed", f"llama-server --list-devices failed: {e}")
+        text = raw.decode("utf-8", "replace")
+        listed = text.split("Available devices:", 1)[1] if "Available devices:" in text else ""
+        devices = [l.strip() for l in listed.splitlines() if l.strip() and l.strip() != "(none)"]
+        if not devices:
+            hints = [l.strip() for l in text.splitlines() if _ERROR_LINE.search(l) or "warning" in l.lower()][-3:]
+            raise BackendError(503, "no_gpu",
+                               "llama-server sees no GPU although this container was started for one: its GPU "
+                               "backend did not load or found no usable device. Check with `openjail doctor`, and "
+                               "in the container `llama-server --list-devices`"
+                               + ("; it said: " + " | ".join(hints) if hints else ""))
+        self.devices = devices
+        log.info("devices seen by llama-server: %s", "; ".join(devices))
 
     def _failed(self, msg: str) -> None:
         self.phase = "failed"
@@ -566,6 +637,9 @@ class Backend:
                  proc.returncode)
         self.phase = "stopped"
         self.ready_at = None
+
+
+_ERROR_LINE = re.compile(r"( E |error|failed|GGML_ASSERT|out of memory|abort|cannot|unable)", re.I)
 
 
 def _retrieve(task: asyncio.Task) -> None:

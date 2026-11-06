@@ -9,6 +9,7 @@ Behaviour is set through the environment (the gate's child inherits it):
     FAKE_LLAMA_EXIT          exit at once with this code (a model that fails to load)
     FAKE_LLAMA_CRASH_AFTER   seconds after start: die with code 3
     FAKE_LLAMA_IGNORE_TERM   1: ignore SIGTERM (the gate must SIGKILL)
+    FAKE_LLAMA_DEVICES       --list-devices output lines, ";"-separated; "none": no device (default: one fake GPU)
 
 Request body extras: "fake_chunks" (SSE chunks, default 3), "fake_delay" (seconds between chunks
 or before a non-streaming answer).
@@ -30,6 +31,7 @@ def main():
         p.add_argument(flag)
     p.add_argument("--port", type=int)
     p.add_argument("--no-webui", action="store_true")
+    p.add_argument("--list-devices", action="store_true")
     a, _rest = p.parse_known_args()
     record = os.environ.get("FAKE_LLAMA_RECORD")
 
@@ -38,8 +40,23 @@ def main():
             with open(record, "a") as f:
                 f.write(json.dumps({"event": event, "pid": os.getpid(), "alias": a.alias, **kw}) + "\n")
 
+    if a.list_devices:  # like llama-server: the list, or "(none)", then exit
+        rec("list-devices")
+        devices = os.environ.get("FAKE_LLAMA_DEVICES", "Fake0: Fake GPU (1024 MiB, 1000 MiB free)")
+        if devices == "none":
+            print("warning: no usable GPU found, --gpu-layers option will be ignored")
+        print("Available devices:")
+        for d in ([] if devices == "none" else devices.split(";")):
+            print(f"  {d}")
+        if devices == "none":
+            print("  (none)")
+        sys.exit(0)
     rec("start", argv=sys.argv[1:])
+    print("0.00.001 I srv  llama_server: initializing ...", flush=True)
     if os.environ.get("FAKE_LLAMA_EXIT"):
+        print("0.38.900 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 720.00 MiB on device 1: "
+              "cudaMalloc failed: out of memory", flush=True)
+        print("/src/ggml/src/ggml-backend-meta.cpp:1856: GGML_ASSERT(meta_buf_ctx->bufs[i]) failed", flush=True)
         sys.exit(int(os.environ["FAKE_LLAMA_EXIT"]))
     ready_at = time.monotonic() + float(os.environ.get("FAKE_LLAMA_LOAD_DELAY") or 0)
 

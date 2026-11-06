@@ -12,6 +12,8 @@ ARG UBUNTU_VERSION=24.04
 # ROCm 7.14+ images only come as "-full" (~8 GB compressed). For ROCm 7.2.x use ...:7.2.4-complete.
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.0.0-full
 ARG CUDA_VERSION=12.8.1
+# full | trim (ROCm only, see the runtime bases below)
+ARG ROCM_RUNTIME=full
 # Shared CMake options (global; redeclared in each build stage): portable CPU code (GGML_NATIVE off,
 # every CPU variant built and picked at run time),
 # no web UI (nothing fetched from Hugging Face at build time), no HTTPS client.
@@ -81,10 +83,24 @@ RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
     && find build -name '*.so*' -exec cp -P {} /out/ \; \
     && cp .commit /out/llama.cpp.commit && cp LICENSE /out/LICENSE.llama.cpp
 
+FROM build-${BACKEND} AS build
+
 # ---------------------------------------------------------------------------- runtime bases
-# ROCm: the same -full image (the GPU math libraries are most of its size; trimming them to
-# gfx1100 is a later, measured step).
-FROM ${ROCM_IMAGE} AS run-rocm
+# ROCm, ROCM_RUNTIME=full (default): the same -full image, every GPU family's kernels included.
+# ROCM_RUNTIME=trim: a plain Ubuntu base with only what llama.cpp needs from it (trim.sh): the
+# libraries it links to, recursively, those HIP loads at run time, and the kernel files of
+# GPU_TARGETS only. Check a trimmed image with llama-bench across prompt and batch sizes
+# against the full one: a missing kernel file only shows when a matrix shape needs it.
+FROM ${ROCM_IMAGE} AS run-rocm-full
+FROM ${ROCM_IMAGE} AS rocm-trimmed
+ARG GPU_TARGETS=gfx1100
+COPY --from=build /out/ /opt/llama/
+COPY trim.sh /usr/local/bin/openjail-llm-trim
+RUN sh /usr/local/bin/openjail-llm-trim /trim "$GPU_TARGETS"
+FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS run-rocm-trim
+COPY --from=rocm-trimmed /trim/ /
+ENV ROCM_PATH=/opt/rocm
+FROM run-rocm-${ROCM_RUNTIME} AS run-rocm
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS run-cuda
 # The host's driver libraries (libcuda...) and nvidia-smi are bind-mounted here by
 # `openjail llm up` with gpu = "nvidia-host" (no NVIDIA container toolkit on the host). The
@@ -94,8 +110,6 @@ ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
     PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS run-cpu
 
-FROM build-${BACKEND} AS build
-
 # ---------------------------------------------------------------------------- final
 FROM run-${BACKEND}
 ARG BACKEND
@@ -103,15 +117,24 @@ ARG LLAMA_CPP_REF=b12124
 ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
 ARG GPU_TARGETS=gfx1100
 ARG CUDA_ARCHS="86-real;89-real;89-virtual"
+ARG ROCM_RUNTIME
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-aiohttp libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/openjail-llm /models /opt/openjail-llm
 COPY --from=build /out/ /opt/llama/
 COPY gate/llm_gate.py /opt/openjail-llm/llm_gate.py
+COPY check-deps.sh /opt/openjail-llm/check-deps.sh
 # The binaries have no RPATH: register their directory with the dynamic linker (rather than
-# LD_LIBRARY_PATH, which the CUDA base image sets for the driver libraries). The backends
-# (libggml-*.so) are loaded from the binaries' own directory.
-RUN echo /opt/llama > /etc/ld.so.conf.d/00-openjail-llm.conf && ldconfig
+# LD_LIBRARY_PATH, which the CUDA base image sets for the driver libraries), and ROCm's own
+# library directory, which ROCm 7.14+ images do not register (/opt/rocm/core-10.0/lib). The
+# backends (libggml-*.so) are loaded from the binaries' own directory. Then fail the build if
+# anything stays unresolved: llama.cpp would silently run on the CPU (libcuda.so.1 excepted,
+# it comes from the host).
+RUN echo /opt/llama > /etc/ld.so.conf.d/00-openjail-llm.conf \
+    && rocm=$(find /opt -maxdepth 5 \( -name 'libamdhip64.so*' -o -name 'librocblas.so*' \) -printf '%h\n' 2>/dev/null | sort -u) \
+    && if [ -n "$rocm" ]; then echo "$rocm" > /etc/ld.so.conf.d/10-openjail-rocm.conf; fi \
+    && ldconfig \
+    && sh /opt/openjail-llm/check-deps.sh
 ENV PATH="/opt/llama:${PATH}" \
     HOME=/tmp \
     PYTHONUNBUFFERED=1 \
@@ -121,7 +144,8 @@ LABEL openjail.llm=1 \
       openjail.llm.llama_cpp="$LLAMA_CPP_REF" \
       openjail.llm.llama_cpp_commit="$LLAMA_CPP_COMMIT" \
       openjail.llm.gpu_targets="$GPU_TARGETS" \
-      openjail.llm.cuda_archs="$CUDA_ARCHS"
+      openjail.llm.cuda_archs="$CUDA_ARCHS" \
+      openjail.llm.rocm_runtime="$ROCM_RUNTIME"
 EXPOSE 11435 11436
 HEALTHCHECK --interval=30s --timeout=5s \
     CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11436/healthz', timeout=3)"

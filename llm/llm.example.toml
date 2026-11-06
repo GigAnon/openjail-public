@@ -74,3 +74,15 @@ args = [
     "--parallel", "1",
     "--chat-template-file", "/models/qwen3.8-froggeric.jinja",
 ]
+
+# Measured best on 2x RX 7900 XTX (llm/README.md): tensor split + MTP, f16 KV cache, 224K context. Tensor split needs
+# -fit off, refuses KV quantization, and only 1:1 is reliable for this model.
+# [models.qwen38-tensor]
+# file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
+# default = true
+# args = [
+#     "--ctx-size", "229376", "--n-gpu-layers", "999",
+#     "--split-mode", "tensor", "--tensor-split", "1,1", "-fit", "off",
+#     "--parallel", "1", "--chat-template-file", "/models/qwen3.8-froggeric.jinja",
+#     "--spec-type", "draft-mtp",
+# ]
