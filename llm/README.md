@@ -117,8 +117,12 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
 - Vision (`--mmproj`, the model repo's F16 projector, 0.9 GB) works together with tensor split and MTP: a 1536x1024
   three-panel character sheet was described correctly; ~1500 image tokens, the whole 1553-token prompt (image encoding
   included) in 2.9 s, then 68 tok/s. The projector and its buffers (~1.4 GB) all go to the first device (GPU0: 0.4 GB
-  free at 200K, GPU1 3.1 GB): 200K with vision, 224K without. llama-server warns that Qwen-VL grounding wants
-  `--image-min-tokens 1024`; description did not need it.
+  free at 200K, GPU1 3.1 GB). `HIP_VISIBLE_DEVICES = "1,0"` in `[container] env` puts it on GPU1 instead (not the
+  display card): 1.7 GB free on each card at 200K, same speed. Image tokens are 32x32 px; `--image-min-tokens 1024`
+  (recommended by llama-server for Qwen-VL grounding) raises a 512x512 image from 256 to 1024 tokens, no breakage.
+- Parallel slots (`--parallel 4`, 128K, tensor split + MTP + mmproj): 4 concurrent requests at 31-39 tok/s each, ~115
+  tok/s aggregate (one alone: 57); a 5th waits for a free slot; MTP stays active per slot; each slot keeps its prompt
+  cache.
 - Unload (process end) gives all the VRAM back under ROCm: GPU1 27 MB, GPU0 1.2 GB (the desktop).
 - Load: 21 s from the page cache, 36 s from disk.
 

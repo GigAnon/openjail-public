@@ -77,8 +77,9 @@ args = [
 
 # Measured best on 2x RX 7900 XTX (llm/README.md): tensor split + MTP, f16 KV cache, 224K context. Tensor split needs
 # -fit off, refuses KV quantization, and only 1:1 is reliable for this model.
-# Vision: add "--mmproj", "/models/mmproj-Qwen3.8-27B-Uncensored-F16.gguf" and drop to 204800: the projector and its
-# buffers (~1.4 GB) all land on the first device.
+# Vision: add "--mmproj", "/models/mmproj-Qwen3.8-27B-Uncensored-F16.gguf" (+ "--image-min-tokens", "1024") at 204800:
+# the projector and its buffers (~1.4 GB) all land on device 0; on dev host, [container] env HIP_VISIBLE_DEVICES = "1,0"
+# moves it off the display card. Several sessions: "--parallel", "4" (~2x aggregate throughput, measured).
 # [models.qwen38-tensor]
 # file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
 # default = true
