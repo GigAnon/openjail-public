@@ -1112,6 +1112,51 @@ def doctor_in(d, a, name):
         doctor_providers(d, a, name, proxies)
 
 
+def doctor_llm(d):
+    """The host's LLM container (`openjail llm`), when this user has a config for it: config, image, GPU access, and
+    whether the gate is reachable from inside its container, from the host and from jails."""
+    path = llm_config_path()
+    if not path.is_file():
+        return d.say("INFO", "llm", f"no config at {path} (`openjail llm init` to use one)")
+    try:
+        path, _raw, c = llm_config()
+    except SystemExit as e:
+        return d.say("FAIL", "llm config", str(e))
+    d.say("PASS", "llm config", f"{path}: gpu {c['gpu']}, image {c['image']}")
+    if subprocess.run(["docker", "image", "inspect", c["image"]], capture_output=True).returncode:
+        d.say("FAIL", "llm image", f"{c['image']} not found", "openjail llm build (or openjail import)")
+    gpu_check = {"nvidia": lambda: nvidia_toolkit_check("nvidia"), "nvidia-cdi": lambda: nvidia_toolkit_check("nvidia-cdi"),
+                 "nvidia-host": nvidia_host_args}.get(c["gpu"])
+    if gpu_check:
+        try:
+            gpu_check()
+            d.say("PASS", f"llm gpu {c['gpu']}", "the host provides what this mode needs")
+        except SystemExit as e:
+            d.say("FAIL", f"llm gpu {c['gpu']}", str(e))
+    elif c["gpu"] == "amd":
+        miss = [p for p in ("/dev/kfd", "/dev/dri") if not os.path.exists(p)]
+        d.say("FAIL" if miss else "PASS", "llm gpu amd", ("missing: " + ", ".join(miss)) if miss else "/dev/kfd, /dev/dri")
+    if not llm_running():
+        return d.say("INFO", "llm container", f"{LLM_NAME} is not running (`openjail llm up`)")
+    p = llm_probe(c)
+    if not p["inside"][0]:
+        return d.say("FAIL", "llm gate", f"no answer even inside the container ({p['inside'][1]})", "openjail llm logs")
+    for path_name, (ok, detail) in p.items():
+        if path_name == "inside":
+            continue
+        where = {"host": f"control port 127.0.0.1:{c['control_port']}",
+                 "host inference": f"inference port 127.0.0.1:{c['port']}",
+                 "jails": f"host.docker.internal:{c['port']} ({gateway_ip()}) from a container"}[path_name]
+        d.say("PASS" if ok else "FAIL", f"llm from {path_name}", f"{where}: {'reachable' if ok else detail}",
+              "" if ok else FIREWALL_HINT)
+    if p["host"][0]:
+        status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
+        b = body.get("backend", {})
+        d.say("INFO", "llm gate", f"{body.get('state')}; backend {b.get('phase')}"
+              + (f" {b.get('model')}" if b.get("model") else "")
+              + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+
+
 def cmd_doctor(a):
     """Check the host, Docker, the project and the model providers; print a fix for each problem."""
     d = Report()
@@ -1127,6 +1172,8 @@ def cmd_doctor(a):
     doctor_project(d, a, ok)
     if ok and doctor_image(d, a):
         doctor_container(d, a)
+    if ok:
+        doctor_llm(d)
     print(f"\n{d.fails} problem(s), {d.warns} warning(s)")
     sys.exit(1 if d.fails else 0)
 
@@ -1959,6 +2006,35 @@ def llm_run_args(path, c):
             *env_args(f"{k}={v}" for k, v in env.items()), c["image"]]
 
 
+FIREWALL_HINT = ("a host firewall blocks traffic between the host and docker0: allow it, e.g. "
+                 "`sudo iptables -I OUTPUT -o docker0 -j ACCEPT` (and `-I INPUT -i docker0` for jails)")
+
+
+def llm_probe(c):
+    """Reach the running gate three ways: inside its container, from the host (published ports), and the way a jail
+    does (host.docker.internal = the docker0 address, from inside a container). Returns {path: (ok, detail)}."""
+    def inside(url):
+        r = subprocess.run(["docker", "exec", LLM_NAME, "python3", "-c",
+                            f"import urllib.request as u; u.urlopen({url!r}, timeout=5)"],
+                           capture_output=True, text=True)
+        return r.returncode == 0, (r.stderr.strip().splitlines() or ["ok"])[-1]
+
+    def host(url):
+        try:
+            with urllib.request.urlopen(url, timeout=5):
+                return True, "ok"
+        except (urllib.error.URLError, OSError) as e:
+            return False, str(getattr(e, "reason", e))
+
+    out = {"inside": inside(f"http://127.0.0.1:{LLM_CONTROL}/healthz"),
+           "host": host(f"http://127.0.0.1:{c['control_port']}/healthz")}
+    if "127.0.0.1" in c["bind"]:
+        out["host inference"] = host(f"http://127.0.0.1:{c['port']}/v1/models")
+    if "docker0" in c["bind"]:
+        out["jails"] = inside(f"http://{gateway_ip()}:{c['port']}/v1/models")
+    return out
+
+
 def cmd_llm_up(a):
     path, _raw, c = llm_config()
     if llm_running():
@@ -1982,8 +2058,12 @@ def cmd_llm_up(a):
         except (urllib.error.URLError, OSError):
             time.sleep(0.5)
     else:
+        p = llm_probe(c)
+        if p["inside"][0]:
+            sys.exit(f"{LLM_NAME} is running and its gate answers inside the container, but not from this host "
+                     f"(127.0.0.1:{c['control_port']}): {FIREWALL_HINT}. Then `openjail llm status`.")
         docker("logs", "--tail", "30", LLM_NAME)
-        sys.exit(f"{LLM_NAME} started but its gate does not answer: log above")
+        sys.exit(f"{LLM_NAME} started but its gate does not answer, even inside the container: log above")
     print(f"{LLM_NAME} up ({c['image']}); models load on the first request")
     for b in c["bind"]:
         host = "host.docker.internal" if b == "docker0" else b
@@ -2075,7 +2155,7 @@ def add_llm_parser(s):
     bp.add_argument("--rocm-image", help="ROCm base image (default docker.io/rocm/dev-ubuntu-24.04:10.0.0-full)")
     bp.add_argument("--gpu-targets", help="AMD GPU targets (default gfx1100)")
     bp.add_argument("--cuda-version", help="CUDA version of the nvidia/cuda base images (default 12.8.1)")
-    bp.add_argument("--cuda-archs", help='CUDA architectures (default "52-real;86-real;89-real;89-virtual")')
+    bp.add_argument("--cuda-archs", help='CUDA architectures (default "86-real;89-real;89-virtual")')
     add("up", cmd_llm_up, "start the container (models load on the first request)")
     add("down", cmd_llm_down, "stop and remove the container (llama-server is stopped first)")
     add("restart", cmd_llm_restart, "down + up: applies config changes")

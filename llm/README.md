@@ -22,7 +22,7 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 
 | Path | What |
 |---|---|
-| `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_52 + sm_86 + sm_89), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
+| `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_86 + sm_89; `--cuda-archs` for others), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
 | `gate/llm_gate.py` | The gate (aiohttp). Port of the previous gate: same `/gate/*` lease contract, plus llama-server supervision. Doc at the top of the file. |
 | `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
 | `llm.example.toml` | Config template, every key commented. |
@@ -57,6 +57,16 @@ Measured on an RTX A1000 laptop (Qwen3-1.7B Q8_0, 32K context): `nvidia-host`, `
 container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec names files by driver version, so it
 must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
 each `up`. `nvidia` and `nvidia-cdi` are refused up front when the host is not set up for them.
+
+## Firewall
+
+Host clients reach the container through its published ports, and jails reach it through the docker0 address
+(`host.docker.internal`), so the host firewall must let traffic through between the host and docker0. A restrictive
+default (OUTPUT policy DROP) blocks it: the gate runs but nobody can reach it. `openjail llm up` and `openjail doctor`
+tell this apart from a gate that does not answer, and give the rule:
+
+    sudo iptables -I OUTPUT -o docker0 -j ACCEPT      # host -> containers (published ports)
+    sudo iptables -I INPUT  -i docker0 -j ACCEPT      # containers -> host (jails -> host.docker.internal)
 
 ## Not done yet
 

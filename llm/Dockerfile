@@ -51,11 +51,11 @@ RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
 # ---------------------------------------------------------------------------- build: CUDA
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build-cuda
 ARG CMAKE_COMMON
-# 52 = Maxwell (GTX 980 Ti, smoke tests), 86 = Ampere (RTX A6000), 89 = Ada (RTX 6000 Ada).
+# 86 = Ampere (RTX A6000, A1000), 89 = Ada (RTX 6000 Ada). Add 52 for Maxwell (GTX 9xx).
 # "-real" = machine code (SASS): no PTX JIT at start (the container's HOME is a tmpfs, a JIT cache
 # would not survive) and CUDA minor-version compatibility applies. 89-virtual (PTX) lets newer
 # GPUs JIT-compile it when the driver is recent enough.
-ARG CUDA_ARCHS="52-real;86-real;89-real;89-virtual"
+ARG CUDA_ARCHS="86-real;89-real;89-virtual"
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake gcc-14 g++-14 \
     && rm -rf /var/lib/apt/lists/*
 ENV CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14
@@ -102,7 +102,7 @@ ARG BACKEND
 ARG LLAMA_CPP_REF=b12124
 ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
 ARG GPU_TARGETS=gfx1100
-ARG CUDA_ARCHS="52-real;86-real;89-real;89-virtual"
+ARG CUDA_ARCHS="86-real;89-real;89-virtual"
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-aiohttp libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/openjail-llm /models /opt/openjail-llm
