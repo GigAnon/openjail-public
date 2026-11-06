@@ -109,11 +109,17 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
 
 - MTP: `--spec-type draft-mtp` with a GGUF that keeps the MTP block (the "fused" files): ~2.5 tokens per step at 50%
   acceptance on prose.
-- Tensor split needs `-fit off` and an f16 KV cache (quantized KV is refused); costs ~25% of prefill without peer access,
+- Tensor split needs `-fit off`. It was measured with an f16 KV cache only: quantized KV with tensor split has been
+  supported since llama.cpp PR #23792 (merged 2026-06-01, in b12124; the refusal in upstream's docs/multi-gpu.md is
+  stale). q8_0 KV would halve the KV cache (~3.3 GB less per card at 224K); speed not measured yet. Tensor split costs ~25% of prefill without peer access,
   gains ~1.5x in generation: the better trade for agents (the prompt cache makes most prefills small; a repeated 23K
   prompt re-processed 4 tokens).
-- `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1 (attention is split by heads,
-  4 KV heads): keep 1:1. 262K in tensor split needs a smaller quantization (Q6_K: ~6.6 GB less).
+- `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1. Cause (llama.cpp
+  `llama_meta_device_get_split_state`): attention and its KV cache are split in whole KV heads (4 here), each boundary
+  is rounded down and the remainder goes to the last device in that layer's rotation, so any ratio other than exactly
+  1:1 gives one device 3 of the 4 KV heads on half the full-attention layers (+25% KV on that card, ~1.9 GB at 240K).
+  For this model, rebalance by moving other buffers (e.g. the projector with `HIP_VISIBLE_DEVICES`), not with the ratio.
+  262K in tensor split: q8_0 KV (to measure) or a smaller weight quantization.
 - Vision (`--mmproj`, the model repo's F16 projector, 0.9 GB) works together with tensor split and MTP: a 1536x1024
   three-panel character sheet was described correctly; ~1500 image tokens, the whole 1553-token prompt (image encoding
   included) in 2.9 s, then 68 tok/s. The projector and its buffers (~1.4 GB) all go to the first device (GPU0: 0.4 GB
