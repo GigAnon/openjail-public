@@ -82,6 +82,7 @@ from aiohttp import (
     TCPConnector,
     web,
 )
+from aiohttp.abc import AbstractAccessLogger
 
 API_VERSION = 2
 MAX_TOKEN_LENGTH = 256
@@ -1052,6 +1053,15 @@ def progress(started: float, reached_at: Optional[float]) -> str:
 # Main
 # ============================================================================
 
+class AccessLogger(AbstractAccessLogger):
+    """One line per HTTP request, except /healthz (the container healthcheck polls it every 30 s)."""
+
+    def log(self, request, response, time):  # noqa: A002 - aiohttp's signature
+        if request.path == "/healthz":
+            return
+        self.logger.info('%s "%s %s" %s %.3fs', request.remote, request.method, request.path_qs, response.status, time)
+
+
 async def serve(settings: Settings) -> None:
     gate = Gate(settings)
     await gate.startup()
@@ -1059,7 +1069,8 @@ async def serve(settings: Settings) -> None:
     runners = []
     try:
         for app, port, what in ((data_app, settings.data_port, "data"), (control_app, settings.control_port, "control")):
-            runner = web.AppRunner(app, handler_cancellation=True, access_log=log)
+            runner = web.AppRunner(app, handler_cancellation=True, access_log=log,
+                                   access_log_class=AccessLogger)
             await runner.setup()
             await web.TCPSite(runner, settings.listen, port).start()
             runners.append(runner)

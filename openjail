@@ -1707,9 +1707,11 @@ LLM_DATA, LLM_CONTROL = 11435, 11436  # ports inside the container
 LLM_PIN = ("b12124", "8bed7cfb999cebc03d2cc5b78911026a8d57549a")  # llama.cpp tag, commit
 LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-host": "cuda", "none": "cpu"}
 # gpu = "nvidia-host": driver libraries taken from the host (no NVIDIA container toolkit), by soname. libcuda is
-# required; the others are loaded by libcuda or nvidia-smi when present.
+# required; the others are loaded by libcuda or nvidia-smi when present (tileiras: recent drivers only). This is the
+# compute + utility subset of what the toolkit mounts (`nvidia-container-cli list`), without graphics, video, OpenCL.
 NVIDIA_HOST_LIBS = (r"libcuda\.so\.1", r"libnvidia-ptxjitcompiler\.so\.1", r"libnvidia-nvvm\.so\.\d+",
-                    r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-ml\.so\.1")
+                    r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-tileiras\.so\.[\d.]+", r"libnvidia-ml\.so\.1",
+                    r"libnvidia-cfg\.so\.1")
 LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
 
 
@@ -1884,10 +1886,54 @@ def nvidia_host_args():
     return args
 
 
+def nvidia_cdi_spec():
+    """True if a CDI spec for nvidia.com/gpu is visible, False if none, None if a spec file could not be read."""
+    unreadable = False
+    for d in ("/etc/cdi", "/var/run/cdi"):
+        for f in glob.glob(f"{d}/*.yaml") + glob.glob(f"{d}/*.json"):
+            try:
+                if "nvidia.com/gpu" in Path(f).read_text(errors="replace"):
+                    return True
+            except OSError:
+                unreadable = True
+    return None if unreadable else False
+
+
+def nvidia_toolkit_check(mode):
+    """Refuse gpu = "nvidia" / "nvidia-cdi" when the host is not set up for it: Docker would otherwise fail with
+    unrelated messages (with no NVIDIA runtime and no spec, recent Docker reports "AMD CDI spec not found")."""
+    if DRY:
+        return
+    hint = '; or use gpu = "nvidia-host", which needs neither the toolkit nor root'
+    spec = nvidia_cdi_spec()
+    if mode == "nvidia-cdi" and spec is False:
+        sys.exit('gpu = "nvidia-cdi": no CDI spec for nvidia.com/gpu in /etc/cdi or /var/run/cdi '
+                 f"(`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`){hint}")
+    if mode == "nvidia":
+        try:
+            runtimes = json.loads(subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"],
+                                                 capture_output=True, text=True).stdout or "{}")
+        except ValueError:
+            runtimes = {}
+        if "nvidia" not in runtimes and spec is False:
+            sys.exit('gpu = "nvidia": Docker has no "nvidia" runtime and there is no NVIDIA CDI spec: the NVIDIA '
+                     "container toolkit is not configured for Docker (`sudo nvidia-ctk runtime configure "
+                     f"--runtime=docker`, then restart Docker){hint}")
+
+
+def log_args():
+    """Rotate the container log (the gate logs every request): only for drivers that take these options."""
+    driver = "json-file" if DRY else subprocess.run(["docker", "info", "--format", "{{.LoggingDriver}}"],
+                                                    capture_output=True, text=True).stdout.strip()
+    return ["--log-opt", "max-size=20m", "--log-opt", "max-file=5"] if driver in ("json-file", "local") else []
+
+
 def llm_run_args(path, c):
     if not c["models_dir"].is_dir():
         sys.exit(f"models_dir not found: {c['models_dir']}")
     ids = container_ids()
+    if c["gpu"] in ("nvidia", "nvidia-cdi"):
+        nvidia_toolkit_check(c["gpu"])
     gpu = {"amd": lambda: gpu_args("amd"), "nvidia": lambda: ["--gpus", "all"],
            "nvidia-cdi": lambda: ["--device", "nvidia.com/gpu=all"], "nvidia-host": nvidia_host_args,
            "none": lambda: []}[c["gpu"]]()
@@ -1908,7 +1954,7 @@ def llm_run_args(path, c):
             "--label", "openjail=1", "--label", "openjail.role=llm", "--label", "openjail.tool=llm",
             "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}",
             "--user", f"{ids[0]}:{ids[1]}", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *limits, *gpu, *ports,
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *log_args(), *limits, *gpu, *ports,
             "-v", f"{c['models_dir']}:/models:ro", "-v", f"{path}:/etc/openjail-llm/llm.toml:ro",
             *env_args(f"{k}={v}" for k, v in env.items()), c["image"]]
 

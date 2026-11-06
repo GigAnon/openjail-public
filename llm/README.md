@@ -46,11 +46,17 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 
 ## NVIDIA without the container toolkit
 
-`gpu = "nvidia-host"`: `up` passes `/dev/nvidia<N>`, `nvidiactl`, `nvidia-uvm(-tools)` and mounts the host's driver
+`gpu = "nvidia-host"` is the recommended NVIDIA mode, toolkit installed or not: `up` passes `/dev/nvidia<N>`, `nvidiactl`, `nvidia-uvm(-tools)` and mounts the host's driver
 libraries (`libcuda.so.1`, and `libnvidia-ptxjitcompiler`, `-nvvm`, `-gpucomp`, `-ml` when present, found with
 `ldconfig -p`) plus `nvidia-smi` read-only into `/usr/local/nvidia`, on the CUDA image's library path. No root, no host
 configuration; they always match the host's driver. Device nodes that are not world-writable get their group added.
 `/dev/nvidia-uvm` only exists once the host has run a CUDA program since boot.
+
+Measured on an RTX A1000 laptop (Qwen3-1.7B Q8_0, 32K context): `nvidia-host`, `nvidia` (toolkit runtime) and
+`nvidia-cdi` gave the same speed (72 tok/s) and VRAM (3957 MiB). The toolkit routes mount the whole driver into the
+container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec names files by driver version, so it
+must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
+each `up`. `nvidia` and `nvidia-cdi` are refused up front when the host is not set up for them.
 
 ## Not done yet
 

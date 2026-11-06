@@ -549,6 +549,17 @@ class ShutdownTests(GateCase):
         self.assertFalse(pid_alive(pid))
 
 
+class AccessLogTests(unittest.TestCase):
+    def test_healthz_is_not_logged(self):
+        from types import SimpleNamespace as NS
+        logger = llm_gate.AccessLogger(llm_gate.log, "")
+        with self.assertLogs("openjail-llm", level="INFO") as logs:
+            logger.log(NS(path="/healthz", path_qs="/healthz", remote="1.2.3.4", method="GET"), NS(status=200), 0.001)
+            logger.log(NS(path="/v1/models", path_qs="/v1/models", remote="1.2.3.4", method="GET"), NS(status=200), 0.002)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('"GET /v1/models" 200', logs.output[0])
+
+
 # ============================================================================
 # Configuration
 # ============================================================================
