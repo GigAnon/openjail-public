@@ -118,7 +118,7 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
   three-panel character sheet was described correctly; ~1500 image tokens, the whole 1553-token prompt (image encoding
   included) in 2.9 s, then 68 tok/s. The projector and its buffers (~1.4 GB) all go to the first device (GPU0: 0.4 GB
   free at 200K, GPU1 3.1 GB). `HIP_VISIBLE_DEVICES = "1,0"` in `[container] env` puts it on GPU1 instead (not the
-  display card): 1.7 GB free on each card at 200K, same speed. Image tokens are 32x32 px; `--image-min-tokens 1024`
+  display card): 1.7 GB free on each card at 200K, 0.85-0.92 GB at 224K (the reference config), same speed. Image tokens are 32x32 px; `--image-min-tokens 1024`
   (recommended by llama-server for Qwen-VL grounding) raises a 512x512 image from 256 to 1024 tokens, no breakage.
 - Parallel slots (`--parallel 4`, 128K, tensor split + MTP + mmproj): 4 concurrent requests at 31-39 tok/s each, ~115
   tok/s aggregate (one alone: 57); a 5th waits for a free slot; MTP stays active per slot; each slot keeps its prompt
