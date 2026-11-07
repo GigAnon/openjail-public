@@ -76,8 +76,8 @@ args = [
 ]
 
 # Measured best on 2x RX 7900 XTX (llm/README.md): tensor split + MTP, f16 KV cache, 224K context. Tensor split needs
-# -fit off and only 1:1 works for this model (attention is split in whole KV heads). Quantized KV is supported with
-# tensor split since llama.cpp #23792 but not measured here yet.
+# -fit off and only 1:1 works for this model (attention is split in whole KV heads). Quantized KV works with tensor
+# split (llama.cpp #23792): add "--cache-type-k", "q8_0", "--cache-type-v", "q8_0" (same speed measured, ~3 GB/card less).
 # Vision: add "--mmproj", "/models/mmproj-Qwen3.8-27B-Uncensored-F16.gguf", "--image-min-tokens", "1024": the projector
 # and its buffers (~1.4 GB) all land on device 0; on dev host, [container] env HIP_VISIBLE_DEVICES = "1,0" moves it off
 # the display card and 224K still fits (0.85-0.92 GB free per card, measured). Several sessions: "--parallel", "4" (~2x aggregate throughput, measured).
