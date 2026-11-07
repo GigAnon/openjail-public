@@ -73,6 +73,16 @@ tell this apart from a gate that does not answer, and give the rule:
     sudo iptables -I OUTPUT -o docker0 -j ACCEPT      # host -> containers (published ports)
     sudo iptables -I INPUT  -i docker0 -j ACCEPT      # containers -> host (jails -> host.docker.internal)
 
+## Podman
+
+`openjail llm` follows openjail's engine choice (rootless Podman when it works, else Docker; `OPENJAIL_ENGINE`
+forces one). Under rootless Podman the container runs with `--userns=keep-id` (your `llm.toml` stays readable at mode
+600), `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
+and `gpu = "nvidia"` (Docker's runtime) is refused: use `nvidia-host` or `nvidia-cdi`. Podman jails reach the server
+through the host's docker0 address, so `bind = ["docker0"]` needs Docker installed alongside for now; a Podman-only
+host is an open item. The restart policy survives a reboot only with `systemctl --user enable
+podman-restart.service`. Measured on 2x RX 7900 XTX: same `bench` results as under Docker.
+
 ## GPU checks
 
 llama.cpp loads its GPU backend at run time and silently falls back to the CPU when it cannot (a missing library, no
