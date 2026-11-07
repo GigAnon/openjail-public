@@ -2,6 +2,8 @@
 """
 openjail-llm gate: lease-based pause/resume and model (un)loading in front of llama-server.
 
+Client-facing API description: API.md next to this file (keep it in step with changes here).
+
 Ported from the previous gate (same /gate/* lease contract), with the backend changed: the gate owns
 one llama-server process and starts or stops it. Unloading a model means ending its process,
 the only release of VRAM that can be trusted under ROCm.
