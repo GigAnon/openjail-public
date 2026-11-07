@@ -444,6 +444,37 @@ def extra_mounts():
     return out
 
 
+def amd_unreachable():
+    """AMD GPU nodes this user cannot open on the host (/dev/kfd, /dev/dri/renderD*). Rootless Podman only passes the
+    user's own access into the container (keep-groups), so these stay closed there too."""
+    devs = [Path("/dev/kfd"), *sorted(Path("/dev/dri").glob("renderD*"))]
+    return [str(p) for p in devs if p.exists() and not os.access(p, os.R_OK | os.W_OK)]
+
+
+def podman_runtime_problem():
+    """keep-groups (the GPU groups under rootless Podman) works only with the crun runtime; runc ignores it."""
+    rt = (engine_info() or {}).get("OCIRuntime")
+    if rt and rt != "crun":
+        return (f"this Podman uses the {rt} runtime, which ignores --group-add keep-groups: the GPU nodes stay closed "
+                "in the container. Install crun and set runtime = \"crun\" under [engine] in "
+                "~/.config/containers/containers.conf (or /etc/containers/containers.conf)")
+    return None
+
+
+def amd_access_hint(bad):
+    gids = sorted({Path(p).stat().st_gid for p in bad})
+    names = []
+    for g in gids:
+        try:
+            import grp
+            names.append(grp.getgrgid(g).gr_name)
+        except (KeyError, ImportError):
+            names.append(str(g))
+    return (f"you cannot open {', '.join(bad)} yourself (group {', '.join(names)}): rootless Podman passes only your own "
+            f"access. `sudo usermod -aG {','.join(names)} $USER` (an admin), then log in again; or use Docker for this "
+            "project (engine = \"docker\" in openjail.toml)")
+
+
 def gpu_args(kind):
     if not kind:
         return []
@@ -452,7 +483,12 @@ def gpu_args(kind):
     devs = [Path("/dev/kfd"), *Path("/dev/dri").glob("renderD*"), *Path("/dev/dri").glob("card*")]
     gids = {p.stat().st_gid for p in devs if p.exists()} - {0}
     r = ["--device", "/dev/kfd", "--device", "/dev/dri"]
-    if rootless() and podman():  # keeps the caller's own groups (video, render); needs the crun runtime (untested)
+    if rootless() and podman():  # keeps the caller's own groups (video, render); needs the crun runtime
+        bad = amd_unreachable()
+        if bad:
+            print("warning: " + amd_access_hint(bad), file=sys.stderr)
+        if podman_runtime_problem():
+            print("warning: " + podman_runtime_problem(), file=sys.stderr)
         return r + ["--group-add", "keep-groups"]
     if rootless():
         print("warning: rootless Docker: the host's video/render groups do not map into its user namespace; "
@@ -1065,6 +1101,12 @@ def doctor_project(d, a, docker_ok):
     if gpu == "amd":
         miss = [p for p in ("/dev/kfd", "/dev/dri") if not Path(p).exists()]
         d.say("FAIL" if miss else "PASS", "gpu amd", ("missing: " + ", ".join(miss)) if miss else "/dev/kfd, /dev/dri present")
+        bad = amd_unreachable() if not miss and rootless() and podman() else []
+        if bad:
+            d.say("FAIL", "gpu amd access", amd_access_hint(bad).split(": rootless")[0], amd_access_hint(bad).split("access. ", 1)[1])
+        rt = podman_runtime_problem() if not miss and rootless() and podman() else None
+        if rt:
+            d.say("FAIL", "gpu amd runtime", rt.split(": the GPU")[0], rt.split(". ", 1)[1])
     for name in project_containers() if docker_ok else []:
         fp = subprocess.run([engine(), "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
                             capture_output=True, text=True).stdout.strip()
@@ -1431,6 +1473,12 @@ def doctor_llm(d):
     elif c["gpu"] == "amd":
         miss = [p for p in ("/dev/kfd", "/dev/dri") if not os.path.exists(p)]
         d.say("FAIL" if miss else "PASS", "llm gpu amd", ("missing: " + ", ".join(miss)) if miss else "/dev/kfd, /dev/dri")
+        bad = amd_unreachable() if not miss and rootless() and podman() else []
+        if bad:
+            d.say("FAIL", "llm gpu amd access", amd_access_hint(bad).split(": rootless")[0], amd_access_hint(bad).split("access. ", 1)[1])
+        rt = podman_runtime_problem() if not miss and rootless() and podman() else None
+        if rt:
+            d.say("FAIL", "llm gpu amd runtime", rt.split(": the GPU")[0], rt.split(". ", 1)[1])
     if not llm_running():
         return d.say("INFO", "llm container", f"{LLM_NAME} is not running (`openjail llm up`)")
     p = llm_probe(c)
