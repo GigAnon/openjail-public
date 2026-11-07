@@ -112,7 +112,8 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
 - Tensor split needs `-fit off`. It was measured with an f16 KV cache only: quantized KV with tensor split has been
   supported since llama.cpp PR #23792 (merged 2026-06-01, in b12124; the refusal in upstream's docs/multi-gpu.md is
   stale). Measured at 224K + vision + MTP: q8_0 KV frees 3.0/2.5 GB (GPU0/GPU1) at the same speed as f16 within noise
-  (534 vs 542 tok/s prefill on the image prompt, 57-63 vs 54-62 tok/s generation), short context only. Tensor split costs ~25% of prefill without peer access,
+  (534 vs 542 tok/s prefill on the image prompt, 57-63 vs 54-62 tok/s generation), short context only. With q8_0 KV,
+  262K + vision + MTP fits (3.1/2.5 GB free): the reference config. Tensor split costs ~25% of prefill without peer access,
   gains ~1.5x in generation: the better trade for agents (the prompt cache makes most prefills small; a repeated 23K
   prompt re-processed 4 tokens).
 - `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1. Cause (llama.cpp
