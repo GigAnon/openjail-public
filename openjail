@@ -1906,6 +1906,7 @@ LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-ho
 NVIDIA_HOST_LIBS = (r"libcuda\.so\.1", r"libnvidia-ptxjitcompiler\.so\.1", r"libnvidia-nvvm\.so\.\d+",
                     r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-tileiras\.so\.[\d.]+", r"libnvidia-ml\.so\.1",
                     r"libnvidia-cfg\.so\.1")
+LLM_GATE_VERSION = 3  # the gate version (llm/gate/llm_gate.py GATE_VERSION) this script needs
 LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
 
 
@@ -1979,6 +1980,23 @@ def llm_label(name):
                           capture_output=True, text=True).stdout.strip()
 
 
+def llm_gate_check(image=None):
+    """Refuse an image (or the running container's, when image is None) whose gate is older than this script needs:
+    it would reject the config keys or lack the endpoints the commands use."""
+    if DRY:
+        return
+    if image is None:
+        found = llm_label("openjail.llm.gate")
+        what = f"the running {LLM_NAME}"
+    else:
+        found = subprocess.run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "openjail.llm.gate"}}',
+                                image], capture_output=True, text=True).stdout.strip()
+        what = f"image {image}"
+    if not found.isdigit() or int(found) < LLM_GATE_VERSION:
+        sys.exit(f"{what} has an older gate (version {found or 'unknown'}, this openjail needs {LLM_GATE_VERSION}): "
+                 "`openjail llm build` (or import a newer image)" + (", then `openjail llm restart`" if image is None else ""))
+
+
 def llm_running():
     if DRY:
         return False
@@ -2038,7 +2056,9 @@ def cmd_llm_build(a):
         commit = LLM_PIN[1] if ref == LLM_PIN[0] else ""
         if not commit:
             print(f"warning: llama.cpp {ref}: no --llama-commit, the checkout is not verified", file=sys.stderr)
-    args = ["--build-arg", f"BACKEND={backend}", "--build-arg", f"LLAMA_CPP_REF={ref}",
+    gate_src = (HERE / "llm" / "gate" / "llm_gate.py").read_text()
+    gate_version = re.search(r"^GATE_VERSION = (\d+)", gate_src, re.M)[1]
+    args = ["--build-arg", f"BACKEND={backend}", "--build-arg", f"LLAMA_CPP_REF={ref}", "--build-arg", f"GATE_VERSION={gate_version}",
             "--build-arg", f"LLAMA_CPP_COMMIT={commit}"]
     variant = ""
     if backend == "rocm":
@@ -2221,6 +2241,7 @@ def cmd_llm_up(a):
         docker("rm", LLM_NAME, capture_output=True)
     if not DRY and subprocess.run(["docker", "image", "inspect", c["image"]], capture_output=True).returncode:
         sys.exit(f"image {c['image']} not found: `openjail llm build` (or `openjail import`)")
+    llm_gate_check(c["image"])
     r = docker(*llm_run_args(path, c), capture_output=not DRY, text=True)
     if r.returncode:
         err = (r.stderr or "").strip()
@@ -2267,6 +2288,8 @@ def cmd_llm_down(a):
 
 
 def cmd_llm_restart(a):
+    _path, _raw, c = llm_config()
+    llm_gate_check(c["image"])  # before stopping the running one
     cmd_llm_down(a)
     cmd_llm_up(a)
 
@@ -2369,6 +2392,7 @@ def cmd_llm_reload(a):
     path, raw, c = llm_config()
     if not llm_running():
         return print(f"{LLM_NAME} is not running: `openjail llm up` reads the config")
+    llm_gate_check()
     if llm_label("openjail.llm.conf") != "dir":
         sys.exit(f"{LLM_NAME} was started by an older openjail (config mounted as a file, which the gate cannot "
                  "re-read reliably): `openjail llm restart` once")
@@ -2402,7 +2426,9 @@ def llm_gate_exec(c, args, capture=True):
     """Run the gate script with `args` against the current config: in the running container, else in a throwaway one
     from the configured image (same code and paths as the service)."""
     path = llm_config_path()
-    if llm_running():
+    running = llm_running()
+    llm_gate_check(None if running else c["image"])
+    if running:
         cmd = ["docker", "exec", LLM_NAME, "python3", "/opt/openjail-llm/llm_gate.py", *args]
     else:
         cmd = ["docker", "run", "--rm", "--entrypoint", "python3",

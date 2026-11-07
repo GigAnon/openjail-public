@@ -118,6 +118,7 @@ ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
 ARG GPU_TARGETS=gfx1100
 ARG CUDA_ARCHS="86-real;89-real;89-virtual"
 ARG ROCM_RUNTIME
+ARG GATE_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-aiohttp libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/openjail-llm /models /opt/openjail-llm
@@ -145,7 +146,8 @@ LABEL openjail.llm=1 \
       openjail.llm.llama_cpp_commit="$LLAMA_CPP_COMMIT" \
       openjail.llm.gpu_targets="$GPU_TARGETS" \
       openjail.llm.cuda_archs="$CUDA_ARCHS" \
-      openjail.llm.rocm_runtime="$ROCM_RUNTIME"
+      openjail.llm.rocm_runtime="$ROCM_RUNTIME" \
+      openjail.llm.gate="$GATE_VERSION"
 EXPOSE 11435 11436
 HEALTHCHECK --interval=30s --timeout=5s \
     CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11436/healthz', timeout=3)"

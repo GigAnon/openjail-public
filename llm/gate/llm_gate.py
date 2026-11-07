@@ -108,6 +108,9 @@ from aiohttp import (
 from aiohttp.abc import AbstractAccessLogger
 
 API_VERSION = 2
+# What the openjail script can expect from this gate (config keys, endpoints): bumped with each such change and
+# stamped on the image (label openjail.llm.gate); `openjail llm up` refuses an image older than it needs.
+GATE_VERSION = 3
 MAX_TOKEN_LENGTH = 256
 
 log = logging.getLogger("openjail-llm")
