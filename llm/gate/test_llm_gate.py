@@ -63,9 +63,8 @@ file = "/abs/beta.gguf"
         self.record = tmp / "record.jsonl"
         self._saved_env = dict(os.environ)
         os.environ.update({"FAKE_LLAMA_RECORD": str(self.record), **self.fake_env})
-        cfg = tmp / "llm.toml"
-        cfg.write_text(f"[gate]\n{self.gate_toml}\n[server]\ncommand = {json.dumps([sys.executable, str(FAKE)])}\n"
-                       f"{self.models_toml}")
+        cfg = self.cfg = tmp / "llm.toml"
+        self.write_models(self.models_toml)
         env = {"OPENJAIL_LLM_BACKEND_PORT": str(free_port()), "OPENJAIL_LLM_MODELS_DIR": str(tmp)}
         if self.control_on_data:
             env["OPENJAIL_LLM_CONTROL_ON_DATA"] = "1"
@@ -92,6 +91,10 @@ file = "/abs/beta.gguf"
             self.tmp.cleanup()
 
     # -- helpers -------------------------------------------------------------
+
+    def write_models(self, models_toml):
+        self.cfg.write_text(f"[gate]\n{self.gate_toml}\n[server]\ncommand = {json.dumps([sys.executable, str(FAKE)])}\n"
+                            f"{models_toml}")
 
     def events(self, kind=None):
         if not self.record.exists():
@@ -637,7 +640,7 @@ class ConfigTests(unittest.TestCase):
             self.load('[models.a]\nfile = "a"\n[models.b]\nfile = "b"\n')
 
     def test_unknown_keys(self):
-        for text in ('[gate]\nnope = 1\n[models.q]\nfile = "q"\n', '[models.q]\nfile = "q"\nctx = 3\n',
+        for text in ('[gate]\nnope = 1\n[models.q]\nfile = "q"\n', '[models.q]\nfile = "q"\nnope = 3\n',
                      '[other]\n[models.q]\nfile = "q"\n', '[gate]\nextra_paths = ["/x"]\n[models.q]\nfile = "q"\n',
                      '[gate]\ndefault_state = "off"\n[models.q]\nfile = "q"\n'):
             with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
@@ -653,6 +656,233 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(s.data_port, 1)
         self.assertTrue(s.control_on_data)
         self.assertIn(("POST", "/tokenize"), s.allowed)
+
+
+
+# ============================================================================
+# Typed model keys, re-read at load, /gate/reload
+# ============================================================================
+
+class TypedConfigTests(unittest.TestCase):
+    def load(self, text, env=None):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write(text)
+        try:
+            return llm_gate.load_settings(f.name, env or {})
+        finally:
+            os.unlink(f.name)
+
+    def cmd(self, model_toml, name="q", server=""):
+        s = self.load(f"{server}[models.{name}]\n{model_toml}")
+        full = s.command_for(s.models[name])
+        return s, full[full.index("--no-webui") + 1:]
+
+    def test_typed_keys_become_flags(self):
+        s, args = self.cmd('file = "q.gguf"\nctx = 65536\nparallel = 1\nkv = "q8_0"\nsplit = "tensor"\n'
+                           'tensor_split = [1, 1]\ngpu_layers = "all"\nmtp = true\ntemplate = "t.jinja"\n'
+                           'mmproj = "/x/mm.gguf"\nimage_min_tokens = 1024\nargs = ["--jinja"]\n')
+        self.assertEqual(args, ["--ctx-size", "65536", "--parallel", "1", "--cache-type-k", "q8_0", "--cache-type-v",
+                                "q8_0", "--split-mode", "tensor", "--tensor-split", "1,1", "--n-gpu-layers", "999",
+                                "--spec-type", "draft-mtp", "--chat-template-file", "/models/t.jinja",
+                                "--mmproj", "/x/mm.gguf", "--image-min-tokens", "1024", "-fit", "off", "--jinja"])
+        self.assertEqual(s.models["q"].warnings, [])
+
+    def test_ctx_is_per_slot(self):
+        _, args = self.cmd('file = "q"\nctx = 32768\nparallel = 4\nshared_kv = false\n')
+        self.assertEqual(args[:5], ["--ctx-size", "131072", "--parallel", "4", "--no-kv-unified"])
+
+    def test_fit(self):
+        self.assertNotIn("-fit", self.cmd('file = "q"\nfit = true\n')[1])
+        self.assertEqual(self.cmd('file = "q"\nargs = ["-fit", "on"]\n')[1].count("-fit"), 1)
+        self.assertEqual(self.cmd('file = "q"\n', server='[server]\nargs = ["--fit", "on"]\n')[1].count("-fit"), 0)
+
+    def test_one_source_per_setting(self):
+        for text in ('ctx = 4096\nargs = ["--ctx-size", "8"]', 'kv = "q8_0"\nargs = ["-ctk=f16"]',
+                     'mtp = true\nargs = ["--spec-type", "ngram"]', 'split = "layer"\nargs = ["-sm", "row"]'):
+            with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
+                self.load(f'[models.q]\nfile = "q"\n{text}\n')
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[server]\nargs = ["--parallel", "2"]\n[models.q]\nfile = "q"\nparallel = 1\n')
+
+    def test_invalid_values(self):
+        for text in ('ctx = 10', 'parallel = 0', 'kv = "q3"', 'split = "rows"', 'tensor_split = [1]',
+                     'tensor_split = [0, 0]', 'gpu_layers = -2', 'mtp = "yes"', 'image_min_tokens = 1024',
+                     'env = { OPENJAIL_LLM_X = "1" }', 'env = { LD_PRELOAD = "/x" }', 'env = { A = true }',
+                     'shared_kv = 1', 'extends = "nope"'):
+            with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
+                self.load(f'[models.q]\nfile = "q"\n{text}\n')
+
+    def test_extends(self):
+        s = self.load('[models.base]\nfile = "q.gguf"\nctx = 8192\nparallel = 1\nkv = "q8_0"\ndefault = true\n'
+                      'args = ["--jinja"]\n[models.wide]\nextends = "base"\nctx = 65536\n'
+                      '[models.wider]\nextends = "wide"\nargs = []\n')
+        self.assertEqual(s.default_model, "base")  # default is not inherited
+        w, ww = s.models["wide"], s.models["wider"]
+        self.assertEqual((w.file, w.ctx, w.kv, w.args, w.default), ("q.gguf", 65536, "q8_0", ["--jinja"], False))
+        self.assertEqual((ww.ctx, ww.args), (65536, []))
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[models.a]\nfile = "a"\nextends = "b"\n[models.b]\nfile = "b"\nextends = "a"\ndefault = true\n')
+
+    def test_warnings(self):
+        s = self.load('[models.q]\nfile = "q"\nsplit = "tensor"\ntensor_split = [49.9, 50.1]\nkv = "q4_1"\n')
+        w = " | ".join(s.models["q"].warnings)
+        for part in ("not even", "q4_1", "parallel not set", "ctx not set"):
+            self.assertIn(part, w)
+        s = self.load('[models.q]\nfile = "q"\nctx = 4096\nparallel = 1\nsplit = "tensor"\n'
+                      'args = ["--flash-attn", "off"]\n')
+        self.assertIn("flash attention", " ".join(s.models["q"].warnings))
+
+    def test_bench_args(self):
+        s = self.load('[models.q]\nfile = "q.gguf"\nctx = 4096\nparallel = 1\nkv = "q8_0"\nsplit = "tensor"\n'
+                      'tensor_split = [1, 1]\nmtp = true\nmmproj = "m.gguf"\nargs = ["--device", "ROCm1,ROCm0"]\n')
+        args, skipped = s.bench_args(s.models["q"])
+        self.assertEqual(args, ["-m", "/models/q.gguf", "-ngl", "999", "-sm", "tensor", "-ts", "1/1", "-ctk", "q8_0",
+                                "-ctv", "q8_0", "-fa", "on", "-dev", "ROCm1/ROCm0"])
+        self.assertEqual(len(skipped), 3)
+        s = self.load('[models.q]\nfile = "q"\nargs = ["--n-gpu-layers", "20", "--flash-attn", "off", "-ctk", "f16"]\n')
+        self.assertEqual(s.bench_args(s.models["q"])[0], ["-m", "/models/q", "-ngl", "20", "-ctk", "f16", "-fa", "off"])
+
+
+class EnvAndPropsTests(GateCase):
+    fake_env = {"FAKE_LLAMA_ENV": "HIP_VISIBLE_DEVICES,FAKE_OTHER"}
+    models_toml = '[models.alpha]\nfile = "alpha.gguf"\nctx = 4096\nparallel = 2\nenv = { HIP_VISIBLE_DEVICES = "1,0" }\n'
+
+    async def test_env_props_history(self):
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+        self.assertEqual(self.events("start")[0]["env"], {"HIP_VISIBLE_DEVICES": "1,0", "FAKE_OTHER": None})
+        st = await self.status()
+        self.assertEqual(st["backend"]["props"], {"ctx_per_slot": 4096, "slots": 2, "modalities": [],
+                                                  "build": "b0-fake"})
+        self.assertFalse(st["backend"]["config_changed"])
+        await self.ctl("POST", "/gate/unload")
+        events = [e["event"] for e in (await self.status())["history"]]
+        self.assertEqual(events, ["load", "ready", "stopped"])
+
+
+class ReloadTests(GateCase):
+    async def test_config_is_reread_at_load(self):
+        await self.chat()
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        self.assertEqual(self.events("start")[0]["argv"][-1], "4096")
+        await self.ctl("POST", "/gate/unload")
+        await self.chat()
+        self.assertEqual(self.events("start")[1]["argv"][-1], "8192")
+
+    async def test_reload_reports_and_applies(self):
+        await self.chat()
+        first = self.pids()[0]
+        s, body = await self.ctl("POST", "/gate/reload")
+        self.assertEqual((s, body["changed"], body["loaded_config_changed"]), (200, False, False))
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        self.assertTrue((await self.status())["backend"]["config_changed"])  # seen before any reload
+        s, body = await self.ctl("POST", "/gate/reload")
+        self.assertEqual((body["changed"], body["loaded_config_changed"], body["restarted"]), (True, True, False))
+        self.assertTrue((await self.status())["backend"]["config_changed"])
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["restarted"], body["model"]), (200, True, "alpha"))
+        self.assertFalse(pid_alive(first))
+        self.assertEqual(self.events("start")[1]["argv"][-1], "8192")
+        self.assertFalse((await self.status())["backend"]["config_changed"])
+
+    async def test_reload_keeps_the_switched_model(self):
+        await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.write_models(self.models_toml + 'args = ["--jinja"]\n')
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["model"]), (200, "beta"))
+
+    async def test_invalid_config_is_refused_and_old_one_kept(self):
+        await self.chat()
+        self.write_models("[models.alpha]\nfile = 3\n")
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["error"]), (400, "config_error"))
+        self.assertEqual((await self.status())["backend"]["phase"], "ready")
+        await self.ctl("POST", "/gate/unload")
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (500, "config_error"))
+        self.write_models(self.models_toml)
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+
+    async def test_no_restart_while_paused(self):
+        await self.chat()
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        await self.pause(token="img")
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["restarted"]), (200, False))
+        self.assertIn("next load", body["message"])
+        self.assertEqual(len(self.pids()), 1)
+
+    async def test_removed_model_falls_back_to_default(self):
+        await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.write_models(self.models_toml.split("[models.beta]")[0])
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["model"]), (200, "alpha"))
+
+
+# ============================================================================
+# Per-request statistics
+# ============================================================================
+
+class StatsTests(GateCase):
+    async def test_stats_from_json_and_stream(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"messages": [], "stream": True, "fake_chunks": 5})
+        await r.read()
+        req = (await self.status())["requests"]
+        self.assertEqual(req["total"], 2)
+        last = req["last"]
+        self.assertEqual((last["prompt_n"], last["cache_n"], last["gen_n"], last["gen_tps"], last["draft_n"],
+                          last["draft_accepted"], last["model"]), (10, 2, 5, 20.0, 4, 3, "alpha"))
+        self.assertIsNotNone(last["ttft_s"])
+        self.assertEqual(req["recent"]["requests"], 2)
+        self.assertEqual(req["recent"]["draft_accept_pct"], 75.0)
+        self.assertAlmostEqual(req["recent"]["cache_hit_pct"], 16.7)
+
+    async def test_extract_timings(self):
+        self.assertEqual(llm_gate.extract_timings(b'{"a":1,"timings":{"prompt_n":3,"x":{"y":2}}}'),
+                         {"prompt_n": 3, "x": {"y": 2}})
+        sse = b'data: {"timings":{"prompt_n":1}}\n\ndata: {"choices":[],"timings":{"prompt_n":9}}\n\ndata: [DONE]\n\n'
+        self.assertEqual(llm_gate.extract_timings(sse), {"prompt_n": 9})
+        self.assertIsNone(llm_gate.extract_timings(b'{"timings": {"prompt_n": 3'))
+        self.assertIsNone(llm_gate.extract_timings(b'{"content":"no"}'))
+        st = llm_gate.request_stats({"prompt_n": 1553, "cache_n": 0, "prompt_per_second": 534.1, "predicted_n": 400,
+                                     "predicted_per_second": 58.95, "draft_n": 468, "draft_n_accepted": 243},
+                                    2.9, 9.7, "q")
+        self.assertEqual(llm_gate.describe_stats(st), "prompt 1553 at 534 t/s, generated 400 at 59.0 t/s, "
+                                                      "draft 243/468 (52%), first token 2.9s")
+
+
+# ============================================================================
+# GPU readings
+# ============================================================================
+
+class GpuReadingTests(unittest.TestCase):
+    def test_amd_sysfs(self):
+        with tempfile.TemporaryDirectory() as root:
+            r = Path(root)
+            pci = r / "devices/pci0000:00/0000:03:00.0"
+            hw = pci / "hwmon/hwmon3"
+            hw.mkdir(parents=True)
+            (r / "class/drm").mkdir(parents=True)
+            (r / "class/drm/card1").mkdir()
+            (r / "class/drm/card1/device").symlink_to(pci)
+            (r / "class/drm/card1-DP-1").mkdir()  # connectors are skipped
+            files = {pci / "mem_info_vram_total": 24 * 1024 ** 3, pci / "mem_info_vram_used": 20 * 1024 ** 3,
+                     pci / "gpu_busy_percent": 97, hw / "temp1_input": 77000, hw / "temp1_label": "edge",
+                     hw / "temp2_input": 106000, hw / "temp2_label": "junction", hw / "power1_average": 277000000,
+                     hw / "power1_cap": 303000000, hw / "fan1_input": 2727, hw / "freq1_input": 2474000000,
+                     hw / "freq1_label": "sclk"}
+            for f, v in files.items():
+                f.write_text(f"{v}\n")
+            g = llm_gate.amd_gpus(root)
+        self.assertEqual(g, [{"pci": "0000:03:00.0", "vram_total_mib": 24576.0, "vram_used_mib": 20480.0,
+                              "busy_pct": 97.0, "temp_edge_c": 77.0, "temp_junction_c": 106.0, "power_w": 277.0,
+                              "power_cap_w": 303.0, "fan_rpm": 2727.0, "sclk_mhz": 2474.0}])
+
+    def test_no_gpu(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(llm_gate.amd_gpus(root), [])
 
 
 if __name__ == "__main__":

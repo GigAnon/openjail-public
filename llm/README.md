@@ -36,7 +36,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
   agent tools are not reachable. Requests while paused: 423. First request with nothing loaded: loads the default
   model (or the last one loaded through `/gate/load`).
 - **Control port 11436** (published on 127.0.0.1 only): `/gate/status`, `/gate/pause`, `/gate/resume`, `/gate/load`,
-  `/gate/unload`, `/gate/resume-and-load`. `control = "jail"` in the config also serves them on the data port.
+  `/gate/unload`, `/gate/resume-and-load`, `/gate/reload`. `control = "jail"` in the config also serves them on the data
+  port.
 - **Unload = the llama-server process ends** (SIGTERM, then SIGKILL after `stop_timeout`): the only VRAM release that
   can be trusted under ROCm. llama.cpp's `--sleep-idle-seconds` is refused (known race: a request arriving as it falls
   asleep hangs or crashes it); `idle_unload` in `[gate]` does the same job from outside.
@@ -136,7 +137,33 @@ loads it and says so; `openjail llm init` then works from the extracted bundle. 
 - Unload (process end) gives all the VRAM back under ROCm: GPU1 27 MB, GPU0 1.2 GB (the desktop).
 - Load: 21 s from the page cache, 36 s from disk.
 
+## Config, reload, statistics, bench
+
+- **Typed model keys** (`ctx` per slot, `parallel`, `shared_kv`, `kv`, `split`, `tensor_split`, `gpu_layers`, `mtp`,
+  `template`, `mmproj`, `image_min_tokens`, `fit`, `env`, `extends`) become llama-server flags; `args` takes anything
+  else. A flag owned by a key that is set cannot also be in `args`. `-fit off` is added unless `fit = true` or `-fit`
+  is in `args`: what the config says is what loads, or the load fails (auto-fit silently shrinks the context, and is not
+  implemented for tensor split). Warnings (uneven tensor split, q4_1 KV with tensor split, slots and context...) are
+  printed by `openjail llm config` and shown in `status`.
+- **The config's directory is mounted** (not the file: an editor that replaces the file would leave a file mount on
+  the old copy). The gate re-reads `[gate]`, `[server]` and `[models.*]` before each load; `openjail llm reload`
+  re-reads them at once and restarts the loaded model if its command line or env changed (once idle; not while paused).
+  `status` says when the file changed the loaded model's settings. `[container]` and `[limits]` still need `restart`.
+- **Per-request statistics** from llama-server's `timings`: a log line per request (prompt and cached tokens, prefill
+  and generation speed, MTP acceptance, time to first token), and in `status` the last request and medians of the
+  recent ones.
+- **`status`** also shows the effective context per slot, slots and modalities (llama-server's `/props` after each
+  load) and per GPU: VRAM, temperatures (edge, hotspot, memory), power and cap, clock, load, fan (AMD from sysfs;
+  NVIDIA from nvidia-smi when mounted). `openjail llm history`: loads, stops, failures, pauses, with VRAM per GPU after
+  each load and stop.
+- **`openjail llm bench [MODEL]`**: pauses the gate and unloads (refused if someone else holds a pause), runs
+  `llama-bench` in the container with the model's split, tensor split, KV type, devices and env (`-p`, `-n`, `-d`
+  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads the
+  model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
+  saves results and provenance (image, args, env, samples) to `~/.local/share/openjail/llm-bench/`. llama-bench has no
+  speculative decoding and no projector: MTP gains do not show there, compare like with like.
+
 ## Not done yet
 
-Several instances per host, the config in a Docker volume, typed model keys and `openjail llm reload`, per-request
-statistics and `openjail llm bench`, `audit` coverage, API keys for a LAN bind, `network = "host"`.
+Several instances per host, the config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
+"host"`.

@@ -47,9 +47,22 @@ Control plane (all parameters are query-string parameters unless noted):
     POST /gate/resume-and-load?token=   JSON body {"model": "<name>"}
         Resume, then load. Unlike the previous gate, refused with 409 when the pause is held by
         another token (a tokenless call only resumes a tokenless pause).
+    POST /gate/reload?apply=1&force=1&drain_timeout=
+        Re-read the config file now (it is also re-read before each load). With apply=1, a loaded model
+        whose command line or env changed is restarted once idle (409 "busy" at the deadline; not while
+        paused). 400 "config_error" leaves the previous config in force.
+
+    /gate/status also reports: llama-server's effective context per slot, slots and modalities (/props, after
+    each load); whether the config file changed the loaded model's settings; per-request statistics from
+    llama-server's timings (last request, medians of the recent ones); GPU readings (AMD: sysfs VRAM,
+    temperatures, power, clocks; NVIDIA: nvidia-smi); recent lifecycle events (loads, stops, failures,
+    pauses, with VRAM per GPU after loads and stops).
 
 Configuration: TOML file (OPENJAIL_LLM_CONFIG, default /etc/openjail-llm/llm.toml) with [gate],
-[server] and [models.<name>] tables; see llm.example.toml. Environment overrides:
+[server] and [models.<name>] tables; see llm.example.toml. Models have typed keys (ctx, parallel, kv,
+split, tensor_split, mtp, mmproj, env, extends...) turned into llama-server flags, plus raw args;
+`llm_gate.py --check` prints the resulting command lines and warnings, `--bench-args MODEL` the
+equivalent llama-bench arguments. Environment overrides:
 OPENJAIL_LLM_LISTEN, OPENJAIL_LLM_DATA_PORT, OPENJAIL_LLM_CONTROL_PORT, OPENJAIL_LLM_BACKEND_PORT,
 OPENJAIL_LLM_MODELS_DIR, OPENJAIL_LLM_CONTROL_ON_DATA, OPENJAIL_LLM_LOG_LEVEL, OPENJAIL_LLM_EXPECT_GPU (set by
 `openjail llm up` when the container has a GPU: a load is refused when llama-server sees none, instead of silently
@@ -72,7 +85,9 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import time
 import tomllib
@@ -130,12 +145,43 @@ class ConfigError(Exception):
     pass
 
 
+# Typed model keys and the llama-server flags each one owns: a flag owned by a key that is set may not appear in
+# args too (two sources for one setting). "fit" is special: -fit off unless fit = true.
+MODEL_KEYS = {
+    "file": (), "default": (), "args": (), "extends": (), "env": (),
+    "ctx": ("-c", "--ctx-size"), "parallel": ("-np", "--parallel"),
+    "shared_kv": ("-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified"),
+    "kv": ("-ctk", "--cache-type-k", "-ctv", "--cache-type-v"),
+    "split": ("-sm", "--split-mode"), "tensor_split": ("-ts", "--tensor-split"),
+    "gpu_layers": ("-ngl", "--n-gpu-layers", "--gpu-layers"),
+    "mtp": ("--spec-type",), "template": ("--chat-template-file", "--chat-template"),
+    "mmproj": ("-mm", "--mmproj"), "image_min_tokens": ("--image-min-tokens",),
+    "fit": ("-fit", "--fit"),
+}
+KV_TYPES = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
+SPLIT_MODES = ("none", "layer", "row", "tensor")
+
+
 @dataclass
 class ModelConfig:
     name: str
     file: str
     args: list[str]
     default: bool = False
+    ctx: Optional[int] = None            # context per slot (tokens)
+    parallel: Optional[int] = None       # slots; llama-server's own default is 4 slots sharing one pool
+    shared_kv: Optional[bool] = None     # slots share one KV pool (each may grow to the whole pool)
+    kv: Optional[str] = None             # KV cache type, K and V
+    split: Optional[str] = None
+    tensor_split: Optional[list[float]] = None
+    gpu_layers: Optional[int] = None     # -1: all
+    mtp: Optional[bool] = None
+    template: Optional[str] = None       # chat template file, relative to the models dir
+    mmproj: Optional[str] = None         # vision projector file, relative to the models dir
+    image_min_tokens: Optional[int] = None
+    fit: bool = False                    # llama.cpp's auto-fit (off: the config says what it wants, or it fails)
+    env: dict = field(default_factory=dict)  # extra environment for llama-server (e.g. HIP_VISIBLE_DEVICES)
+    warnings: list = field(default_factory=list)
 
 
 @dataclass
@@ -162,9 +208,42 @@ class Settings:
     models_dir: str = "/models"
     control_on_data: bool = False
     expect_gpu: bool = False
+    config_path: Optional[str] = None    # re-read at each load and on /gate/reload
+    env_source: Optional[dict] = None
 
     def model_path(self, m: ModelConfig) -> str:
-        return m.file if m.file.startswith("/") else str(Path(self.models_dir) / m.file)
+        return self.data_path(m.file)
+
+    def data_path(self, f: str) -> str:
+        return f if f.startswith("/") else str(Path(self.models_dir) / f)
+
+    def typed_args(self, m: ModelConfig) -> list[str]:
+        out: list[str] = []
+        if m.ctx is not None:
+            out += ["--ctx-size", str(m.ctx * (m.parallel or 1))]
+        if m.parallel is not None:
+            out += ["--parallel", str(m.parallel)]
+        if m.shared_kv is not None:
+            out.append("--kv-unified" if m.shared_kv else "--no-kv-unified")
+        if m.kv:
+            out += ["--cache-type-k", m.kv, "--cache-type-v", m.kv]
+        if m.split:
+            out += ["--split-mode", m.split]
+        if m.tensor_split:
+            out += ["--tensor-split", ",".join(f"{x:g}" for x in m.tensor_split)]
+        if m.gpu_layers is not None:
+            out += ["--n-gpu-layers", "999" if m.gpu_layers < 0 else str(m.gpu_layers)]
+        if m.mtp:
+            out += ["--spec-type", "draft-mtp"]
+        if m.template:
+            out += ["--chat-template-file", self.data_path(m.template)]
+        if m.mmproj:
+            out += ["--mmproj", self.data_path(m.mmproj)]
+        if m.image_min_tokens is not None:
+            out += ["--image-min-tokens", str(m.image_min_tokens)]
+        if not m.fit and not _has_flag(self.server_args + m.args, MODEL_KEYS["fit"]):
+            out += ["-fit", "off"]
+        return out
 
     def command_for(self, m: ModelConfig) -> list[str]:
         return [
@@ -175,8 +254,57 @@ class Settings:
             "--alias", m.name,
             "--no-webui",
             *self.server_args,
+            *self.typed_args(m),
             *m.args,
         ]
+
+    def bench_args(self, m: ModelConfig) -> tuple[list[str], list[str]]:
+        """llama-bench arguments equivalent to the model's llama-server setup, and what cannot be carried over."""
+        all_args = self.server_args + m.args
+        out = ["-m", self.model_path(m)]
+        skipped = []
+        ngl = m.gpu_layers if m.gpu_layers is not None else _flag_value(all_args, MODEL_KEYS["gpu_layers"])
+        out += ["-ngl", "999" if ngl is None or int(ngl) < 0 else str(ngl)]
+        split = m.split or _flag_value(all_args, MODEL_KEYS["split"])
+        if split:
+            out += ["-sm", split]
+        ts = ",".join(f"{x:g}" for x in m.tensor_split) if m.tensor_split else _flag_value(all_args, MODEL_KEYS["tensor_split"])
+        if ts:
+            out += ["-ts", ts.replace(",", "/")]
+        kv_k = m.kv or _flag_value(all_args, ("-ctk", "--cache-type-k"))
+        kv_v = m.kv or _flag_value(all_args, ("-ctv", "--cache-type-v"))
+        if kv_k:
+            out += ["-ctk", kv_k]
+        if kv_v:
+            out += ["-ctv", kv_v]
+        fa = _flag_value(all_args, ("-fa", "--flash-attn"))
+        out += ["-fa", fa or ("on" if split == "tensor" else "auto")]
+        for flags, bflag in ((("-dev", "--device"), "-dev"), (("-mg", "--main-gpu"), "-mg"),
+                             (("-ub", "--ubatch-size"), "-ub"), (("-b", "--batch-size"), "-b")):
+            v = _flag_value(all_args, flags)
+            if v:
+                out += [bflag, v.replace(",", "/") if bflag == "-dev" else v]
+        if m.mtp or _flag_value(all_args, MODEL_KEYS["mtp"]):
+            skipped.append("MTP (llama-bench has no speculative decoding)")
+        if m.mmproj:
+            skipped.append("mmproj")
+        if m.ctx or m.parallel:
+            skipped.append("ctx/parallel (llama-bench sizes the context from -p/-n/-d)")
+        return out, skipped
+
+
+def _has_flag(args: list[str], flags) -> bool:
+    return any(a.split("=", 1)[0] in flags for a in args)
+
+
+def _flag_value(args: list[str], flags) -> Optional[str]:
+    """Value of the last occurrence of one of `flags` in args ("--x v" or "--x=v")."""
+    value = None
+    for i, a in enumerate(args):
+        name, eq, v = a.partition("=")
+        if name in flags:
+            value = v if eq else (args[i + 1] if i + 1 < len(args) else None)
+    return value
 
 
 def _str_list(value, where: str) -> list[str]:
@@ -202,6 +330,149 @@ def _truthy(v: Optional[str]) -> bool:
     return (v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def resolve_extends(name: str, models_raw: dict) -> dict:
+    """The model's table with its `extends` chain applied: keys of the model override its parent's (shallow; args
+    replaces, it is not appended). `default` is never inherited."""
+    chain, seen, cur = [], set(), name
+    while True:
+        table = models_raw.get(cur)
+        where = f"[models.{name}]" + (f" (via {cur})" if cur != name else "")
+        if not isinstance(table, dict):
+            raise ConfigError(f"{where}: extends {cur!r}, which is not a [models.*] table")
+        if cur in seen:
+            raise ConfigError(f"[models.{name}]: extends loops back to {cur!r}")
+        seen.add(cur)
+        chain.append(table)
+        parent = table.get("extends")
+        if parent is None:
+            break
+        if not isinstance(parent, str):
+            raise ConfigError(f"{where}: extends is a model name")
+        cur = parent
+    merged: dict = {}
+    for i, table in enumerate(reversed(chain)):
+        for k, v in table.items():
+            if k == "default" and i < len(chain) - 1:
+                continue
+            merged[k] = v
+    merged.pop("extends", None)
+    return merged
+
+
+def _int(value, where: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ConfigError(f"{where}: an integer >= {minimum}")
+    return value
+
+
+def parse_model(name: str, m: dict, server_args: list[str]) -> ModelConfig:
+    where = f"[models.{name}]"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", name):
+        raise ConfigError(f"{where}: model names use letters, digits and . _ : -")
+    unknown = set(m) - set(MODEL_KEYS)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(sorted(unknown))}; known: {', '.join(MODEL_KEYS)}")
+    if not isinstance(m.get("file"), str) or not m["file"]:
+        raise ConfigError(f"{where}: file is required (GGUF path, relative to the models dir)")
+    args = _str_list(m.get("args", []), f"{where} args")
+    check_args(args, f"{where} args")
+    mc = ModelConfig(name, m["file"], args, bool(m.get("default", False)))
+    for key, flags in MODEL_KEYS.items():
+        if flags and key in m and key != "fit":
+            clash = [a.split("=", 1)[0] for a in server_args + args if a.split("=", 1)[0] in flags]
+            if clash:
+                raise ConfigError(f"{where}: {key} is set, so {clash[0]} cannot be in args too (one source per setting)")
+    if "ctx" in m:
+        mc.ctx = _int(m["ctx"], f"{where} ctx", 256)
+    if "parallel" in m:
+        mc.parallel = _int(m["parallel"], f"{where} parallel", 1)
+    if "shared_kv" in m:
+        if not isinstance(m["shared_kv"], bool):
+            raise ConfigError(f"{where} shared_kv: true or false")
+        mc.shared_kv = m["shared_kv"]
+    if "kv" in m:
+        if m["kv"] not in KV_TYPES:
+            raise ConfigError(f"{where} kv: one of {', '.join(KV_TYPES)}")
+        mc.kv = m["kv"]
+    if "split" in m:
+        if m["split"] not in SPLIT_MODES:
+            raise ConfigError(f"{where} split: one of {', '.join(SPLIT_MODES)}")
+        mc.split = m["split"]
+    if "tensor_split" in m:
+        ts = m["tensor_split"]
+        if (not isinstance(ts, list) or len(ts) < 2
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0 for x in ts)
+                or not any(ts)):
+            raise ConfigError(f"{where} tensor_split: a list of shares, one per device, e.g. [1, 1]")
+        mc.tensor_split = [float(x) for x in ts]
+    if "gpu_layers" in m:
+        v = m["gpu_layers"]
+        mc.gpu_layers = -1 if v == "all" else _int(v, f'{where} gpu_layers ("all" or a number)', 0)
+    if "mtp" in m:
+        if not isinstance(m["mtp"], bool):
+            raise ConfigError(f"{where} mtp: true or false")
+        mc.mtp = m["mtp"]
+    for key in ("template", "mmproj"):
+        if key in m:
+            if not isinstance(m[key], str) or not m[key]:
+                raise ConfigError(f"{where} {key}: a file name (relative to the models dir) or an absolute path")
+            setattr(mc, key, m[key])
+    if "image_min_tokens" in m:
+        mc.image_min_tokens = _int(m["image_min_tokens"], f"{where} image_min_tokens", 1)
+        if not mc.mmproj and not _has_flag(server_args + args, MODEL_KEYS["mmproj"]):
+            raise ConfigError(f"{where}: image_min_tokens without mmproj")
+    if "fit" in m:
+        if not isinstance(m["fit"], bool):
+            raise ConfigError(f"{where} fit: true or false")
+        if m["fit"] and _has_flag(server_args + args, MODEL_KEYS["fit"]):
+            raise ConfigError(f"{where}: fit is set, so -fit cannot be in args too")
+        mc.fit = m["fit"]
+    if "env" in m:
+        env = m["env"]
+        if not isinstance(env, dict) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                                                for v in env.values()):
+            raise ConfigError(f"{where} env: a table of strings")
+        for k in env:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or k.startswith("OPENJAIL_LLM_") or k == "LD_PRELOAD":
+                raise ConfigError(f"{where} env: {k!r} is not allowed")
+        mc.env = {k: str(v) for k, v in env.items()}
+    mc.warnings = model_warnings(mc, server_args)
+    return mc
+
+
+def model_warnings(m: ModelConfig, server_args: list[str]) -> list[str]:
+    """Things that load but are likely wrong; shown by `openjail llm config` and in /gate/status."""
+    all_args = server_args + m.args
+    split = m.split or _flag_value(all_args, MODEL_KEYS["split"])
+    w = []
+    fa = _flag_value(all_args, ("-fa", "--flash-attn"))
+    if split == "tensor":
+        if fa in ("off", "0", "false"):
+            w.append("split = tensor needs flash attention: llama-server will refuse --flash-attn off")
+        shares = m.tensor_split
+        if shares and len(set(shares)) > 1:
+            w.append("tensor_split is not even: in tensor mode attention and its KV cache are split in whole KV heads, "
+                     "rounded down, so an uneven ratio can move a whole head (e.g. 3 of 4) to one device on half the "
+                     "layers; an even split is the safe choice for models with few KV heads")
+        if m.fit:
+            w.append("fit = true: llama.cpp's auto-fit is not implemented for split = tensor (it aborts)")
+        if m.kv == "q4_1":
+            w.append("kv = q4_1 with split = tensor asserted on ROCm upstream (llama.cpp #23792); q8_0 and q4_0 work")
+    elif m.tensor_split and split not in ("layer", "row"):
+        w.append("tensor_split without split = layer/row/tensor: llama.cpp splits by layer by default")
+    if m.kv and m.kv not in ("f16", "f32", "bf16") and fa in ("off", "0", "false"):
+        w.append(f"kv = {m.kv} needs flash attention (quantized V cache); llama-server will refuse --flash-attn off")
+    if m.parallel and m.parallel > 1 and m.ctx and m.shared_kv is None:
+        w.append(f"parallel = {m.parallel}: each slot gets ctx = {m.ctx} tokens (pool of {m.ctx * m.parallel}); "
+                 "shared_kv = true lets one slot use the whole pool")
+    if m.parallel is None and not _has_flag(all_args, MODEL_KEYS["parallel"]):
+        w.append("parallel not set: llama-server defaults to 4 slots sharing one KV pool (set parallel = 1 for a "
+                 "single user)")
+    if m.ctx is None and not _has_flag(all_args, MODEL_KEYS["ctx"]):
+        w.append("ctx not set: llama-server uses the model's training context, which may not fit")
+    return w
+
+
 def load_settings(path: str | os.PathLike, env=None) -> Settings:
     env = os.environ if env is None else env
     try:
@@ -218,18 +489,14 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     models_raw = raw.get("models") or {}
     if not isinstance(models_raw, dict) or not models_raw:
         raise ConfigError("at least one [models.<name>] table is needed")
+    server = raw.get("server") or {}
+    if not isinstance(server, dict) or set(server) - {"command", "args"}:
+        raise ConfigError("[server]: known keys are command, args")
+    server_args = _str_list(server.get("args", []), "[server] args")
+    check_args(server_args, "[server] args")
     models: dict[str, ModelConfig] = {}
-    for name, m in models_raw.items():
-        where = f"[models.{name}]"
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", name):
-            raise ConfigError(f"{where}: model names use letters, digits and . _ : -")
-        if not isinstance(m, dict) or set(m) - {"file", "args", "default"}:
-            raise ConfigError(f"{where}: known keys are file, args, default")
-        if not isinstance(m.get("file"), str) or not m["file"]:
-            raise ConfigError(f"{where}: file is required (GGUF path, relative to the models dir)")
-        args = _str_list(m.get("args", []), f"{where} args")
-        check_args(args, f"{where} args")
-        models[name] = ModelConfig(name, m["file"], args, bool(m.get("default", False)))
+    for name in models_raw:
+        models[name] = parse_model(name, resolve_extends(name, models_raw), server_args)
     defaults = [m.name for m in models.values() if m.default]
     if len(models) == 1:
         default_model = next(iter(models))
@@ -238,17 +505,12 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     else:
         raise ConfigError("with several models, exactly one needs default = true")
 
-    s = Settings(models=models, default_model=default_model)
-
-    server = raw.get("server") or {}
-    if not isinstance(server, dict) or set(server) - {"command", "args"}:
-        raise ConfigError("[server]: known keys are command, args")
+    s = Settings(models=models, default_model=default_model, config_path=str(path), env_source=dict(env))
     if "command" in server:
         s.command = _str_list(server["command"], "[server] command")
         if not s.command:
             raise ConfigError("[server] command: not empty")
-    s.server_args = _str_list(server.get("args", []), "[server] args")
-    check_args(s.server_args, "[server] args")
+    s.server_args = server_args
 
     gate = raw.get("gate") or {}
     if not isinstance(gate, dict) or set(gate) - GATE_KEYS:
@@ -289,6 +551,103 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     s.control_on_data = _truthy(env.get("OPENJAIL_LLM_CONTROL_ON_DATA"))
     s.expect_gpu = _truthy(env.get("OPENJAIL_LLM_EXPECT_GPU"))
     return s
+
+
+RELOADABLE = ("models", "default_model", "command", "server_args", "default_ttl", "idle_unload", "load_timeout",
+              "drain_timeout", "stop_timeout", "stall_log", "connect_timeout", "failure_backoff", "allowed")
+
+
+def refresh_settings(s: Settings) -> bool:
+    """Re-read the config file into `s` (models, [server], most [gate] keys; not the listeners, ports, body limit
+    or default_state, which only apply at start). Returns True if something changed. Raises ConfigError."""
+    if not s.config_path:
+        return False
+    new = load_settings(s.config_path, s.env_source)
+    changed = False
+    for attr in RELOADABLE:
+        if getattr(new, attr) != getattr(s, attr):
+            setattr(s, attr, getattr(new, attr))
+            changed = True
+    return changed
+
+
+# ============================================================================
+# GPU readings (VRAM, temperatures, power): AMD from sysfs, NVIDIA from nvidia-smi
+# ============================================================================
+
+def _read(path: Path) -> Optional[str]:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def _num(path: Path, scale: float = 1.0) -> Optional[float]:
+    v = _read(path)
+    try:
+        return round(float(v) / scale, 1) if v is not None else None
+    except ValueError:
+        return None
+
+
+def amd_gpus(root: str = "/sys") -> list[dict]:
+    out = []
+    for card in sorted(Path(root, "class/drm").glob("card*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        dev = card / "device"
+        total = _num(dev / "mem_info_vram_total", 1024 * 1024)
+        if total is None:
+            continue
+        g = {"pci": (dev.resolve().name if dev.exists() else card.name), "vram_total_mib": total,
+             "vram_used_mib": _num(dev / "mem_info_vram_used", 1024 * 1024),
+             "busy_pct": _num(dev / "gpu_busy_percent")}
+        for hw in sorted((dev / "hwmon").glob("hwmon*")):
+            for t in sorted(hw.glob("temp*_input")):
+                label = _read(hw / t.name.replace("_input", "_label")) or t.name.split("_")[0]
+                g[f"temp_{label}_c"] = _num(t, 1000)
+            for name in ("power1_average", "power1_input"):
+                if (hw / name).exists() and "power_w" not in g:
+                    g["power_w"] = _num(hw / name, 1e6)
+            g["power_cap_w"] = _num(hw / "power1_cap", 1e6)
+            g["fan_rpm"] = _num(hw / "fan1_input")
+            for f in sorted(hw.glob("freq*_input")):
+                if _read(hw / f.name.replace("_input", "_label")) == "sclk":
+                    g["sclk_mhz"] = _num(f, 1e6)
+        out.append({k: v for k, v in g.items() if v is not None})
+    return out
+
+
+def nvidia_gpus() -> list[dict]:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    fields = ("index", "pci.bus_id", "memory.total", "memory.used", "utilization.gpu", "temperature.gpu",
+              "power.draw", "power.limit", "clocks.sm", "fan.speed")
+    try:
+        r = subprocess.run([exe, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        v = [x.strip() for x in line.split(",")]
+        if len(v) != len(fields):
+            continue
+
+        def f(i):
+            try:
+                return float(v[i])
+            except ValueError:
+                return None
+        g = {"pci": v[1].lower(), "vram_total_mib": f(2), "vram_used_mib": f(3), "busy_pct": f(4),
+             "temp_edge_c": f(5), "power_w": f(6), "power_cap_w": f(7), "sclk_mhz": f(8), "fan_pct": f(9)}
+        out.append({k: x for k, x in g.items() if x is not None})
+    return out
+
+
+def gpu_readings() -> list[dict]:
+    return amd_gpus(os.environ.get("OPENJAIL_LLM_SYSFS", "/sys")) or nvidia_gpus()
 
 
 # ============================================================================
@@ -400,6 +759,32 @@ class Backend:
         self._watch_task: Optional[asyncio.Task] = None
         self._expected_exit = False
         self.session: Optional[ClientSession] = None
+        self.cmd: Optional[list[str]] = None     # command line and extra env of the current process
+        self.cmd_env: dict = {}
+        self.props: Optional[dict] = None        # what llama-server reports after a load (/props)
+        self.history: deque = deque(maxlen=50)   # lifecycle events, newest last
+
+    def event(self, kind: str, **fields) -> None:
+        """Record a lifecycle event (with VRAM per GPU for loads and stops)."""
+        e = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": kind, **fields}
+        if kind in ("ready", "stopped"):
+            with contextlib.suppress(Exception):
+                e["vram_used_mib"] = [g.get("vram_used_mib") for g in gpu_readings()]
+        self.history.append(e)
+
+    def config_changed(self) -> bool:
+        """The running process was started from other settings than the config file now holds (read, not applied:
+        the file is applied at the next load or /gate/reload). A file that does not parse counts as a change."""
+        if not self.alive() or self.cmd is None:
+            return False
+        s = self.s
+        if s.config_path:
+            try:
+                s = load_settings(s.config_path, s.env_source)
+            except ConfigError:
+                return True
+        m = s.models.get(self.model or "")
+        return m is None or s.command_for(m) != self.cmd or m.env != self.cmd_env
 
     @property
     def url(self) -> str:
@@ -433,6 +818,8 @@ class Backend:
             "loads": self.loads,
             "last_error": self.last_error,
             "devices": self.devices,
+            "props": self.props if self.phase == "ready" else None,
+            "config_changed": self.config_changed(),
             "url": self.url,
         }
 
@@ -447,6 +834,17 @@ class Backend:
             if self.ready(name):
                 return self.model
             if self._load_task is None or self._load_task.done():
+                try:
+                    refresh_settings(self.s)  # the config is re-read at each load
+                except ConfigError as e:
+                    # no failure backoff: nothing was started, and the next request should see the fixed file
+                    self.last_error = f"config error: {e}"
+                    self.event("config_error", detail=str(e))
+                    raise BackendError(500, "config_error", f"{self.s.config_path}: {e}")
+                if name is not None and name not in self.s.models:
+                    raise BackendError(400, "unknown_model", f"unknown model {name!r}; known: {', '.join(self.s.models)}")
+                if self.preferred not in self.s.models:
+                    self.preferred = None
                 target = name or self.preferred or self.s.default_model
                 if (not explicit and self.phase == "failed" and self.failed_at is not None
                         and target == self.model
@@ -495,7 +893,11 @@ class Backend:
                 await self._kill(f"switching to {target}")
             m = self.s.models[target]
             cmd = self.s.command_for(m)
-            log.info("starting llama-server for %s: %s", target, " ".join(cmd))
+            log.info("starting llama-server for %s: %s%s", target,
+                     "".join(f"{k}={v} " for k, v in m.env.items()), " ".join(cmd))
+            for w in m.warnings:
+                log.warning("config, model %s: %s", target, w)
+            self.event("load", model=target)
             self.phase = "starting"
             self.model = target
             self.started_at = time.monotonic()
@@ -512,11 +914,13 @@ class Backend:
                 # quoted in last_error
                 self.proc = await asyncio.create_subprocess_exec(
                     *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+                    stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                    env={**os.environ, **m.env} if m.env else None)
             except OSError as e:
                 self._failed(f"cannot start {cmd[0]}: {e}")
                 raise BackendError(502, "backend_start_failed", self.last_error)
             self.loads += 1
+            self.cmd, self.cmd_env, self.props = cmd, dict(m.env), None
             self._reader = asyncio.create_task(self._pump(self.proc))
             self._watch_task = asyncio.create_task(self._watch(self.proc))
             try:
@@ -532,7 +936,10 @@ class Backend:
             self.load_seconds = self.ready_at - self.started_at
             self.phase = "ready"
             self.last_error = None
-            log.info("model %s ready after %.1fs (pid %d)", target, self.load_seconds, self.proc.pid)
+            self.props = await self._props()
+            log.info("model %s ready after %.1fs (pid %d)%s", target, self.load_seconds, self.proc.pid,
+                     "; " + describe_props(self.props) if self.props else "")
+            self.event("ready", model=target, seconds=round(self.load_seconds, 1))
 
     async def _wait_healthy(self, proc) -> None:
         deadline = time.monotonic() + self.s.load_timeout
@@ -554,6 +961,23 @@ class Backend:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 1.0)
 
+    async def _props(self) -> Optional[dict]:
+        """The effective context per slot, slots and modalities, as llama-server reports them."""
+        try:
+            async with self.session.get(self.url + "/props") as r:
+                if r.status != 200:
+                    return None
+                p = await r.json(content_type=None)
+        except (ClientConnectionError, asyncio.TimeoutError, ValueError):
+            return None
+        if not isinstance(p, dict):
+            return None
+        gen = p.get("default_generation_settings") or {}
+        mods = p.get("modalities") or {}
+        return {"ctx_per_slot": gen.get("n_ctx"), "slots": p.get("total_slots"),
+                "modalities": sorted(k for k, v in mods.items() if v) if isinstance(mods, dict) else [],
+                "build": p.get("build_info")}
+
     async def _watch(self, proc) -> None:
         code = await proc.wait()
         if proc is not self.proc or self._expected_exit:
@@ -561,6 +985,7 @@ class Backend:
         msg = f"llama-server exited unexpectedly with code {code}" + await self._error_tail()
         log.error("%s (model %s)", msg, self.model)
         self._failed(msg)
+        self.event("crashed", model=self.model, detail=msg)
 
     async def _pump(self, proc) -> None:
         """Copy llama-server's output to the gate's stdout as it comes, keeping the last lines."""
@@ -612,6 +1037,9 @@ class Backend:
         log.info("devices seen by llama-server: %s", "; ".join(devices))
 
     def _failed(self, msg: str) -> None:
+        if self.phase != "failed" or self.last_error != msg:
+            self.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "failed", "model": self.model,
+                                 "detail": msg})
         self.phase = "failed"
         self.last_error = msg
         self.failed_at = time.monotonic()
@@ -637,9 +1065,19 @@ class Backend:
                  proc.returncode)
         self.phase = "stopped"
         self.ready_at = None
+        self.props = None
+        self.event("stopped", model=self.model, reason=reason)
 
 
 _ERROR_LINE = re.compile(r"( E |error|failed|GGML_ASSERT|out of memory|abort|cannot|unable)", re.I)
+
+
+def describe_props(p: Optional[dict]) -> str:
+    if not p:
+        return ""
+    slots = p.get("slots")
+    return (f"context {p.get('ctx_per_slot')} per slot x {slots} slot{'s' if slots != 1 else ''}"
+            + (", " + "+".join(p["modalities"]) if p.get("modalities") else ""))
 
 
 def _retrieve(task: asyncio.Task) -> None:
@@ -672,6 +1110,74 @@ _CHUNK_MARKERS = (
 _FINISH_REASON = re.compile(rb'"(?:finish_reason|done_reason|stop_reason)"\s*:\s*"([a-z_]+)"')
 
 
+_TIMINGS = b'"timings"'
+
+
+def extract_timings(tail: bytes) -> Optional[dict]:
+    """llama-server's `timings` object from the end of a response (JSON or the last SSE events)."""
+    i = tail.rfind(_TIMINGS)
+    if i < 0:
+        return None
+    j = tail.find(b":", i + len(_TIMINGS))
+    if j < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(tail[j + 1:].decode("utf-8", "replace").lstrip())
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def request_stats(t: dict, ttft: Optional[float], total: float, model: Optional[str]) -> dict:
+    def num(k):
+        v = t.get(k)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    st = {"at": time.time(), "model": model, "prompt_n": num("prompt_n"), "cache_n": num("cache_n"),
+          "prompt_tps": num("prompt_per_second"), "gen_n": num("predicted_n"), "gen_tps": num("predicted_per_second"),
+          "draft_n": num("draft_n"), "draft_accepted": num("draft_n_accepted"),
+          "ttft_s": round(ttft, 2) if ttft is not None else None, "total_s": round(total, 2)}
+    return st
+
+
+def describe_stats(st: dict) -> str:
+    parts = []
+    if st.get("prompt_n") is not None:
+        p = f"prompt {st['prompt_n']}"
+        if st.get("cache_n"):
+            p += f" (+{st['cache_n']} cached)"
+        if st.get("prompt_tps") and st["prompt_n"] >= 32:
+            p += f" at {st['prompt_tps']:.0f} t/s"
+        parts.append(p)
+    if st.get("gen_n") is not None:
+        parts.append(f"generated {st['gen_n']}" + (f" at {st['gen_tps']:.1f} t/s" if st.get("gen_tps") else ""))
+    if st.get("draft_n"):
+        parts.append(f"draft {st['draft_accepted']}/{st['draft_n']} ({100 * st['draft_accepted'] / st['draft_n']:.0f}%)")
+    if st.get("ttft_s") is not None:
+        parts.append(f"first token {st['ttft_s']:.1f}s")
+    return ", ".join(parts)
+
+
+def summarize_stats(items) -> Optional[dict]:
+    items = list(items)
+    if not items:
+        return None
+
+    def median(vals):
+        vals = sorted(v for v in vals if v)
+        return round(vals[len(vals) // 2], 1) if vals else None
+    prompt = sum(i.get("prompt_n") or 0 for i in items)
+    cached = sum(i.get("cache_n") or 0 for i in items)
+    drafted = sum(i.get("draft_n") or 0 for i in items)
+    return {"requests": len(items),
+            "gen_tps_median": median(i.get("gen_tps") for i in items if (i.get("gen_n") or 0) >= 16),
+            "prompt_tps_median": median(i.get("prompt_tps") for i in items if (i.get("prompt_n") or 0) >= 256),
+            "ttft_s_median": median(i.get("ttft_s") for i in items),
+            "cache_hit_pct": round(100 * cached / (prompt + cached), 1) if prompt + cached else None,
+            "draft_accept_pct": round(100 * sum(i.get("draft_accepted") or 0 for i in items) / drafted, 1)
+            if drafted else None,
+            "tokens_generated": sum(i.get("gen_n") or 0 for i in items)}
+
+
 def json_response(status: int, obj) -> web.Response:
     return web.json_response(obj, status=status, dumps=lambda v: json.dumps(v, separators=(",", ":")),
                              headers={"Cache-Control": "no-store"})
@@ -689,6 +1195,8 @@ class Gate:
         self.last_activity = time.monotonic()
         self._request_ids = itertools.count(1)
         self._idle_task: Optional[asyncio.Task] = None
+        self.stats: deque = deque(maxlen=200)    # per-request statistics from llama-server's timings
+        self.requests_total = 0
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -700,8 +1208,7 @@ class Gate:
             auto_decompress=False,
         )
         await self.backend.startup()
-        if self.s.idle_unload > 0:
-            self._idle_task = asyncio.create_task(self._idle_loop())
+        self._idle_task = asyncio.create_task(self._idle_loop())
 
     async def shutdown(self) -> None:
         self.state.close()
@@ -724,6 +1231,7 @@ class Gate:
             app.router.add_post("/gate/unload", self.gate_unload)
             app.router.add_post("/gate/load", self.gate_load)
             app.router.add_post("/gate/resume-and-load", self.gate_resume_and_load)
+            app.router.add_post("/gate/reload", self.gate_reload)
         for app in (control, data):
             app.router.add_get("/healthz", self.healthz)
         data.router.add_route("*", "/{path:.*}", self.handle_data)
@@ -755,10 +1263,9 @@ class Gate:
         return True, await self.backend.stop(reason)
 
     async def _idle_loop(self) -> None:
-        period = max(1.0, min(5.0, self.s.idle_unload / 4))
         while True:
-            await asyncio.sleep(period)
-            if (self.backend.ready() and self.inflight == 0
+            await asyncio.sleep(max(0.25, min(5.0, (self.s.idle_unload or 20) / 4)))
+            if (self.s.idle_unload > 0 and self.backend.ready() and self.inflight == 0
                     and time.monotonic() - self.last_activity >= self.s.idle_unload):
                 log.info("no inference for %.0fs ([gate] idle_unload): unloading %s",
                          time.monotonic() - self.last_activity, self.backend.model)
@@ -864,7 +1371,12 @@ class Gate:
             "idle_for": round(time.monotonic() - self.last_activity, 1) if self.inflight == 0 else 0.0,
             "idle_unload": self.s.idle_unload or None,
             "backend": self.backend.status(),
-            "models": [{"id": m.name, "default": m.name == self.s.default_model} for m in self.s.models.values()],
+            "models": [{"id": m.name, "default": m.name == self.s.default_model, "warnings": m.warnings}
+                       for m in self.s.models.values()],
+            "requests": {"total": self.requests_total, "last": self.stats[-1] if self.stats else None,
+                         "recent": summarize_stats(list(self.stats)[-50:])},
+            "gpus": await asyncio.to_thread(gpu_readings),
+            "history": list(self.backend.history)[-20:],
             "control_on_data": self.s.control_on_data,
             "upstream": self.backend.url,
             "gate": f"http://{self.s.listen}:{self.s.data_port}",
@@ -890,6 +1402,7 @@ class Gate:
             log.debug("pause lease renewed: holder=%r ttl=%s", token, ttl)
         else:
             log.info("gate paused: holder=%r ttl=%s", token, ttl)
+            self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "paused", "holder": token})
 
         body = {"state": "paused", "previous": previous, **self.lease_fields(), "owned": owned}
         if unload and owned:
@@ -920,6 +1433,7 @@ class Gate:
         previous = self.state.resume()
         if previous == "paused":
             log.info("gate resumed by %r (pause holder was %r)", token, holder)
+            self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "resumed", "by": token})
         if load is not None:
             return await self.load_response(load, previous=previous)
         return json_response(200, {"state": "running", "previous": previous})
@@ -947,6 +1461,46 @@ class Gate:
         if self.held_by_other(token):
             return self.held_response()
         return await self.load_response(model, drain_timeout=drain)
+
+    async def gate_reload(self, request: web.Request) -> web.Response:
+        """Re-read the config now. With apply=1, a loaded model whose command line (or env) changed is restarted
+        once idle (not while the gate is paused: it then restarts at its next load, which re-reads anyway)."""
+        try:
+            apply = self.parse_flag(request, "apply")
+            force = self.parse_flag(request, "force")
+            drain = self.parse_seconds(request, "drain_timeout", self.s.drain_timeout)
+        except GateHTTPError as e:
+            return json_response(e.status, {"error": e.message})
+        try:
+            changed = refresh_settings(self.s)
+        except ConfigError as e:
+            return json_response(400, {"error": "config_error", "message": f"{self.s.config_path}: {e}"})
+        b = self.backend
+        loaded = b.model if b.alive() else None
+        stale = b.config_changed()
+        body = {"reloaded": True, "changed": changed, "models": list(self.s.models), "default": self.s.default_model,
+                "warnings": {m.name: m.warnings for m in self.s.models.values() if m.warnings},
+                "loaded": loaded, "loaded_config_changed": stale, "restarted": False, "state": self.state.state}
+        self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "reloaded",
+                                     "changed": changed})
+        log.info("config re-read: %s; loaded model %s%s", "changed" if changed else "unchanged", loaded,
+                 " is out of date" if stale else "")
+        if not (apply and stale):
+            return json_response(200, body)
+        if self.state.paused:
+            body["message"] = "gate paused: the model restarts with the new config at its next load"
+            return json_response(200, body)
+        stopped, _ = await self.drain_and_stop(drain, force, "config reload")
+        if not stopped:
+            return json_response(409, {**body, "error": "busy", "inflight": self.inflight,
+                                       "message": "requests still running; retry, or force=1"})
+        target = loaded if loaded in self.s.models else None
+        try:
+            body["model"] = await b.ensure(target, explicit=target is not None)
+        except BackendError as e:
+            return self.backend_error(e)
+        body.update(restarted=True, backend=b.status())
+        return json_response(200, body)
 
     async def gate_resume_and_load(self, request: web.Request) -> web.Response:
         try:
@@ -1014,6 +1568,7 @@ class Gate:
         headers_at = first_chunk_at = last_chunk_at = None
         max_gap = 0.0
         bytes_out = 0
+        tail = b""
         response: Optional[web.StreamResponse] = None
 
         def client_quiet_for() -> float:
@@ -1054,6 +1609,7 @@ class Gate:
                     except (ConnectionResetError, BrokenPipeError) as e:
                         raise ClientDisconnected(str(e)) from e
                     bytes_out += len(chunk)
+                    tail = (tail + chunk)[-65536:]
                     last_chunk_at = time.monotonic()
                     self.last_activity = last_chunk_at
                     if first_chunk_at is None:
@@ -1064,8 +1620,21 @@ class Gate:
                     await response.write_eof()
                 except (ConnectionResetError, BrokenPipeError) as e:
                     raise ClientDisconnected(str(e)) from e
-                log.info("%s done in %.1fs: status=%d bytes=%d longest gap=%.1fs", tag, time.monotonic() - started,
+                total = time.monotonic() - started
+                log.info("%s done in %.1fs: status=%d bytes=%d longest gap=%.1fs", tag, total,
                          upstream.status, bytes_out, max_gap)
+                self.requests_total += 1
+                timings = extract_timings(tail) if upstream.status == 200 else None
+                if timings:
+                    streamed = "text/event-stream" in upstream.headers.get("Content-Type", "")
+                    ttft = None
+                    if streamed and first_chunk_at is not None:
+                        ttft = first_chunk_at - started
+                    elif isinstance(timings.get("prompt_ms"), (int, float)):
+                        ttft = timings["prompt_ms"] / 1000  # not streamed: prompt processing time
+                    st = request_stats(timings, ttft, total, self.backend.model)
+                    self.stats.append(st)
+                    log.info("%s stats: %s", tag, describe_stats(st))
                 return response
 
         except ClientDisconnected as e:
@@ -1172,10 +1741,27 @@ def main() -> None:
         settings = load_settings(path)
     except ConfigError as e:
         sys.exit(f"openjail-llm: {e}")
-    if "--check" in sys.argv[1:]:
+    argv = sys.argv[1:]
+    if "--check" in argv:  # `openjail llm config`: the resolved command lines, without starting anything
+        if "--json" in argv:
+            print(json.dumps({"default": settings.default_model, "models": [
+                {"name": m.name, "command": settings.command_for(m), "env": m.env, "warnings": m.warnings}
+                for m in settings.models.values()]}))
+            return
         for m in settings.models.values():
-            print(f"{m.name}{' (default)' if m.name == settings.default_model else ''}: "
-                  f"{' '.join(settings.command_for(m))}")
+            print(f"[{m.name}]{' (default)' if m.name == settings.default_model else ''}")
+            print("  " + "".join(f"{k}={v} " for k, v in m.env.items()) + " ".join(settings.command_for(m)))
+            for w in m.warnings:
+                print(f"  warning: {w}")
+        return
+    if "--bench-args" in argv:  # `openjail llm bench`: llama-bench arguments for a model
+        i = argv.index("--bench-args")
+        name = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else settings.default_model
+        if name not in settings.models:
+            sys.exit(f"openjail-llm: unknown model {name!r}; known: {', '.join(settings.models)}")
+        m = settings.models[name]
+        args, skipped = settings.bench_args(m)
+        print(json.dumps({"model": name, "args": args, "env": m.env, "skipped": skipped}))
         return
     asyncio.run(serve(settings))
 

@@ -10,6 +10,7 @@ Behaviour is set through the environment (the gate's child inherits it):
     FAKE_LLAMA_CRASH_AFTER   seconds after start: die with code 3
     FAKE_LLAMA_IGNORE_TERM   1: ignore SIGTERM (the gate must SIGKILL)
     FAKE_LLAMA_DEVICES       --list-devices output lines, ";"-separated; "none": no device (default: one fake GPU)
+    FAKE_LLAMA_ENV           comma-separated variable names recorded with the start event (their values)
 
 Request body extras: "fake_chunks" (SSE chunks, default 3), "fake_delay" (seconds between chunks
 or before a non-streaming answer).
@@ -51,7 +52,8 @@ def main():
         if devices == "none":
             print("  (none)")
         sys.exit(0)
-    rec("start", argv=sys.argv[1:])
+    rec("start", argv=sys.argv[1:],
+        env={k: os.environ.get(k) for k in (os.environ.get("FAKE_LLAMA_ENV") or "").split(",") if k})
     print("0.00.001 I srv  llama_server: initializing ...", flush=True)
     if os.environ.get("FAKE_LLAMA_EXIT"):
         print("0.38.900 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 720.00 MiB on device 1: "
@@ -66,6 +68,23 @@ def main():
                                      status=503)
         return web.json_response({"status": "ok"})
 
+    def flag(name, default=None):
+        argv = sys.argv[1:]
+        return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default
+
+    def timings(n_chunks):
+        return {"cache_n": 2, "prompt_n": 10, "prompt_ms": 20.0, "prompt_per_second": 500.0,
+                "predicted_n": n_chunks, "predicted_ms": 50.0 * n_chunks, "predicted_per_second": 20.0,
+                "draft_n": 4, "draft_n_accepted": 3}
+
+    async def props(request):
+        parallel = int(flag("--parallel", "4"))
+        ctx = int(flag("--ctx-size", "4096"))
+        unified = "--kv-unified" in sys.argv
+        return web.json_response({"default_generation_settings": {"n_ctx": ctx if unified else ctx // parallel},
+                                  "total_slots": parallel, "build_info": "b0-fake",
+                                  "modalities": {"vision": "--mmproj" in sys.argv, "audio": False}})
+
     async def completion(request):
         body = await request.json()
         rec("request", path=request.path, model=body.get("model"), stream=bool(body.get("stream")),
@@ -76,7 +95,7 @@ def main():
             rec("done", path=request.path)
             return web.json_response({"model": a.alias, "choices": [
                 {"index": 0, "message": {"role": "assistant", "content": f"ok from {a.alias}"},
-                 "finish_reason": "stop"}]})
+                 "finish_reason": "stop"}], "timings": timings(1)})
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream",
                                            "Access-Control-Allow-Origin": "*"})
         await resp.prepare(request)
@@ -85,7 +104,9 @@ def main():
                 chunk = {"choices": [{"index": 0, "delta": {"content": f"t{i}"}}]}
                 await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 await asyncio.sleep(delay)
-            await resp.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n')
+            final = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                     "timings": timings(int(body.get("fake_chunks", 3)))}
+            await resp.write(f"data: {json.dumps(final)}\n\n".encode())
             await resp.write(b"data: [DONE]\n\n")
             await resp.write_eof()
         except (ConnectionResetError, asyncio.CancelledError):
@@ -100,6 +121,7 @@ def main():
 
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/props", props)
     app.router.add_post("/v1/chat/completions", completion)
     app.router.add_post("/v1/completions", completion)
     app.router.add_route("*", "/{tail:.*}", other)

@@ -1,7 +1,8 @@
 # openjail-llm: one inference container per host (`openjail llm ...`).
 # Default location: ~/.config/openjail/llm.toml (or $OPENJAIL_LLM_CONFIG). `openjail llm init` writes this file.
-# The whole file is mounted read-only into the container; [container] and [limits] are read by the
-# openjail script, [gate], [server] and [models.*] by the gate inside the container.
+# Its directory is mounted read-only into the container (keep the file in a directory of its own). [container] and
+# [limits] are read by the openjail script (`openjail llm restart` applies them); [gate], [server] and [models.*] by the
+# gate inside the container, which re-reads them at each model load (`openjail llm reload` applies them at once).
 
 [container]
 # amd: ROCm image.
@@ -61,32 +62,43 @@ failure_backoff = 30
 args = ["--flash-attn", "on", "--jinja"]
 
 # One table per model; with several, exactly one has default = true (the model loaded on demand).
-# file: GGUF path relative to models_dir (or absolute inside the container, under /models).
-# Paths inside args are container paths too: models_dir is /models.
+# `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.
+# Keys (all optional except file):
+#   file              GGUF file, relative to models_dir (or an absolute path inside the container, under /models)
+#   ctx               context per slot, in tokens (llama-server gets --ctx-size ctx x parallel)
+#   parallel          slots (concurrent requests); unset, llama-server makes 4 slots sharing one pool
+#   shared_kv         true: the slots share one pool of ctx x parallel tokens, one slot may use it all
+#   kv                KV cache type: f16 (llama.cpp's default), q8_0, q4_0, bf16, ...
+#   split             how the weights spread over GPUs: layer, row, tensor, none
+#   tensor_split      shares per GPU, e.g. [1, 1]. With split = "tensor", keep them equal: attention and its KV cache
+#                     are split in whole KV heads, so an uneven ratio moves whole heads (llm/README.md)
+#   gpu_layers        "all" or a number
+#   mtp               true: speculative decoding with the model's own MTP block (GGUFs that keep it)
+#   template          chat template file, relative to models_dir
+#   mmproj            vision projector file, relative to models_dir; image_min_tokens: minimum tokens per image
+#   fit               true: llama.cpp's auto-fit (default off: what is set here is what loads, or the load fails)
+#   env               environment for llama-server, e.g. { HIP_VISIBLE_DEVICES = "1,0" }
+#   extends           another model's name: start from its keys (default is not inherited; args replaces)
+#   args              any other llama-server flags (not those a key above sets: one source per setting)
 [models.qwen38]
 file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
-args = [
-    "--ctx-size", "262144",
-    "--n-gpu-layers", "999",
-    "--split-mode", "layer",
-    "--cache-type-k", "q8_0",
-    "--cache-type-v", "q8_0",
-    "--parallel", "1",
-    "--chat-template-file", "/models/qwen3.8-froggeric.jinja",
-]
+default = true
+ctx = 262144
+parallel = 1
+kv = "q8_0"
+split = "layer"
+gpu_layers = "all"
+template = "qwen3.8-froggeric.jinja"
 
-# Measured best on 2x RX 7900 XTX (llm/README.md): tensor split + MTP, f16 KV cache, 224K context. Tensor split needs
-# -fit off and only 1:1 works for this model (attention is split in whole KV heads). Quantized KV works with tensor
-# split (llama.cpp #23792): add "--cache-type-k", "q8_0", "--cache-type-v", "q8_0" (same speed measured, ~3 GB/card less).
-# Vision: add "--mmproj", "/models/mmproj-Qwen3.8-27B-Uncensored-F16.gguf", "--image-min-tokens", "1024": the projector
-# and its buffers (~1.4 GB) all land on device 0; on dev host, [container] env HIP_VISIBLE_DEVICES = "1,0" moves it off
-# the display card and 224K still fits (0.85-0.92 GB free per card, measured). Several sessions: "--parallel", "4" (~2x aggregate throughput, measured).
-# [models.qwen38-tensor]
-# file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
-# default = true
-# args = [
-#     "--ctx-size", "229376", "--n-gpu-layers", "999",
-#     "--split-mode", "tensor", "--tensor-split", "1,1", "-fit", "off",
-#     "--parallel", "1", "--chat-template-file", "/models/qwen3.8-froggeric.jinja",
-#     "--spec-type", "draft-mtp",
-# ]
+# Measured best on 2x RX 7900 XTX (dev host, llm/README.md): tensor split + MTP + q8_0 KV at 262K with vision fits with
+# 2.5-3 GB free per card; ~57 tok/s generation (layer split: ~22), 28-29 tok/s at 214K tokens of context. The projector
+# goes to the first device: HIP_VISIBLE_DEVICES = "1,0" puts it on GPU1 (GPU0 drives the display). To use it, move
+# default = true here.
+# [models.qwen38-fast]
+# extends = "qwen38"
+# split = "tensor"
+# tensor_split = [1, 1]
+# mtp = true
+# mmproj = "mmproj-Qwen3.8-27B-Uncensored-F16.gguf"
+# image_min_tokens = 1024
+# env = { HIP_VISIBLE_DEVICES = "1,0" }
