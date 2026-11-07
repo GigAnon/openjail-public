@@ -1013,7 +1013,9 @@ def doctor_docker(d):
     if rootless():
         d.say("INFO", e, "rootless mode: " + ("--userns=keep-id, the container runs as you" if podman() else
               "containers run as their root, which is you on the host"),
-              "GPU (gpu = amd) and `openjail web` are untested in this mode")
+              ("`openjail web` does not work in this mode (the container's address is not reachable from the host); "
+               "gpu = amd needs crun and your own access to /dev/kfd" if podman() else
+               "GPU (gpu = amd) and `openjail web` are untested in this mode"))
         if (engine_info() or {}).get("CgroupVersion") == "1":
             d.say("WARN", e, "rootless on cgroup v1: [limits] (memory, CPUs, processes) are ignored",
                   "cgroup v2 (default since Debian 11) with controllers delegated to users; `openjail audit` shows what applies")
