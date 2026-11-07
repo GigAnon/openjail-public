@@ -20,7 +20,7 @@ dir), else from your `~/.config/opencode`. `openjail stop` ends the container. T
 
 ```
 openjail doctor            # checks the host, the engine, the config and that the model providers answer
-source <(openjail completion bash)   # Tab completion (zsh: `completion zsh`); add the line to ~/.bashrc
+openjail completion        # how to turn on Tab completion (needs argcomplete)
 ```
 
 ## Offline image
@@ -83,17 +83,25 @@ openjail llm config|reload|history                    # model command lines and 
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
 openjail uninstall                                    # list what openjail put on this host (sizes), remove it on confirmation
-openjail completion bash|zsh                          # print a Tab-completion script (see below)
+openjail completion                                   # how to turn on Tab completion (argcomplete)
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
 `-e K[=V]`, `--image`, `--claude`, `--dry-run`. The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
 or `podman` forces one.
 
-Tab completion: `source <(openjail completion bash)` in `~/.bashrc` (zsh: `source <(openjail completion zsh)` in
-`~/.zshrc`, after `compinit`). It is generated from openjail's own command definitions; if you save it to a file
-instead (`openjail completion bash > ~/.local/share/bash-completion/completions/openjail`), regenerate it after
-updating openjail.
+Tab completion (optional) uses [argcomplete](https://github.com/kislyuk/argcomplete): `pip install --user argcomplete`
+or `sudo apt install python3-argcomplete`, openjail on your PATH, then once:
+
+```
+echo 'eval "$(register-python-argcomplete openjail)"' >> ~/.bashrc              # bash
+echo 'eval "$(register-python-argcomplete --shell zsh openjail)"' >> ~/.zshrc   # zsh, after compinit
+```
+
+It completes commands, options and their values, folders and files, running container names (`join`, `bash`, `stop`,
+`web`, `logs`) and model names from `llm.toml` (`llm load`, `llm bench`). It runs openjail's own parser on each Tab,
+so it never goes stale. Without argcomplete openjail works the same, without completion. `openjail completion`
+prints these steps and whether argcomplete is installed.
 
 ## Plugins
 
@@ -230,7 +238,7 @@ rootless Podman inside a `--privileged` Docker container (a throwaway test box),
 `openjail/opencode:latest` into it and runs `tests/podman/check.sh` as a normal user: start, ownership, user namespaces
 blocked, a host server reached through `host.docker.internal`, audit without FAIL, reload, stop, export. `KEEP=1` keeps
 the boxes (`docker exec -it ojpt-13 bash`). Resource limits are not applied inside the box (no systemd there).
-Bash completion has its own offline test: `tests/completion.sh`.
+Completion has its own offline test: `tests/completion.sh` (skipped without argcomplete).
 
 ## What it does
 

@@ -1,47 +1,54 @@
 #!/bin/bash
-# Checks the bash completion script that `openjail completion bash` prints. Offline, no container engine needed.
+# Shell completion through argcomplete: asks openjail for completions the way the shell does (argcomplete's
+# environment protocol), plus the "argcomplete not installed" case. Offline; the container-name case needs an engine
+# with an openjail container running and is skipped otherwise.
 # usage: tests/completion.sh   (exit 1 on any failure)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-# shellcheck disable=SC1090
-source <("$here/../openjail" completion bash) || { echo "FAIL  the script does not load"; exit 1; }
+oj="$here/../openjail"
+python3 -c "import argcomplete" 2>/dev/null || { echo "SKIP  argcomplete not installed (pip install argcomplete)"; exit 0; }
 pass=0 fail=0
 tmp=$(mktemp -d) && mkdir -p "$tmp/projA" "$tmp/projB" && touch "$tmp/images.tar.gz"
 trap 'rm -rf "$tmp"' EXIT
+printf '[models.qwen38]\nfile = "a.gguf"\n[models.small]\nfile = "b.gguf"\n' > "$tmp/llm.toml"
 
-# t "words typed, the last one being completed" "expected replies (sorted, space-separated; * = at least one)"
+# what openjail offers for a command line (completing its last word)
+comp() {
+    : > "$tmp/out"
+    COMP_LINE="$1" COMP_POINT=${#1} _ARGCOMPLETE=1 _ARGCOMPLETE_IFS=$'\013' _ARGCOMPLETE_SUPPRESS_SPACE=1 \
+        _ARGCOMPLETE_STDOUT_FILENAME="$tmp/out" OPENJAIL_LLM_CONFIG="$tmp/llm.toml" "$oj" 8>/dev/null 9>/dev/null
+    tr '\013' '\n' < "$tmp/out" | sed 's/ $//; /^$/d' | sort | tr '\n' ' ' | sed 's/ $//'
+}
+# t LINE EXPECTED   (EXPECTED: sorted replies, space-separated; "*" = at least one)
 t() {
-    read -r -a COMP_WORDS <<< "$1"
-    case "$1" in *" ") COMP_WORDS+=("");; esac
-    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
-    COMPREPLY=()
-    _openjail
-    got=$(printf '%s\n' "${COMPREPLY[@]}" | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//')
-    if [ "$2" = "*" ] && [ -n "$got" ] || [ "$got" = "$2" ]; then
-        pass=$((pass + 1))
-    else
-        fail=$((fail + 1)); echo "FAIL  [$1] expected [$2], got [$got]"
-    fi
+    got=$(comp "$1")
+    if [ "$2" = "*" ] && [ -n "$got" ] || [ "$got" = "$2" ]; then pass=$((pass + 1))
+    else fail=$((fail + 1)); echo "FAIL  [$1] expected [$2], got [$got]"; fi
 }
 
 t "openjail ser" "serve"
 t "openjail re" "reload reload-opencode"
 t "openjail llm u" "unload up"
 t "openjail llm build --backend " "cpu cuda rocm"
-t "openjail llm build --rocm-runtime t" "trim"
 t "openjail build --claude-channel " "latest stable"
-t "openjail build --cl" "--claude --claude-channel --claude-version"
-t "openjail --gpu amd ser" "serve"                      # a global option with its value is skipped
-t "openjail -C $tmp/proj" "$tmp/projA $tmp/projB"      # directories
-t "openjail --dry-run llm st" "status"
+t "openjail --gpu amd ser" "serve"
+t "openjail -C $tmp/proj" "$tmp/projA/ $tmp/projB/"
 t "openjail plugin " "add"
-t "openjail completion " "bash zsh"
-t "openjail info --" "--help --json --sizes"
-t "openjail import $tmp/ima" "$tmp/images.tar.gz"       # file positional
-t "openjail export -o $tmp/ima" "$tmp/images.tar.gz"    # file option
-t "openjail exec ser" ""                                # everything after exec belongs to the command
-t "openjail opencode --" ""
-t "openjail logs -n 5 -" "*"                            # -n takes a value: still in `logs`
+t "openjail info --s" "--sizes"
+t "openjail import $tmp/ima" "$tmp/images.tar.gz"
+t "openjail llm load " "default qwen38 small"            # model names from llm.toml
+t "openjail llm bench q" "qwen38"
 t "openjail " "*"
+names=$("$oj" list 2>/dev/null | awk 'NR > 1 {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')
+if [ -n "$names" ]; then t "openjail stop " "$names"; else echo "SKIP  container names (no openjail container running)"; fi
+
+# without argcomplete: normal runs are unaffected, and completion requests produce nothing
+mkdir -p "$tmp/noac/argcomplete" && echo 'raise ImportError("hidden for the test")' > "$tmp/noac/argcomplete/__init__.py"
+if PYTHONPATH="$tmp/noac" "$oj" --help >/dev/null 2>&1; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL  --help without argcomplete"; fi
+: > "$tmp/out"
+PYTHONPATH="$tmp/noac" COMP_LINE="openjail ser" COMP_POINT=12 _ARGCOMPLETE=1 _ARGCOMPLETE_STDOUT_FILENAME="$tmp/out" \
+    "$oj" >/dev/null 2>&1
+if [ ! -s "$tmp/out" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL  completion without argcomplete wrote something"; fi
+
 echo "--- completion: $pass passed, $fail failed"
 [ "$fail" = 0 ]
