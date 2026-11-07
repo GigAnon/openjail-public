@@ -60,6 +60,7 @@ openjail web [name]            # browser UI on the container's IP: one-time link
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
+openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
@@ -121,6 +122,17 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
 - opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
 
+## Where things are: `openjail info`
+
+Facts about the project in the current directory, without creating, building or starting anything (the first `podman`
+command of a new user still sets up Podman's own storage): the engine and why, the state folders (home, claude-home,
+tmp) with their container paths and the opencode log, the config root and its read-only entries, `[[mounts]]`, the
+identity files, env names (never values), the effective limits and security options, the image (base image with its
+opencode version, baked plugins and Claude Code version, or "no image" and how to get it; the project image from
+`config/Dockerfile`, built or due at the next start) and the project's running containers in both engines, with
+whether they run the current config. `--sizes` measures the state folders; `--json` prints one document
+(`"format": "openjail-info/1"`).
+
 ## Troubleshooting: `openjail doctor`
 
 Run it from the project. It checks, and prints a fix for each problem (exit code 1 if anything failed):
@@ -152,7 +164,44 @@ on any FAIL. `--json` prints one JSON document instead (`"format": "openjail-aud
 `counts`, `levels`, and `results`, a list of `{id, level, what, detail, hint}`); errors still go to stderr as text.
 Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
 
-## What it does
+## Podman
+
+openjail runs on Podman as well as Docker, from the same script and image. Engine, first match:
+`$OPENJAIL_ENGINE` (`docker` or `podman`), `engine = "..."` in the project's openjail.toml, rootless Podman if it
+works (it does for a normal user with a subordinate id range), Docker if installed, else Podman. Podman's `docker` shim
+(`podman-docker`) counts as Podman. `openjail doctor` says which engine is used and why.
+
+With both installed, each engine sees only its own containers and images: openjail refuses to start a project that is
+running under the other engine (both would share its home), `openjail list` shows both, and a missing image that the
+other engine has comes with the copy command (`docker save openjail/opencode:latest | podman load`). Pin a project to
+one engine with `engine` in its toml. Images are never pulled (`--pull never`): a missing one is an error.
+
+Rootless Podman (the default for a normal user) is the main reason to use it: no daemon and no `docker` group, which is
+root-equivalent on the host. With it, openjail adds `--userns=keep-id` (the container runs as your uid, files it writes
+are yours) and a seccomp profile derived from Podman's default with Docker's rules for `clone`, `clone3`, `unshare`
+and `setns`: Podman's own profile lets a process in the container create user namespaces, Docker's does not. The
+derived profile is written to `~/.cache/openjail/`. `export` from Podman saves images under `docker.io/<name>`, so a
+bundle made with either engine loads into the other under the names openjail expects.
+
+Differences, rootless Podman:
+- `openjail web` does not work: the container's address is not reachable from the host (the port would have to be
+  published; not done).
+- Resource limits need cgroup v2 with the controllers delegated to users; on cgroup v1 Podman drops them (doctor
+  warns, audit reports HOST).
+- `gpu = "amd"` uses `--group-add keep-groups`: the container gets your own access to /dev/kfd and /dev/dri
+  (be in the `render` group), and only with the crun runtime (`sudo apt install crun`; runc ignores it). doctor checks both.
+  Verified on a dev host (Podman 5.4.2, crun): ROCm torch sees the GPUs.
+- Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
+- `host.docker.internal`: `--add-host ...:host-gateway` from Podman 4.7; older Podman (Debian 12's 4.3) refuses it,
+  so openjail passes the host's own address instead (what Podman uses for `host.containers.internal`).
+- Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
+
+Test bench without installing Podman on the host: `tests/podman/run.sh [12] [13]` builds Debian 12 and 13 boxes with
+rootless Podman inside a `--privileged` Docker container (a throwaway test box), loads the host's
+`openjail/opencode:latest` into it and runs `tests/podman/check.sh` as a normal user: start, ownership, user namespaces
+blocked, a host server reached through `host.docker.internal`, audit without FAIL, reload, stop, export. `KEEP=1` keeps
+the boxes (`docker exec -it ojpt-13 bash`). Resource limits are not applied inside the box (no systemd there).
+
 
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected
   from `docker info`; `OPENJAIL_ROOTLESS=1|0` overrides), the container runs as its uid 0, which the daemon maps to
