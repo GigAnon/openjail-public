@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# PYTHON_ARGCOMPLETE_OK  (shell completion through argcomplete, when installed: `openjail completion`)
 """openjail: run opencode v2 (or Claude Code, with --claude) in a hardened, per-project container."""
 import argparse
 import base64
@@ -3320,8 +3321,7 @@ def add_llm_parser(s):
     ld.add_argument("--token", help="needed while a pause is held by that token")
 
 
-def main():
-    global DRY, PRJ
+def build_parser():
     p = argparse.ArgumentParser(prog="openjail", description=__doc__)
     p.add_argument("-C", "--project", metavar="DIR", help="project directory (default: current directory)")
     p.add_argument("--config-dir", help="host dir with opencode config (default: $OPENJAIL_CONFIG_DIR, toml, ~/.config/opencode)")
@@ -3388,6 +3388,79 @@ def main():
     up.add_argument("--keep-config", action="store_true", help="keep openjail's config directory")
     up.add_argument("--keep-data", action="store_true", help="keep the per-project homes (opencode sessions, history)")
     add_llm_parser(s)
+    add("completion", cmd_completion, "how to turn on Tab completion (argcomplete)", project=False)
+    set_completers(p)
+    return p
+
+
+# ------------------------------------------------------------------------------------------------ completion
+# Shell completion through argcomplete, when it is installed (pip install argcomplete, or apt install
+# python3-argcomplete); without it nothing happens. It runs this parser on each Tab, so it never goes stale, and the
+# completers below fill in live values. They must stay fast and quiet: no output, errors swallowed.
+
+
+def complete_containers(prefix, **_):
+    try:
+        return [n for n, _, _ in labelled("openjail=1") if n.startswith(prefix)]
+    except Exception:
+        return []
+
+
+def complete_models(prefix, **_):
+    try:
+        models = tomllib.loads(llm_config_path().read_text()).get("models", {})
+        return [m for m in ["default", *models] if m.startswith(prefix)]
+    except Exception:
+        return []
+
+
+def complete_dirs(prefix, **_):
+    base = os.path.expanduser(prefix)
+    return [p + "/" for p in glob.glob(base + "*") if os.path.isdir(p)]
+
+
+def set_completers(parser):
+    """Attach completers by destination, through every subcommand (argcomplete reads `action.completer`)."""
+    for act in parser._actions:
+        if isinstance(act, argparse._SubParsersAction):
+            for sub in act.choices.values():
+                set_completers(sub)
+        elif act.dest == "name":
+            act.completer = complete_containers
+        elif act.dest == "model" or act.dest == "load":
+            act.completer = complete_models
+        elif act.dest in ("project", "config_dir", "dir"):
+            act.completer = complete_dirs
+
+
+def cmd_completion(a):
+    """How to turn shell completion on, and whether argcomplete is here."""
+    try:
+        import argcomplete  # noqa: F401
+        have = True
+    except ImportError:
+        have = False
+    me = shutil.which("openjail")
+    print("Shell completion uses argcomplete (Tab completes commands, options, values, container and model names).")
+    print("argcomplete: " + ("installed" if have else "NOT installed: pip install --user argcomplete, or "
+                              "sudo apt install python3-argcomplete"))
+    if not me:
+        print("openjail is not on your PATH: completion needs it there (e.g. ln -s /path/to/openjail ~/.local/bin/)")
+    print("\nThen, once (new shells pick it up):")
+    print('  bash: echo \'eval "$(register-python-argcomplete openjail)"\' >> ~/.bashrc')
+    print('  zsh:  echo \'eval "$(register-python-argcomplete --shell zsh openjail)"\' >> ~/.zshrc   (after compinit)')
+    print("  or for every argcomplete-enabled program: activate-global-python-argcomplete --user")
+
+
+def main():
+    global DRY, PRJ
+    p = build_parser()
+    if os.environ.get("_ARGCOMPLETE"):  # the shell asks for completions (argcomplete exits here when it answers)
+        try:
+            import argcomplete
+            argcomplete.autocomplete(p, always_complete_options=False)  # options only after "-"
+        except Exception:  # not installed, or too old for this Python: no completion, and no traceback in the shell
+            sys.exit(1)
     argv, rest = sys.argv[1:], []
     words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "exec")]
     if words:  # everything after it belongs to opencode (or the command), --help included

@@ -1,10 +1,12 @@
 # openjail
 
-Run opencode v2 in a hardened per-project Docker container. Stdlib-only Python, single file.
+Run opencode v2 (or Claude Code) in a hardened per-project container, on rootless Podman or Docker. Stdlib-only
+Python, single file. `openjail llm` adds a local inference server for the jails (llama.cpp, see `llm/README.md`).
 
 ## Quick start
 
-Needs Docker (your user must be able to run it), Python 3.11+ and internet for the first build.
+Needs Python 3.11+, internet for the first build, and a container engine your user can run: rootless Podman (used
+first when it works, see Podman below) or Docker.
 
 ```
 git clone https://github.com/GigAnon/openjail && cd openjail
@@ -13,7 +15,13 @@ ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
 cd ~/some/project && openjail run                # starts the container and opens the TUI here
 ```
 
-Your `~/.config/opencode` (providers, agents) is used read-only if it exists. `openjail stop` ends the container.
+opencode's config (providers, agents) comes read-only from the project's `opencode/` folder if it has one (see Jail
+dir), else from your `~/.config/opencode`. `openjail stop` ends the container. Then:
+
+```
+openjail doctor            # checks the host, the engine, the config and that the model providers answer
+openjail completion        # how to turn on Tab completion (needs argcomplete)
+```
 
 ## Offline image
 
@@ -27,7 +35,7 @@ On a machine with internet:
 `export` writes one file, `openjail-bundle.tar`: the `openjail` script, a short README and the image archive.
 The README (and `export`'s output) lists each image with its opencode version and baked plugins: copy that
 line into the release notes when the bundle is published.
-Copy it to the offline machine (Docker and Python 3.11+ needed), then:
+Copy it to the offline machine (Python 3.11+ and Podman or Docker needed), then:
 
 ```
 tar xf openjail-bundle.tar && cd openjail-bundle
@@ -65,7 +73,7 @@ openjail audit [--json]        # check the project's container against ANSSI's D
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
-openjail import images.tar.gz  # docker load (+ re-tag the project image for this jail dir)
+openjail import images.tar.gz  # load into the engine in use (+ re-tag the project image for this jail dir)
 openjail list [-a]
 openjail exec COMMAND...      # run a command in the running container (scripts, no TTY needed)
 openjail bash|stop [container]
@@ -75,9 +83,25 @@ openjail llm config|reload|history                    # model command lines and 
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
 openjail uninstall                                    # list what openjail put on this host (sizes), remove it on confirmation
+openjail completion                                   # how to turn on Tab completion (argcomplete)
 ```
 
-Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`, `-e K[=V]`, `--image`, `--dry-run`.
+Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
+`-e K[=V]`, `--image`, `--claude`, `--dry-run`. The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
+or `podman` forces one.
+
+Tab completion (optional) uses [argcomplete](https://github.com/kislyuk/argcomplete): `pip install --user argcomplete`
+or `sudo apt install python3-argcomplete`, openjail on your PATH, then once:
+
+```
+echo 'eval "$(register-python-argcomplete openjail)"' >> ~/.bashrc              # bash
+echo 'eval "$(register-python-argcomplete --shell zsh openjail)"' >> ~/.zshrc   # zsh, after compinit
+```
+
+It completes commands, options and their values, folders and files, running container names (`join`, `bash`, `stop`,
+`web`, `logs`) and model names from `llm.toml` (`llm load`, `llm bench`). It runs openjail's own parser on each Tab,
+so it never goes stale. Without argcomplete openjail works the same, without completion. `openjail completion`
+prints these steps and whether argcomplete is installed.
 
 ## Plugins
 
@@ -94,7 +118,8 @@ The config dir is mounted read-only, so `opencode plugin add` cannot edit your `
 
 ## Browser UI
 
-`openjail web` serves opencode's web UI on the container's Docker bridge IP (no port is published; Linux hosts).
+`openjail web` serves opencode's web UI on the container's bridge IP (no port is published; Linux hosts with Docker or
+rootful Podman: under rootless Podman the container's address is not reachable from the host, see Podman).
 By default it prints a one-time login link (5 minutes). With `web_password = "..."` in `openjail.toml` it prints the
 plain URL and the login (user `opencode`) instead, so the browser can remember it; the container IP changes whenever the
 container is recreated. The first call per project sets the service hostname to `0.0.0.0` (and the password), kept on
@@ -137,17 +162,23 @@ whether they run the current config. `--sizes` measures the state folders; `--js
 
 Run it from the project. It checks, and prints a fix for each problem (exit code 1 if anything failed):
 
-- Docker: installed, daemon reachable, usable by you (else: the `docker` group), version 20.10 or later; rootless
-  mode (and rootless on cgroup v1, which ignores `[limits]`) and SELinux enforcing are flagged.
+- The engine: which one and why (Podman or Docker), installed and usable by you (Docker: the `docker` group), Docker
+  20.10 / Podman 4.0 or later; rootless mode (and rootless on cgroup v1, which ignores `[limits]`) and SELinux
+  enforcing are flagged.
 - Python 3.11+ (checked by the script itself before anything else runs).
 - The data dir and the workspace can run programs (a `noexec` mount breaks opencode); network filesystems are flagged.
 - Project: which opencode config root is used and why, files misplaced in `config/`, the template's placeholder git
-  identity, `gpu = "amd"` devices, running containers started with an older config.
+  identity, `gpu = "amd"` devices (under rootless Podman also your own access to them and the crun runtime), running
+  containers started with an older config.
 - The image: present, with its opencode version, baked plugins and Claude Code.
 - In the project's container (the running one, else a throwaway one with the same mounts and environment): home and
   `/tmp` can run programs, `host.docker.internal` resolves, injected proxies, and each provider's `baseURL` from
   inside and from the host. For a server on this host, it reads the listening sockets to tell "nothing listens on
   that port" from "listens on 127.0.0.1 only" from "the host answers but the container times out" (firewall).
+- The LLM server (`openjail llm`), when configured: its config, GPU devices, ports from the host and from a container,
+  the GPUs it sees, the gate's state.
+
+It never builds or pulls an image: when the project image is not built yet it checks with the base image and says so.
 
 It only contacts the hosts named in your provider config.
 
@@ -162,7 +193,8 @@ is reported as such. Levels: PASS, PART (partly met), FAIL (openjail or the proj
 (needs the host's admin: daemon or kernel setting), DEV (deliberate deviation, reason given), N/A, INFO. Exit code 1
 on any FAIL. `--json` prints one JSON document instead (`"format": "openjail-audit/1"`: host and container facts,
 `counts`, `levels`, and `results`, a list of `{id, level, what, detail, hint}`); errors still go to stderr as text.
-Today a default setup fails R3 (default bridge network): openjail has no per-project network yet.
+Under Docker a default setup fails R3 (default bridge network: no per-project network, an operator decision); under
+rootless Podman each container has its own user-mode network and R3/R5 pass.
 
 ## Podman
 
@@ -190,10 +222,15 @@ Differences, rootless Podman:
   warns, audit reports HOST).
 - `gpu = "amd"` uses `--group-add keep-groups`: the container gets your own access to /dev/kfd and /dev/dri
   (be in the `render` group), and only with the crun runtime (`sudo apt install crun`; runc ignores it). doctor checks both.
-  Verified on a dev host (Podman 5.4.2, crun): ROCm torch sees the GPUs.
+  Verified on a Debian 13 host (Podman 5.4.2, crun): ROCm torch in a jail and the LLM server (`openjail llm`) see the GPUs,
+  at the same speed as under Docker.
 - Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
-- `host.docker.internal`: `--add-host ...:host-gateway` from Podman 4.7; older Podman (Debian 12's 4.3) refuses it,
-  so openjail passes the host's own address instead (what Podman uses for `host.containers.internal`).
+- `host.docker.internal`: when the host also has Docker's `docker0` interface, its address (where the LLM server and
+  services set up for Docker jails listen); else `--add-host ...:host-gateway` from Podman 4.7, and on older Podman
+  (Debian 12's 4.3) the host's own address. On a host without docker0 the LLM server cannot be reached from Podman
+  jails yet (open item).
+- `--restart unless-stopped` (the LLM server) does not survive a reboot unless `podman-restart.service` is enabled
+  for your user (`systemctl --user enable podman-restart.service`).
 - Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
 
 Test bench without installing Podman on the host: `tests/podman/run.sh [12] [13]` builds Debian 12 and 13 boxes with
@@ -201,22 +238,26 @@ rootless Podman inside a `--privileged` Docker container (a throwaway test box),
 `openjail/opencode:latest` into it and runs `tests/podman/check.sh` as a normal user: start, ownership, user namespaces
 blocked, a host server reached through `host.docker.internal`, audit without FAIL, reload, stop, export. `KEEP=1` keeps
 the boxes (`docker exec -it ojpt-13 bash`). Resource limits are not applied inside the box (no systemd there).
+Completion has its own offline test: `tests/completion.sh` (skipped without argcomplete).
 
+## What it does
 
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected
   from `docker info`; `OPENJAIL_ROOTLESS=1|0` overrides), the container runs as its uid 0, which the daemon maps to
   you: files it writes are yours on the host. GPU access and `openjail web` are untested in that mode.
-- Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, default bridge network.
+- Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, `--pull never` (a missing image is an error, never
+  a download). Network: Docker's default bridge; rootless Podman: a user-mode network per container. Under Podman also
+  `--userns=keep-id` (rootless) and a seccomp profile that blocks new namespaces, like Docker's default.
 - Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default.
 - Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
   else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
   `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
   anything in it. Volumes live under `/var/lib/docker` and inherit its mount flags, so a `noexec` `/var` (seen on
   hardened hosts) broke opencode. Upgrading from volumes: `openjail migrate` (see Commands).
-- Config root (`--config-dir`, `$OPENJAIL_CONFIG_DIR`, else `~/.config/opencode`): each top-level
-  entry is bind-mounted read-only into `~/.config/opencode/`; the rest of that dir stays writable.
-  Symlinks are resolved on the host before mounting.
-- `--gpu amd`: `/dev/kfd`, `/dev/dri`, and `--group-add` for the numeric gids that own them.
+- Config root (see Jail dir for how it is chosen): each top-level entry is bind-mounted read-only into
+  `~/.config/opencode/`; the rest of that dir stays writable. Symlinks are resolved on the host before mounting.
+- `--gpu amd`: `/dev/kfd`, `/dev/dri`, and `--group-add` for the numeric gids that own them (rootless Podman:
+  `keep-groups`, your own groups).
 
 One running container per project: sessions and the service's `service.json` live in the shared per-project
 home, so a second container would clobber the first. `opencode`, `join` and `run` exec into the running
@@ -246,6 +287,8 @@ toml, else the jail's `opencode/` folder if it exists, else `~/.config/opencode`
 
 ```toml
 gpu = "amd"
+engine = "podman"                      # docker or podman (default: rootless Podman if it works, else Docker)
+web_password = "choose-one"            # `openjail web`: fixed login instead of one-time links (the agent can read it)
 config_dir = "~/.config/opencode"      # opencode config root (default: ./opencode/ if present, else this); relative = under config/
 [env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
@@ -284,4 +327,12 @@ repository). Env values are visible to the agent inside the container: no secret
 
 ## Limits
 
-No user-level config file for privileged per-project settings. `gc` does not prune old base images (`docker rmi openjail/opencode:<ver>`).
+- No user-level config file for privileged per-project settings.
+- `gc` does not prune old base images (`podman rmi` / `docker rmi openjail/opencode:<ver>`).
+- Rootless Podman: `openjail web` is not reachable from the host; without a `docker0` interface Podman jails cannot
+  reach the LLM server yet.
+- Docker: the default bridge network is shared by every container on it (audit R3/R5); the `docker` group is
+  root-equivalent on the host (audit `+sock`): rootless Podman avoids both.
+- Known issues: a baked plugin also listed in your own `opencode.jsonc` loads twice (keep it in one place); offline,
+  opencode cannot fetch its model catalog (harmless: configure models explicitly); SELinux hosts may need `:z` on bind
+  mounts (not handled); Claude Code cannot save `/model` or "always allow" into the read-only `settings.json`.
