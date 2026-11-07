@@ -148,9 +148,9 @@ class LeaseTests(GateCase):
             self.assertIn(key, body)
 
     async def test_paused_status_reports_holder_and_remaining(self):
-        await self.pause(token="client-1", ttl="100")
+        await self.pause(token="gpujob-1", ttl="100")
         body = await self.status()
-        self.assertEqual((body["state"], body["holder"]), ("paused", "client-1"))
+        self.assertEqual((body["state"], body["holder"]), ("paused", "gpujob-1"))
         self.assertTrue(98 < body["expires_in"] <= 100)
 
     async def test_tokenless_pause_has_null_holder_and_default_ttl(self):
@@ -297,8 +297,8 @@ class ControlOnDataTests(GateCase):
     async def test_gate_endpoints_also_on_data_port(self):
         r = await self.data.get("/gate/status")
         self.assertEqual(r.status, 200)
-        r = await self.data.post("/gate/pause", params={"token": "client", "ttl": "60"})
-        self.assertEqual((await r.json())["holder"], "client")
+        r = await self.data.post("/gate/pause", params={"token": "gpujob", "ttl": "60"})
+        self.assertEqual((await r.json())["holder"], "gpujob")
 
 
 # ============================================================================
@@ -883,6 +883,29 @@ class GpuReadingTests(unittest.TestCase):
     def test_no_gpu(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(llm_gate.amd_gpus(root), [])
+
+
+
+class ModelsMetaTests(GateCase):
+    models_toml = ('[models.alpha]\nfile = "alpha.gguf"\ndefault = true\nctx = 4096\nparallel = 2\n'
+                   'mmproj = "mm.gguf"\nmtp = true\n'
+                   '[models.beta]\nfile = "beta.gguf"\nargs = ["--ctx-size", "8192", "--parallel", "4"]\n')
+
+    async def models(self):
+        r = await self.data.get("/v1/models")
+        return {m["id"]: m["meta"] for m in (await r.json())["data"]}
+
+    async def test_meta_from_config_then_loaded(self):
+        m = await self.models()
+        self.assertEqual(m["alpha"], {"default": True, "loaded": False, "ctx": 4096, "slots": 2, "vision": True,
+                                      "mtp": True, "source": "config"})
+        self.assertEqual((m["beta"]["ctx"], m["beta"]["slots"], m["beta"]["vision"]), (2048, 4, False))
+        self.assertEqual(self.pids(), [])  # listing loads nothing
+        await self.chat()
+        a = (await self.models())["alpha"]
+        self.assertEqual((a["loaded"], a["source"], a["ctx"], a["slots"], a["vision"]), (True, "loaded", 4096, 2, True))
+        r = await self.data.get("/v1/models/beta")
+        self.assertEqual((await r.json())["meta"]["source"], "config")
 
 
 if __name__ == "__main__":

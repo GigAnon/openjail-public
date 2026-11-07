@@ -25,8 +25,8 @@ port = 11435
 bind = ["127.0.0.1", "docker0"]
 # Control port (/gate/*), published on 127.0.0.1 only.
 control_port = 11436
-# "host": /gate/* only on the control port (default; air-gapped machines).
-# "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (client on dev host).
+# "host": /gate/* only on the control port (default).
+# "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (e.g. a GPU job in a jail).
 control = "host"
 # Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
 # env = { HIP_VISIBLE_DEVICES = "0,1" }
@@ -90,7 +90,7 @@ split = "layer"
 gpu_layers = "all"
 template = "qwen3.8-froggeric.jinja"
 
-# Measured best on 2x RX 7900 XTX (dev host, llm/README.md): tensor split + MTP + q8_0 KV at 262K with vision fits with
+# Measured best on 2x RX 7900 XTX (llm/BENCHMARKS.md): tensor split + MTP + q8_0 KV at 262K with vision fits with
 # 2.5-3 GB free per card; ~57 tok/s generation (layer split: ~22), 28-29 tok/s at 214K tokens of context. The projector
 # goes to the first device: HIP_VISIBLE_DEVICES = "1,0" puts it on GPU1 (GPU0 drives the display). To use it, move
 # default = true here.

@@ -17,7 +17,7 @@ migration table at the end).
 | control | `0.0.0.0:11436` | `127.0.0.1:<control_port>` only | not reachable, unless `control = "jail"` |
 
 With `control = "jail"` in `[container]`, every `/gate/*` endpoint is also served on the data port, for
-clients that can only reach the data port (client in a jail). Default ports: 11435 and 11436. There are no
+clients that can only reach the data port (a GPU job running in a jail). Default ports: 11435 and 11436. There are no
 API keys: an `Authorization` header is accepted and dropped, never forwarded.
 
 `GET /healthz` answers on both listeners: `{"ok": true, "state": "running"|"paused", "phase": "<backend phase>"}`.
@@ -30,7 +30,7 @@ API keys: an `Authorization` header is accepted and dropped, never forwarded.
 | `POST /v1/completions` | Same. |
 | `POST /v1/responses`, `POST /v1/responses/input_tokens` | Same (OpenAI Responses API as llama-server implements it). |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Same (Anthropic Messages API). |
-| `GET /v1/models`, `GET /models` | Answered by the gate from its config; loads nothing. |
+| `GET /v1/models`, `GET /models` | Answered by the gate from its config; loads nothing. See below for `meta`. |
 | `GET /v1/models/<id>` | One entry, or 404. |
 | anything else | 404 `{"error": "not_allowed", "path": ...}`. llama-server's `/slots`, `/props`, `/metrics`, UI and tools are not exposed. `[gate] extra_paths` can add `"METHOD /path"` entries. |
 
@@ -44,13 +44,31 @@ Request handling:
 - **The request's `model` field does not choose the model.** Whatever is loaded answers. To switch models, use
   `POST /gate/load`. `GET /v1/models` lists the names, with `meta.loaded` and `meta.default`.
 - **No inference timeout in the gate:** long generations are not cut. Pick your client's timeout from the
-  work: prefill runs at roughly 600-1000 tokens/s on dev host, so a 200K-token prompt takes several minutes
+  work: prefill of a 27B model on two consumer GPUs runs at roughly 600-1000 tokens/s, so a 200K-token prompt takes several minutes
   before the first byte.
 - **Client disconnect:** the gate closes the upstream request, and llama-server stops generating.
 - **Body limit:** `[gate] max_body_mib` (64 MiB): **413** above. Base64 images fit easily.
 - **Upstream failure:** before any byte was sent, **502** with `{"error": "backend_unreachable" |
   "upstream_payload_error" | "proxy_error", ...}`. After bytes were sent, the gate closes the connection,
   so a truncated answer can never look complete: treat an unterminated stream as a failure.
+
+`/v1/models` entries are OpenAI's shape plus a `meta` object, so a client can pick a model without loading one:
+
+```json
+{"id": "qwen38", "object": "model", "created": 0, "owned_by": "openjail-llm",
+ "meta": {"default": true, "loaded": false, "ctx": 262144, "slots": 1, "vision": true, "mtp": true,
+          "source": "config"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `default` | The model a lazy load brings up when no other was loaded explicitly. |
+| `loaded` | Running and ready now. |
+| `ctx` | Context per slot, in tokens (`null`: not set, llama-server uses the model's training context). |
+| `slots` | Concurrent requests served at once (`null`: llama-server's default, 4 slots sharing one pool). |
+| `vision` | Accepts images (a projector is configured). |
+| `mtp` | Speculative decoding with the model's MTP block: faster generation, nothing for the client to do. |
+| `source` | `config` (what the config asks for) or `loaded` (what llama-server reports for the running model). |
 
 Answers are llama-server's, unchanged. Things worth knowing about them:
 
@@ -225,14 +243,14 @@ A request or control call that needs a model load can fail with
 **Free the GPUs for other work** (image generation, a benchmark):
 
 ```
-POST /gate/pause?token=client-<pid>&ttl=900&unload=1
+POST /gate/pause?token=gpujob-<pid>&ttl=900&unload=1
     -> check owned == true and unloaded == true
     -> on 409 busy: retry (or force=1 if cutting a running request is acceptable)
     -> owned == false: someone else holds the GPUs; wait or give up, do not resume
 during the job, every few minutes:
-POST /gate/pause?token=client-<pid>&ttl=900          (renewal)
+POST /gate/pause?token=gpujob-<pid>&ttl=900          (renewal)
 after the job (also on failure):
-POST /gate/resume?token=client-<pid>                 (or &load=default to warm the model back up)
+POST /gate/resume?token=gpujob-<pid>                 (or &load=default to warm the model back up)
 ```
 
 Pausing first and unloading in the same call matters. A plain `/gate/unload` followed by a pause leaves a window
@@ -259,5 +277,5 @@ whether `vision` is available.
 | `messages[].images: [base64]` | content parts `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` |
 | `format: "json"` or a JSON schema | `response_format: {"type": "json_object"}` or `{"type": "json_schema", ...}` |
 | `options.num_ctx`, `num_predict`, `temperature` | `num_ctx` is set in the gate's config (`ctx`); `max_tokens`, `temperature` per request |
-| `GET /api/show` (model details) | `GET /gate/status` → `backend.props`, `models` |
+| `GET /api/show` (model details) | `GET /v1/models` → `meta` (context, slots, vision); `GET /gate/status` → `backend.props` |
 | `/gate/resume-and-load` resuming anyone's pause | only your own pause, or a tokenless one |

@@ -14,7 +14,7 @@ Listeners (inside the container; `openjail llm up` decides what gets published):
     control  0.0.0.0:11436   /gate/* (pause, resume, load, unload, status)
 
 With OPENJAIL_LLM_CONTROL_ON_DATA=1 the /gate/* endpoints are also served on the data port
-(for clients that must pause the LLM and can only reach the data port, e.g. client in a jail).
+(for clients that must pause the LLM and can only reach the data port, e.g. a GPU job in a jail).
 
 Data plane:
 
@@ -300,6 +300,13 @@ class Settings:
 
 def _has_flag(args: list[str], flags) -> bool:
     return any(a.split("=", 1)[0] in flags for a in args)
+
+
+def _int_or_none(v: Optional[str]) -> Optional[int]:
+    try:
+        return int(v) if v is not None else None
+    except ValueError:
+        return None
 
 
 def _flag_value(args: list[str], flags) -> Optional[str]:
@@ -1523,11 +1530,28 @@ class Gate:
 
     # -- data plane ----------------------------------------------------------
 
+    def model_meta(self, m: ModelConfig) -> dict:
+        """What a client may want before choosing (and loading) a model: from the config, or once the model is loaded,
+        what llama-server reports (`source`)."""
+        args = self.s.server_args + m.args
+        ctx = m.ctx or _int_or_none(_flag_value(args, MODEL_KEYS["ctx"]))
+        slots = m.parallel or _int_or_none(_flag_value(args, MODEL_KEYS["parallel"]))
+        if ctx and not m.ctx and slots:
+            ctx //= slots  # --ctx-size in args is the whole pool
+        meta = {"default": m.name == self.s.default_model, "loaded": self.backend.ready(m.name),
+                "ctx": ctx, "slots": slots,
+                "vision": bool(m.mmproj or _has_flag(args, MODEL_KEYS["mmproj"])),
+                "mtp": bool(m.mtp or _flag_value(args, MODEL_KEYS["mtp"]) == "draft-mtp"),
+                "source": "config"}
+        p = self.backend.props if meta["loaded"] else None
+        if p:
+            meta.update(ctx=p.get("ctx_per_slot") or ctx, slots=p.get("slots") or slots,
+                        vision="vision" in (p.get("modalities") or []), source="loaded")
+        return meta
+
     def models_list(self) -> list[dict]:
-        return [{
-            "id": m.name, "object": "model", "created": 0, "owned_by": "openjail-llm",
-            "meta": {"default": m.name == self.s.default_model, "loaded": self.backend.ready(m.name)},
-        } for m in self.s.models.values()]
+        return [{"id": m.name, "object": "model", "created": 0, "owned_by": "openjail-llm", "meta": self.model_meta(m)}
+                for m in self.s.models.values()]
 
     async def handle_data(self, request: web.Request) -> web.StreamResponse:
         path, method = request.path, request.method

@@ -27,6 +27,7 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 | `gate/API.md` | The gate's API for clients: endpoints, lease rules, status fields, error codes, recipes, mapping from Ollama's API. |
 | `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
 | `llm.example.toml` | Config template, every key commented. |
+| `BENCHMARKS.md` | Measurements per host (speeds, memory, context, vision, slots, thermals). |
 | `check-deps.sh` | Run at the end of the image build: fails it when a llama.cpp binary or library has an unresolved shared library (libcuda excepted, it comes from the host). |
 | `trim.sh` | `openjail llm build --rocm-runtime trim`: copies only what llama.cpp needs from the ROCm image (see below). |
 
@@ -56,7 +57,7 @@ libraries (`libcuda.so.1`, and `libnvidia-ptxjitcompiler`, `-nvvm`, `-gpucomp`, 
 configuration; they always match the host's driver. Device nodes that are not world-writable get their group added.
 `/dev/nvidia-uvm` only exists once the host has run a CUDA program since boot.
 
-Measured on an RTX A1000 laptop (Qwen3-1.7B Q8_0, 32K context): `nvidia-host`, `nvidia` (toolkit runtime) and
+Measured on an RTX A1000 laptop GPU (Qwen3-1.7B Q8_0, 32K context): `nvidia-host`, `nvidia` (toolkit runtime) and
 `nvidia-cdi` gave the same speed (72 tok/s) and VRAM (3957 MiB). The toolkit routes mount the whole driver into the
 container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec names files by driver version, so it
 must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
@@ -101,42 +102,28 @@ before using it. Tested here on a fake ROCm tree only.
 `openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`
 loads it and says so; `openjail llm init` then works from the extracted bundle. Model files are not in the bundle.
 
-## Measured (dev host, 2x RX 7900 XTX, no peer access, Qwen3.8-27B Q8_0, b12124, 2026-11-06)
+## Performance notes (measurements: [BENCHMARKS.md](BENCHMARKS.md))
 
-| Setup | Generation (free prose) | Prefill (23K prompt) | Context that fits |
-|---|---|---|---|
-| layer split, q8 KV | 22.8 tok/s | | 262K |
-| layer split + MTP | 42 tok/s | 1243 tok/s | 262K (GPU1 ~1.4 GB free) |
-| tensor split 1:1 + MTP, f16 KV | 58-65 tok/s (68-78 at 23K context, summarising) | 941 tok/s | 240K (GPU0 ~0.6 GB free), 224K recommended |
+On two RX 7900 XTX, Qwen3.8-27B Q8_0 runs at 52-65 tok/s with tensor split 1:1 + MTP,
+at the model's full 262K context with a q8_0 KV cache and vision. What that rests on:
 
-- MTP: `--spec-type draft-mtp` with a GGUF that keeps the MTP block (the "fused" files): ~2.5 tokens per step at 50%
-  acceptance on prose.
-- Tensor split needs `-fit off`. It was measured with an f16 KV cache only: quantized KV with tensor split has been
-  supported since llama.cpp PR #23792 (merged 2026-06-01, in b12124; the refusal in upstream's docs/multi-gpu.md is
-  stale). Measured at 224K + vision + MTP: q8_0 KV frees 3.0/2.5 GB (GPU0/GPU1) at the same speed as f16 within noise
-  (534 vs 542 tok/s prefill on the image prompt, 57-63 vs 54-62 tok/s generation), short context only. With q8_0 KV,
-  262K + vision + MTP fits (3.1/2.5 GB free): the reference config. At 214K tokens of context: exact recall of a fact
-  hidden mid-prompt, 606 tok/s prefill on average, 28-29 tok/s generation; a repeated 214K prompt starts in 0.36 s
-  (prompt cache). Qwen3.8 reasons before answering: leave `max_tokens` headroom. Tensor split costs ~25% of prefill without peer access,
-  gains ~1.5x in generation: the better trade for agents (the prompt cache makes most prefills small; a repeated 23K
-  prompt re-processed 4 tokens).
-- `--tensor-split` other than 1:1 crashed with out-of-memory on device 1 even at 49.9/50.1. Cause (llama.cpp
-  `llama_meta_device_get_split_state`): attention and its KV cache are split in whole KV heads (4 here), each boundary
-  is rounded down and the remainder goes to the last device in that layer's rotation, so any ratio other than exactly
-  1:1 gives one device 3 of the 4 KV heads on half the full-attention layers (+25% KV on that card, ~1.9 GB at 240K).
-  For this model, rebalance by moving other buffers (e.g. the projector with `HIP_VISIBLE_DEVICES`), not with the ratio.
-  262K in tensor split: q8_0 KV (to measure) or a smaller weight quantization.
-- Vision (`--mmproj`, the model repo's F16 projector, 0.9 GB) works together with tensor split and MTP: a 1536x1024
-  three-panel character sheet was described correctly; ~1500 image tokens, the whole 1553-token prompt (image encoding
-  included) in 2.9 s, then 68 tok/s. The projector and its buffers (~1.4 GB) all go to the first device (GPU0: 0.4 GB
-  free at 200K, GPU1 3.1 GB). `HIP_VISIBLE_DEVICES = "1,0"` in `[container] env` puts it on GPU1 instead (not the
-  display card): 1.7 GB free on each card at 200K, 0.85-0.92 GB at 224K (the reference config), same speed. Image tokens are 32x32 px; `--image-min-tokens 1024`
-  (recommended by llama-server for Qwen-VL grounding) raises a 512x512 image from 256 to 1024 tokens, no breakage.
-- Parallel slots (`--parallel 4`, 128K, tensor split + MTP + mmproj): 4 concurrent requests at 31-39 tok/s each, ~115
-  tok/s aggregate (one alone: 57); a 5th waits for a free slot; MTP stays active per slot; each slot keeps its prompt
-  cache.
-- Unload (process end) gives all the VRAM back under ROCm: GPU1 27 MB, GPU0 1.2 GB (the desktop).
-- Load: 21 s from the page cache, 36 s from disk.
+- **MTP** (`mtp = true`) needs a GGUF that keeps the model's MTP block (the "fused" files); about 2.5 tokens per step.
+- **Tensor split** (`split = "tensor"`) needs `-fit off` (the default here) and flash attention. Without peer access
+  it costs about 25% of prefill and gains about 1.5x in generation. Keep `tensor_split` even: attention and its KV
+  cache are split in whole KV heads, rounded down, so with few KV heads (4 for this model) an uneven ratio moves a whole
+  head to one card on half the layers (out of memory on 49.9/50.1). Rebalance by moving other buffers instead.
+- **Quantized KV with tensor split** works since llama.cpp PR #23792 (merged 2026-06-01, in b12124; the refusal still
+  listed in upstream's docs/multi-gpu.md is stale). q8_0 halves the KV cache at the same speed; q4_1 asserted on ROCm
+  upstream.
+- **Vision**: the projector and its buffers (~1.4 GB) go to the first device. `HIP_VISIBLE_DEVICES = "1,0"` (in the
+  model's `env`, or `[container] env` to also hide an iGPU) puts them on another card than the display one. Image
+  tokens are about one per 32x32 pixels; `image_min_tokens = 1024` is what llama-server recommends for Qwen-VL grounding.
+- **Unload** (the process ends) gives all VRAM back under ROCm and CUDA.
+- **Reasoning models** spend `max_tokens` on thinking first: clients need headroom.
+- Known llama.cpp issues seen while testing (none blocking): MTP output can differ slightly from a run without it on
+  quantized models (#25618); a reported decode slowdown past ~80K tokens with Qwen3.8 on some CUDA drivers (#27623; not
+  seen on ROCm, 28-29 tok/s at 214K); garbage at 66-94K on RDNA4 with the raw `/completion` endpoint only (#30884);
+  tensor split asserting on a slot's second request on some setups (#29466, #22307; not seen here).
 
 ## Config, reload, statistics, bench
 
