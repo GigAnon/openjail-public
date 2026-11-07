@@ -456,8 +456,8 @@ def podman_runtime_problem():
     rt = (engine_info() or {}).get("OCIRuntime")
     if rt and rt != "crun":
         return (f"this Podman uses the {rt} runtime, which ignores --group-add keep-groups: the GPU nodes stay closed "
-                "in the container. Install crun and set runtime = \"crun\" under [engine] in "
-                "~/.config/containers/containers.conf (or /etc/containers/containers.conf)")
+                "in the container. Install crun (`sudo apt install crun`): Podman uses it once installed; if it still "
+                "picks runc, set runtime = \"crun\" under [engine] in ~/.config/containers/containers.conf")
     return None
 
 

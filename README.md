@@ -188,7 +188,8 @@ Differences, rootless Podman:
   published; not done).
 - Resource limits need cgroup v2 with the controllers delegated to users; on cgroup v1 Podman drops them (doctor
   warns, audit reports HOST).
-- `gpu = "amd"` uses `--group-add keep-groups`, which needs the crun runtime (untested).
+- `gpu = "amd"` uses `--group-add keep-groups`: the container gets your own access to /dev/kfd and /dev/dri
+  (be in the `render` group), and only with the crun runtime (`sudo apt install crun`; runc ignores it). doctor checks both.
 - Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
 - `host.docker.internal`: `--add-host ...:host-gateway` from Podman 4.7; older Podman (Debian 12's 4.3) refuses it,
   so openjail passes the host's own address instead (what Podman uses for `host.containers.internal`).
