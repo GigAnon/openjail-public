@@ -1,0 +1,157 @@
+# openjail-llm
+
+One inference container per host: llama.cpp's `llama-server` behind a gate that can pause inference and
+free the GPUs on request. Jails reach it at `host.docker.internal:11435`, plain
+opencode on the host at `127.0.0.1:11435`.
+
+```
+openjail llm init        # ~/.config/openjail/llm.toml from llm.example.toml: set gpu, models_dir, [models.*]
+openjail llm build       # image from source: openjail/llm:<llama.cpp tag>-<backend><version> and :<backend>
+openjail llm up          # container openjail-llm (restart policy unless-stopped); the model loads on first use
+openjail llm status      # gate state, lease, loaded model
+openjail llm pause --token me --unload    # stop inference and free the GPUs (waits for running requests)
+openjail llm resume --token me --load default
+openjail llm logs -f
+openjail llm down
+```
+
+opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:11435/v1` in a jail; the model id is the
+`[models.<name>]` name.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_86 + sm_89; `--cuda-archs` for others), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
+| `gate/llm_gate.py` | The gate (aiohttp). Port of the previous gate: same `/gate/*` lease contract, plus llama-server supervision. Doc at the top of the file. |
+| `gate/API.md` | The gate's API for clients: endpoints, lease rules, status fields, error codes, recipes, mapping from Ollama's API. |
+| `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
+| `llm.example.toml` | Config template, every key commented. |
+| `BENCHMARKS.md` | Measurements per host (speeds, memory, context, vision, slots, thermals). |
+| `check-deps.sh` | Run at the end of the image build: fails it when a llama.cpp binary or library has an unresolved shared library (libcuda excepted, it comes from the host). |
+| `trim.sh` | `openjail llm build --rocm-runtime trim`: copies only what llama.cpp needs from the ROCm image (see below). |
+
+## Gate in short
+
+- **Data port 11435**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages` (+ token counting),
+  `/v1/models` (answered by the gate, no load). Everything else is 404: llama-server's slots, props, metrics, UI and
+  agent tools are not reachable. Requests while paused: 423. First request with nothing loaded: loads the default
+  model (or the last one loaded through `/gate/load`).
+- **Control port 11436** (published on 127.0.0.1 only): `/gate/status`, `/gate/pause`, `/gate/resume`, `/gate/load`,
+  `/gate/unload`, `/gate/resume-and-load`, `/gate/reload`. `control = "jail"` in the config also serves them on the data
+  port.
+- **Unload = the llama-server process ends** (SIGTERM, then SIGKILL after `stop_timeout`): the only VRAM release that
+  can be trusted under ROCm. llama.cpp's `--sleep-idle-seconds` is refused (known race: a request arriving as it falls
+  asleep hangs or crashes it); `idle_unload` in `[gate]` does the same job from outside.
+- **`pause?unload=1`** pauses, waits for running requests (`drain_timeout`), then unloads: one operation, so nothing
+  reloads the model in between. Busy at the deadline: 409, still paused, model kept; `force=1` cuts running requests.
+- Differences from the previous gate: `/gate/resume-and-load` respects the lease (409 when another token holds it; a
+  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 2`, `backend`, `inflight`;
+  the default state is `running`; no Ollama-native `/api/*`.
+
+## NVIDIA without the container toolkit
+
+`gpu = "nvidia-host"` is the recommended NVIDIA mode, toolkit installed or not: `up` passes `/dev/nvidia<N>`, `nvidiactl`, `nvidia-uvm(-tools)` and mounts the host's driver
+libraries (`libcuda.so.1`, and `libnvidia-ptxjitcompiler`, `-nvvm`, `-gpucomp`, `-ml` when present, found with
+`ldconfig -p`) plus `nvidia-smi` read-only into `/usr/local/nvidia`, on the CUDA image's library path. No root, no host
+configuration; they always match the host's driver. Device nodes that are not world-writable get their group added.
+`/dev/nvidia-uvm` only exists once the host has run a CUDA program since boot.
+
+Measured on an RTX A1000 laptop GPU (Qwen3-1.7B Q8_0, 32K context): `nvidia-host`, `nvidia` (toolkit runtime) and
+`nvidia-cdi` gave the same speed (72 tok/s) and VRAM (3957 MiB). The toolkit routes mount the whole driver into the
+container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec names files by driver version, so it
+must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
+each `up`. `nvidia` and `nvidia-cdi` are refused up front when the host is not set up for them.
+
+## Firewall
+
+Host clients reach the container through its published ports, and jails reach it through the docker0 address
+(`host.docker.internal`), so the host firewall must let traffic through between the host and docker0. A restrictive
+default (OUTPUT policy DROP) blocks it: the gate runs but nobody can reach it. `openjail llm up` and `openjail doctor`
+tell this apart from a gate that does not answer, and give the rule:
+
+    sudo iptables -I OUTPUT -o docker0 -j ACCEPT      # host -> containers (published ports)
+    sudo iptables -I INPUT  -i docker0 -j ACCEPT      # containers -> host (jails -> host.docker.internal)
+
+## GPU checks
+
+llama.cpp loads its GPU backend at run time and silently falls back to the CPU when it cannot (a missing library, no
+usable device): a 27B model then "works" at 1 token/s. Three guards:
+- the image build fails on an unresolved shared library (`check-deps.sh`); ROCm 7.14+ images keep their libraries in
+  `/opt/rocm/core-<version>/lib`, which the build registers with the dynamic linker;
+- `openjail llm up` lists the devices llama-server sees and fails when `gpu` is set and it sees none; `openjail doctor`
+  checks the same;
+- the gate (`OPENJAIL_LLM_EXPECT_GPU`, set by `up` unless `gpu = "none"`) refuses to load a model when llama-server
+  sees no GPU (503 `no_gpu`) instead of running it on the CPU.
+
+When llama-server fails (out of memory on a device, an assertion), its last error lines are in `openjail llm status`
+(`last error`); the whole output is in `openjail llm logs`.
+
+## Trimmed ROCm runtime
+
+`openjail llm build --rocm-runtime trim [--gpu-targets gfx1100]` (tags `...-rocm10.0.0-trim`, `rocm-trim`): a plain
+Ubuntu base with only what llama.cpp needs from the ROCm image: the libraries its binaries and backends link to,
+recursively, the HIP runtime and the libraries HIP loads at run time (comgr, HSA), and in the libraries' kernel
+directories (`rocblas/library`, `hipblaslt/library`...) only the files of the target architectures. The manifest with
+sizes is `/opt/openjail-llm/trim-manifest.txt` in the image. A missing kernel file only shows when a matrix shape needs
+it: compare the trimmed and the full image with `llama-bench` across prompt and batch sizes (same results, same speed)
+before using it. Tested here on a fake ROCm tree only.
+
+## Offline (air-gapped) hosts
+
+`openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`
+loads it and says so; `openjail llm init` then works from the extracted bundle. Model files are not in the bundle.
+
+## Performance notes (measurements: [BENCHMARKS.md](BENCHMARKS.md))
+
+On two RX 7900 XTX, Qwen3.8-27B Q8_0 runs at 52-65 tok/s with tensor split 1:1 + MTP,
+at the model's full 262K context with a q8_0 KV cache and vision. What that rests on:
+
+- **MTP** (`mtp = true`) needs a GGUF that keeps the model's MTP block (the "fused" files); about 2.5 tokens per step.
+- **Tensor split** (`split = "tensor"`) needs `-fit off` (the default here) and flash attention. Without peer access
+  it costs about 25% of prefill and gains about 1.5x in generation. Keep `tensor_split` even: attention and its KV
+  cache are split in whole KV heads, rounded down, so with few KV heads (4 for this model) an uneven ratio moves a whole
+  head to one card on half the layers (out of memory on 49.9/50.1). Rebalance by moving other buffers instead.
+- **Quantized KV with tensor split** works since llama.cpp PR #23792 (merged 2026-06-01, in b12124; the refusal still
+  listed in upstream's docs/multi-gpu.md is stale). q8_0 halves the KV cache at the same speed; q4_1 asserted on ROCm
+  upstream.
+- **Vision**: the projector and its buffers (~1.4 GB) go to the first device. `HIP_VISIBLE_DEVICES = "1,0"` (in the
+  model's `env`, or `[container] env` to also hide an iGPU) puts them on another card than the display one. Image
+  tokens are about one per 32x32 pixels; `image_min_tokens = 1024` is what llama-server recommends for Qwen-VL grounding.
+- **Unload** (the process ends) gives all VRAM back under ROCm and CUDA.
+- **Reasoning models** spend `max_tokens` on thinking first: clients need headroom.
+- Known llama.cpp issues seen while testing (none blocking): MTP output can differ slightly from a run without it on
+  quantized models (#25618); a reported decode slowdown past ~80K tokens with Qwen3.8 on some CUDA drivers (#27623; not
+  seen on ROCm, 28-29 tok/s at 214K); garbage at 66-94K on RDNA4 with the raw `/completion` endpoint only (#30884);
+  tensor split asserting on a slot's second request on some setups (#29466, #22307; not seen here).
+
+## Config, reload, statistics, bench
+
+- **Typed model keys** (`ctx` per slot, `parallel`, `shared_kv`, `kv`, `split`, `tensor_split`, `gpu_layers`, `mtp`,
+  `template`, `mmproj`, `image_min_tokens`, `fit`, `env`, `extends`) become llama-server flags; `args` takes anything
+  else. A flag owned by a key that is set cannot also be in `args`. `-fit off` is added unless `fit = true` or `-fit`
+  is in `args`: what the config says is what loads, or the load fails (auto-fit silently shrinks the context, and is not
+  implemented for tensor split). Warnings (uneven tensor split, q4_1 KV with tensor split, slots and context...) are
+  printed by `openjail llm config` and shown in `status`.
+- **The config's directory is mounted** (not the file: an editor that replaces the file would leave a file mount on
+  the old copy). The gate re-reads `[gate]`, `[server]` and `[models.*]` before each load; `openjail llm reload`
+  re-reads them at once and restarts the loaded model if its command line or env changed (once idle; not while paused).
+  `status` says when the file changed the loaded model's settings. `[container]` and `[limits]` still need `restart`.
+- **Per-request statistics** from llama-server's `timings`: a log line per request (prompt and cached tokens, prefill
+  and generation speed, MTP acceptance, time to first token), and in `status` the last request and medians of the
+  recent ones.
+- **`status`** also shows the effective context per slot, slots and modalities (llama-server's `/props` after each
+  load) and per GPU: VRAM, temperatures (edge, hotspot, memory), power and cap, clock, load, fan (AMD from sysfs;
+  NVIDIA from nvidia-smi when mounted). `openjail llm history`: loads, stops, failures, pauses, with VRAM per GPU after
+  each load and stop.
+- **`openjail llm bench [MODEL]`**: pauses the gate and unloads (refused if someone else holds a pause), runs
+  `llama-bench` in the container with the model's split, tensor split, KV type, devices and env (`-p`, `-n`, `-d`
+  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads the
+  model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
+  saves results and provenance (image, args, env, samples) to `~/.local/share/openjail/llm-bench/`. llama-bench has no
+  speculative decoding and no projector: MTP gains do not show there, compare like with like.
+
+## Not done yet
+
+Several instances per host, the config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
+"host"`.
