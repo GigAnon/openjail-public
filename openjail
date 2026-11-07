@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import glob
 import gzip
 import hashlib
 import io
@@ -482,11 +483,12 @@ def size_bytes(s):
     return int(float(m[1]) * 1024 ** " kmgt".index(m[2].lower() or " ")) if m else None
 
 
-def limit_args():
-    """--memory, --memory-swap, --cpus, --pids-limit from [limits]; missing keys get host_limits(), "none" drops one."""
-    cfg = PRJ.cfg.get("limits", {})
+def limit_args(cfg=None, where="openjail.toml"):
+    """--memory, --memory-swap, --cpus, --pids-limit from [limits] (the project's, unless cfg is given); missing keys
+    get host_limits(), "none" drops one."""
+    cfg = PRJ.cfg.get("limits", {}) if cfg is None else cfg
     if not isinstance(cfg, dict) or set(cfg) - LIMIT_KEYS:
-        sys.exit(f"[limits] in openjail.toml: known keys are {', '.join(sorted(LIMIT_KEYS))}")
+        sys.exit(f"[limits] in {where}: known keys are {', '.join(sorted(LIMIT_KEYS))}")
     dflt = host_limits()
     if "memory" in cfg:
         dflt["memory_swap"] = cfg["memory"]  # no swap beyond the chosen RAM cap
@@ -1378,6 +1380,59 @@ def doctor_in(d, a, name):
         doctor_providers(d, a, name, proxies)
 
 
+def doctor_llm(d):
+    """The host's LLM container (`openjail llm`), when this user has a config for it: config, image, GPU access, and
+    whether the gate is reachable from inside its container, from the host and from jails."""
+    path = llm_config_path()
+    if not path.is_file():
+        return d.say("INFO", "llm", f"no config at {path} (`openjail llm init` to use one)")
+    try:
+        path, _raw, c = llm_config()
+    except SystemExit as e:
+        return d.say("FAIL", "llm config", str(e))
+    d.say("PASS", "llm config", f"{path}: gpu {c['gpu']}, image {c['image']}")
+    if subprocess.run(["docker", "image", "inspect", c["image"]], capture_output=True).returncode:
+        d.say("FAIL", "llm image", f"{c['image']} not found", "openjail llm build (or openjail import)")
+    gpu_check = {"nvidia": lambda: nvidia_toolkit_check("nvidia"), "nvidia-cdi": lambda: nvidia_toolkit_check("nvidia-cdi"),
+                 "nvidia-host": nvidia_host_args}.get(c["gpu"])
+    if gpu_check:
+        try:
+            gpu_check()
+            d.say("PASS", f"llm gpu {c['gpu']}", "the host provides what this mode needs")
+        except SystemExit as e:
+            d.say("FAIL", f"llm gpu {c['gpu']}", str(e))
+    elif c["gpu"] == "amd":
+        miss = [p for p in ("/dev/kfd", "/dev/dri") if not os.path.exists(p)]
+        d.say("FAIL" if miss else "PASS", "llm gpu amd", ("missing: " + ", ".join(miss)) if miss else "/dev/kfd, /dev/dri")
+    if not llm_running():
+        return d.say("INFO", "llm container", f"{LLM_NAME} is not running (`openjail llm up`)")
+    p = llm_probe(c)
+    if not p["inside"][0]:
+        return d.say("FAIL", "llm gate", f"no answer even inside the container ({p['inside'][1]})", "openjail llm logs")
+    for path_name, (ok, detail) in p.items():
+        if path_name == "inside":
+            continue
+        where = {"host": f"control port 127.0.0.1:{c['control_port']}",
+                 "host inference": f"inference port 127.0.0.1:{c['port']}",
+                 "jails": f"host.docker.internal:{c['port']} ({gateway_ip()}) from a container"}[path_name]
+        d.say("PASS" if ok else "FAIL", f"llm from {path_name}", f"{where}: {'reachable' if ok else detail}",
+              "" if ok else FIREWALL_HINT)
+    devices = llm_devices()
+    if devices is not None and c["gpu"] != "none":
+        d.say("PASS" if devices else "FAIL", "llm devices", "; ".join(devices) if devices else
+              "llama-server sees no GPU: models will not load",
+              "" if devices else "in the container: `llama-server --list-devices` (a backend library missing?), "
+              "`rocminfo` / `nvidia-smi`; check HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES in [container] env")
+    elif devices is not None:
+        d.say("INFO", "llm devices", "; ".join(devices) if devices else "none (gpu = \"none\": CPU)")
+    if p["host"][0]:
+        status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
+        b = body.get("backend", {})
+        d.say("INFO", "llm gate", f"{body.get('state')}; backend {b.get('phase')}"
+              + (f" {b.get('model')}" if b.get("model") else "")
+              + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+
+
 def cmd_doctor(a):
     """Check the host, Docker, the project and the model providers; print a fix for each problem."""
     d = Report()
@@ -1393,6 +1448,8 @@ def cmd_doctor(a):
     doctor_project(d, a, ok)
     if ok and doctor_image(d, a):
         doctor_container(d, a)
+    if ok:
+        doctor_llm(d)
     print(f"\n{d.fails} problem(s), {d.warns} warning(s)")
     sys.exit(1 if d.fails else 0)
 
@@ -2074,12 +2131,39 @@ Edit `~/myproject/config/openjail.toml` first: it was copied from the original m
 what it copies) as they are: if they change, openjail rebuilds the image, which needs the network.
 """
 
+OFFLINE_README_LLM = """
+## Local LLM server (`openjail llm`)
+
+This bundle also holds an `openjail llm` image (see Image contents) and `llm/` (its config template and docs, next to
+the script, where `openjail llm init` reads the template). The model files (GGUF) are not in the bundle: copy them to
+the target, into the directory you set as `models_dir`.
+
+```
+./openjail llm init                  # ~/.config/openjail/llm.toml: set gpu, image (the tag above), models_dir, [models.*]
+./openjail llm up
+./openjail doctor                    # checks the GPU access, the devices llama-server sees, and the reachability
+```
+
+NVIDIA without the container toolkit: `gpu = "nvidia-host"`. A host firewall must let traffic through between the
+host and docker0 (`llm/README.md`, section Firewall).
+"""
+
+
 def image_summary(tags):
-    """One line per image (its tags together) for the bundle README: opencode version and baked plugins."""
+    """One line per image (its tags together) for the bundle README: opencode version and baked plugins, or for an LLM
+    image its llama.cpp version, backend and GPU targets."""
     tag = tags[0]
     r = subprocess.run([engine(), "image", "inspect", "-f", "{{json .Config.Labels}}", tag],
                        capture_output=True, text=True)
     labels = json.loads(r.stdout or "null") or {}
+    if labels.get("openjail.llm") == "1":
+        b = labels.get("openjail.llm.backend", "?")
+        gpus = {"rocm": f"AMD {labels.get('openjail.llm.gpu_targets', '?')}"
+                        + (", trimmed runtime" if labels.get("openjail.llm.rocm_runtime") == "trim" else ""),
+                "cuda": f"NVIDIA {labels.get('openjail.llm.cuda_archs', '?')}"}.get(b, "CPU only")
+        return (f"- {', '.join(f'`{t}`' for t in tags)} (LLM image, `openjail llm`): llama.cpp "
+                f"{labels.get('openjail.llm.llama_cpp', '?')} ({labels.get('openjail.llm.llama_cpp_commit', '?')[:7]}), "
+                f"{b}: {gpus}")
     ver = labels.get("org.opencontainers.image.version") or "unknown"
     plugins = labels.get("openjail.plugins")
     plugins = "unknown (image built before openjail recorded it)" if plugins is None else (plugins.strip() or "none")
@@ -2107,6 +2191,12 @@ def cmd_export(a):
         if not PRJ.jail or not (PRJ.jail / "config" / "Dockerfile").is_file():
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
+    for img in a.llm or []:
+        r = subprocess.run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "openjail.llm"}}', img],
+                           capture_output=True, text=True)
+        if r.returncode or r.stdout.strip() != "1":
+            sys.exit(f"--llm {img}: not an openjail LLM image (`openjail llm build`; `docker image ls openjail/llm`)")
+        base.append(img)
     by_id = {}
     for t in base:  # tags of the same image share one line
         i = subprocess.run([engine(), "image", "inspect", "-f", "{{.Id}}", t], capture_output=True, text=True).stdout
@@ -2134,7 +2224,8 @@ def cmd_export(a):
                     subprocess.run(["podman", "untag", t, n], capture_output=True)
         root = "openjail-bundle"
         with tarfile.open(out_path, "w") as tar:  # plain tar: the image archive inside is already gzipped
-            readme = (OFFLINE_README + contents + (OFFLINE_README_PROJECT if a.with_project else "")).encode()
+            readme = (OFFLINE_README + contents + (OFFLINE_README_PROJECT if a.with_project else "")
+                      + (OFFLINE_README_LLM if a.llm else "")).encode()
             ti = tarfile.TarInfo(f"{root}/README.md")
             ti.size, ti.mtime, ti.mode = len(readme), int(time.time()), 0o644
             tar.addfile(ti, io.BytesIO(readme))
@@ -2146,6 +2237,9 @@ def cmd_export(a):
                 return ti
             tar.add(Path(__file__).resolve(), arcname=f"{root}/openjail", filter=lambda t: plain(t, 0o755))
             tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=plain)
+            if a.llm:  # what `openjail llm` reads next to the script: the config template, docs, the build files
+                tar.add(HERE / "llm", arcname=f"{root}/llm",
+                        filter=lambda ti: None if "__pycache__" in ti.name else plain(ti))
             if a.with_project:  # a jail dir template: config/ as it is (toml included) and an empty workspace/
                 tar.add(PRJ.jail / "config", arcname=f"{root}/project/config", filter=plain)
                 if (PRJ.jail / "opencode").is_dir():  # the project's own opencode config, if any
@@ -2166,6 +2260,10 @@ def cmd_import(a):
     docker("load", "-i", a.file, check=True)
     if DRY:
         return
+    llm = subprocess.run(["docker", "image", "ls", LLM_IMAGE, "--format", "{{.Repository}}:{{.Tag}}"],
+                         capture_output=True, text=True).stdout.split()
+    if llm:
+        print(f"LLM image(s) available: {', '.join(llm)}: `openjail llm init`, set gpu/image/models, `openjail llm up`")
     if not PRJ.jail:
         return print("loaded. (run inside a jail dir, or use -C, to re-tag a project image for it)")
     out = subprocess.run([engine(), "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
@@ -2203,6 +2301,104 @@ def cmd_init(a):
     print(f"jail dir: {root}\n  config/openjail.toml  (never mounted)\n  workspace/            (mounted at /workspace)")
 
 
+def dir_size(p):
+    total = 0
+    for root, _dirs, files in os.walk(p):
+        for f in files:
+            with contextlib.suppress(OSError):
+                total += (Path(root) / f).lstat().st_size
+    return total
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def cmd_uninstall(a):
+    """List everything openjail put on this host (containers, images, volumes, its directories in your home), with
+    sizes; remove it after confirmation. Says what it leaves and how to remove that."""
+    def lines(*cmd):
+        return subprocess.run(["docker", *cmd], capture_output=True, text=True).stdout.splitlines()
+
+    containers = [l.split("\t") for l in lines("ps", "-a", "--filter", "label=openjail=1", "--format",
+                                                 "{{.Names}}\t{{.Image}}\t{{.Status}}")]
+    images = {}
+    for l in lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):
+        ref, iid, size = l.split("\t")
+        if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", ref):
+            images.setdefault(iid, [size, []])[1].append(ref)
+    for l in lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
+                   "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):  # LLM images under other names
+        ref, iid, size = l.split("\t")
+        if ref not in images.setdefault(iid, [size, []])[1]:
+            images[iid][1].append(ref)
+    volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
+                     | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
+    config = llm_config_path().parent
+    dirs = [(data_dir(), "per-project homes and /tmp: opencode sessions and history of every project", a.keep_data),
+            (cache, "generated files (passwd/group for the containers)", False),
+            (config, "openjail's own config (the LLM server's)", a.keep_config)]
+    dirs = [(p, what, keep) for p, what, keep in dirs if p.exists()]
+
+    print("openjail uninstall: what openjail put on this host\n")
+    print(f"containers ({len(containers)}; all users' on this Docker host):")
+    for name, image, status in containers:
+        print(f"  {name}  ({image}, {status})")
+    print(f"images ({len(images)}):")
+    for iid, (size, refs) in images.items():
+        print(f"  {', '.join(refs)}  {size}")
+    print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
+    print("directories (yours):")
+    for p, what, keep in dirs:
+        print(f"  {p}  {human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""))
+    llm_models = None
+    with contextlib.suppress(SystemExit, OSError, tomllib.TOMLDecodeError):
+        if llm_config_path().is_file():
+            llm_models = llm_config()[2]["models_dir"]
+    print("\nleft in place (not openjail's to delete):")
+    print(f"  this script and the directory it is in: {HERE}")
+    print("  your projects (workspaces, config/openjail.toml of jail dirs)")
+    if llm_models:
+        print(f"  the model files: {llm_models}")
+    print("  Docker's build cache, shared with everything else on this host: `docker builder prune` (all of it)")
+    print("  changes made as root for openjail, if any: firewall rules for docker0, the NVIDIA container toolkit / CDI spec")
+    if not (containers or images or volumes or any(not keep for _p, _w, keep in dirs)):
+        return print("\nnothing to remove")
+    if DRY:
+        return print("\n(dry run: nothing removed)")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            sys.exit("\nnot a terminal: run again with --yes to remove the above")
+        if input("\nRemove all of the above (except what is marked [kept])? [y/N] ").strip().lower() not in ("y", "yes"):
+            return print("nothing removed")
+    failed = 0
+    for name, _image, _status in containers:
+        r = subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True)
+        failed += bool(r.returncode)
+        print(("removed container " if not r.returncode else "FAILED container ") + name + (f": {r.stderr.strip()}" if r.returncode else ""))
+    for iid, (_size, refs) in images.items():
+        r = subprocess.run(["docker", "rmi", *refs], capture_output=True, text=True)
+        failed += bool(r.returncode)
+        print(("removed image " if not r.returncode else "FAILED image ") + ", ".join(refs) + (f": {r.stderr.strip()}" if r.returncode else ""))
+    for v in volumes:
+        r = subprocess.run(["docker", "volume", "rm", v], capture_output=True, text=True)
+        failed += bool(r.returncode)
+        print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
+    for p, _what, keep in dirs:
+        if keep:
+            continue
+        errors = []
+        shutil.rmtree(p, onerror=lambda _f, path, exc: errors.append(f"{path}: {exc[1]}"))
+        failed += bool(errors)
+        print((f"removed {p}" if not errors else f"FAILED {p} (partly): " + "; ".join(errors[:3])))
+    print(f"\ndone{f', {failed} failure(s) above' if failed else ''}. Left: {HERE} and the items listed above.")
+    sys.exit(1 if failed else 0)
+
+
 def cmd_list(a):
     """openjail containers of this engine and, when installed, of the other one."""
     if DRY:
@@ -2214,6 +2410,825 @@ def cmd_list(a):
     w = [max(len(r[i]) for r in rows) for i in range(5)]
     for r in rows:
         print("   ".join(c.ljust(w[i]) for i, c in enumerate(r[:5])) + "   " + r[5])
+
+# ============================================================================ openjail llm
+# One inference container per host: llama-server behind the openjail-llm gate (llm/ in this repo).
+
+LLM_IMAGE = "openjail/llm"
+LLM_NAME = "openjail-llm"
+LLM_DATA, LLM_CONTROL = 11435, 11436  # ports inside the container
+LLM_PIN = ("b12124", "8bed7cfb999cebc03d2cc5b78911026a8d57549a")  # llama.cpp tag, commit
+LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-host": "cuda", "none": "cpu"}
+# gpu = "nvidia-host": driver libraries taken from the host (no NVIDIA container toolkit), by soname. libcuda is
+# required; the others are loaded by libcuda or nvidia-smi when present (tileiras: recent drivers only). This is the
+# compute + utility subset of what the toolkit mounts (`nvidia-container-cli list`), without graphics, video, OpenCL.
+NVIDIA_HOST_LIBS = (r"libcuda\.so\.1", r"libnvidia-ptxjitcompiler\.so\.1", r"libnvidia-nvvm\.so\.\d+",
+                    r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-tileiras\.so\.[\d.]+", r"libnvidia-ml\.so\.1",
+                    r"libnvidia-cfg\.so\.1")
+LLM_GATE_VERSION = 3  # the gate version (llm/gate/llm_gate.py GATE_VERSION) this script needs
+LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
+
+
+def llm_config_path():
+    p = os.environ.get("OPENJAIL_LLM_CONFIG")
+    if p:
+        return Path(p).expanduser().resolve()
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "openjail" / "llm.toml"
+
+
+def llm_config():
+    """[container] from the LLM config, validated and with defaults; the file's own path is returned too."""
+    path = llm_config_path()
+    if not path.is_file():
+        sys.exit(f"no LLM config at {path}: `openjail llm init` writes one (or set OPENJAIL_LLM_CONFIG)")
+    try:
+        raw = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        sys.exit(f"{path}: {e}")
+    c = raw.get("container", {})
+    if not isinstance(c, dict) or set(c) - LLM_CONTAINER_KEYS:
+        sys.exit(f"[container] in {path}: known keys are {', '.join(sorted(LLM_CONTAINER_KEYS))}")
+    gpu = c.get("gpu", "amd")
+    if gpu not in LLM_BACKEND:
+        sys.exit(f"[container] gpu = {gpu!r}: one of {', '.join(LLM_BACKEND)}")
+    models = Path(str(c.get("models_dir", "~/models"))).expanduser()
+    if not models.is_absolute():
+        models = path.parent / models
+    ports = {}
+    for k, dflt in (("port", LLM_DATA), ("control_port", LLM_CONTROL)):
+        v = c.get(k, dflt)
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 < v < 65536:
+            sys.exit(f"[container] {k} = {v!r}: a port number")
+        ports[k] = v
+    bind = c.get("bind", ["127.0.0.1", "docker0"])
+    if not isinstance(bind, list) or not bind or not all(
+            b == "docker0" or (isinstance(b, str) and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", b)) for b in bind):
+        sys.exit('[container] bind: a list of IPv4 addresses and/or "docker0"')
+    control = c.get("control", "host")
+    if control not in ("host", "jail"):
+        sys.exit('[container] control: "host" or "jail"')
+    env = c.get("env", {})
+    if not isinstance(env, dict) or not all(isinstance(v, (str, int, float)) for v in env.values()):
+        sys.exit("[container] env: a table of strings")
+    return path, raw, {
+        "gpu": gpu, "backend": LLM_BACKEND[gpu], "models_dir": models.resolve(),
+        "image": c.get("image") or f"{LLM_IMAGE}:{LLM_BACKEND[gpu]}", "bind": bind, "control": control,
+        "env": {str(k): str(v) for k, v in env.items()}, **ports}
+
+
+def llm_fp(raw, c):
+    """What `restart` applies: [container], [limits] and the models dir. Model tables are re-read by the gate at
+    each load and by `openjail llm reload`, so editing them does not call for a restart."""
+    key = json.dumps({"container": raw.get("container"), "limits": raw.get("limits"), "models": str(c["models_dir"]),
+                      "mount": "dir"}, sort_keys=True, default=str)
+    return hashlib.sha1(key.encode()).hexdigest()[:10]
+
+
+def llm_config_dir(path):
+    """The config file's directory, mounted read-only into the container (a directory, not the file: an editor that
+    replaces the file would leave a file mount on the old copy, and the gate re-reads the config at each load)."""
+    d = path.parent
+    if d in (Path.home(), Path("/")) or d == Path.home().parent:
+        sys.exit(f"{path}: keep the LLM config in a directory of its own (it is mounted into the container), "
+                 "e.g. ~/.config/openjail/llm.toml")
+    return d
+
+
+def llm_label(name):
+    return subprocess.run(["docker", "inspect", "-f", f'{{{{index .Config.Labels "{name}"}}}}', LLM_NAME],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def llm_gate_check(image=None):
+    """Refuse an image (or the running container's, when image is None) whose gate is older than this script needs:
+    it would reject the config keys or lack the endpoints the commands use."""
+    if DRY:
+        return
+    if image is None:
+        found = llm_label("openjail.llm.gate")
+        what = f"the running {LLM_NAME}"
+    else:
+        found = subprocess.run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "openjail.llm.gate"}}',
+                                image], capture_output=True, text=True).stdout.strip()
+        what = f"image {image}"
+    if not found.isdigit() or int(found) < LLM_GATE_VERSION:
+        sys.exit(f"{what} has an older gate (version {found or 'unknown'}, this openjail needs {LLM_GATE_VERSION}): "
+                 "`openjail llm build` (or import a newer image)" + (", then `openjail llm restart`" if image is None else ""))
+
+
+def llm_running():
+    if DRY:
+        return False
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", LLM_NAME], capture_output=True, text=True)
+    return r.stdout.strip() == "true"
+
+
+def llm_exists():
+    return not DRY and subprocess.run(["docker", "inspect", LLM_NAME], capture_output=True).returncode == 0
+
+
+def llm_call(method, path, port, params=None, body=None, timeout=None):
+    """Call the gate's control port on this host. Returns (status, parsed JSON)."""
+    url = f"http://127.0.0.1:{port}{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
+    data = json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None)
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"error": raw.decode(errors="replace")}
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"gate not reachable on 127.0.0.1:{port} ({getattr(e, 'reason', e)}): is it up? `openjail llm status`")
+
+
+def llm_print(status, body):
+    print(json.dumps(body, indent=2))
+    if status >= 400:
+        sys.exit(1)
+
+
+def cmd_llm_init(a):
+    path = llm_config_path()
+    if path.exists() and not a.force:
+        sys.exit(f"{path} exists (--force to overwrite)")
+    src = HERE / "llm" / "llm.example.toml"
+    if not src.is_file():
+        sys.exit(f"template not found: {src} (llm/ must sit next to the openjail script)")
+    if DRY:
+        return print(f"would write {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src, path)
+    path.chmod(0o600)
+    print(f"wrote {path}: set gpu, models_dir and [models.*], then `openjail llm build` and `openjail llm up`")
+
+
+def cmd_llm_build(a):
+    backend = a.backend
+    if not backend:
+        backend = llm_config()[2]["backend"] if llm_config_path().is_file() else "rocm"
+    ref, commit = a.llama_ref or LLM_PIN[0], a.llama_commit
+    if commit is None:
+        commit = LLM_PIN[1] if ref == LLM_PIN[0] else ""
+        if not commit:
+            print(f"warning: llama.cpp {ref}: no --llama-commit, the checkout is not verified", file=sys.stderr)
+    gate_src = (HERE / "llm" / "gate" / "llm_gate.py").read_text()
+    gate_version = re.search(r"^GATE_VERSION = (\d+)", gate_src, re.M)[1]
+    args = ["--build-arg", f"BACKEND={backend}", "--build-arg", f"LLAMA_CPP_REF={ref}", "--build-arg", f"GATE_VERSION={gate_version}",
+            "--build-arg", f"LLAMA_CPP_COMMIT={commit}"]
+    variant = ""
+    if backend == "rocm":
+        if a.rocm_image:
+            args += ["--build-arg", f"ROCM_IMAGE={a.rocm_image}"]
+        variant = re.search(r":([\d.]+)", a.rocm_image or ":10.0.0")[1]
+        if a.gpu_targets:
+            args += ["--build-arg", f"GPU_TARGETS={a.gpu_targets}"]
+        if a.rocm_runtime == "trim":
+            args += ["--build-arg", "ROCM_RUNTIME=trim"]
+    elif backend == "cuda":
+        if a.cuda_version:
+            args += ["--build-arg", f"CUDA_VERSION={a.cuda_version}"]
+        variant = a.cuda_version or "12.8.1"
+        if a.cuda_archs:
+            args += ["--build-arg", f"CUDA_ARCHS={a.cuda_archs}"]
+    trim = "-trim" if backend == "rocm" and a.rocm_runtime == "trim" else ""
+    tags = [f"{LLM_IMAGE}:{ref}-{backend}{variant}{trim}", f"{LLM_IMAGE}:{backend}{trim}"]
+    docker("build", *args, *(x for t in tags for x in ("-t", t)),
+           "--label", f"org.opencontainers.image.version={ref}", str(HERE / "llm"), check=True)
+    docker("run", "--rm", "--entrypoint", "/opt/llama/llama-server", tags[0], "--version")
+    print("tags: " + ", ".join(tags))
+
+
+def nvidia_host_libs(ldconfig_text):
+    """{soname: host path} of the driver libraries in `ldconfig -p` output (64-bit entries only)."""
+    found = {}
+    for line in ldconfig_text.splitlines():
+        m = re.match(r"\s*(\S+) \(([^)]*)\) => (\S+)", line)
+        if not m or "x86-64" not in m[2]:
+            continue
+        for pattern in NVIDIA_HOST_LIBS:
+            if re.fullmatch(pattern, m[1]) and m[1] not in found:
+                found[m[1]] = m[3]
+    return found
+
+
+def nvidia_host_args():
+    """--device for the NVIDIA device nodes and read-only mounts of the host's driver libraries (and nvidia-smi) into
+    /usr/local/nvidia, which the CUDA image puts on its library path: GPUs without the NVIDIA container toolkit,
+    without root. The libraries always match the host's kernel driver, since they are the host's own."""
+    gpus = sorted((p for p in glob.glob("/dev/nvidia*") if re.fullmatch(r"/dev/nvidia\d+", p)),
+                  key=lambda p: int(p[len("/dev/nvidia"):]))
+    if not gpus:
+        sys.exit('gpu = "nvidia-host": no /dev/nvidia<N> (is the NVIDIA driver loaded?)')
+    if not os.path.exists("/dev/nvidia-uvm"):
+        sys.exit('gpu = "nvidia-host": /dev/nvidia-uvm missing: CUDA needs the nvidia_uvm module, which the host loads '
+                 "on its first CUDA program (e.g. `nvidia-smi -L` does not, `ollama run` does)")
+    devices = gpus + [d for d in ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools") if os.path.exists(d)]
+    args = [x for d in devices for x in ("--device", d)]
+    for gid in sorted({os.stat(d).st_gid for d in devices if not os.access(d, os.R_OK | os.W_OK)}):
+        args += ["--group-add", str(gid)]  # nodes not world-writable: give the container their group
+    ldconfig = shutil.which("ldconfig") or next((p for p in ("/sbin/ldconfig", "/usr/sbin/ldconfig")
+                                                 if os.path.exists(p)), None)
+    if not ldconfig:
+        sys.exit('gpu = "nvidia-host": ldconfig not found, cannot locate the driver libraries')
+    libs = nvidia_host_libs(subprocess.run([ldconfig, "-p"], capture_output=True, text=True).stdout)
+    if "libcuda.so.1" not in libs:
+        sys.exit('gpu = "nvidia-host": libcuda.so.1 not in `ldconfig -p`: is the NVIDIA driver installed on this host?')
+    for name, host_path in libs.items():
+        args += ["-v", f"{os.path.realpath(host_path)}:/usr/local/nvidia/lib64/{name}:ro"]
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        args += ["-v", f"{os.path.realpath(smi)}:/usr/local/nvidia/bin/nvidia-smi:ro"]
+    return args
+
+
+def nvidia_cdi_spec():
+    """True if a CDI spec for nvidia.com/gpu is visible, False if none, None if a spec file could not be read."""
+    unreadable = False
+    for d in ("/etc/cdi", "/var/run/cdi"):
+        for f in glob.glob(f"{d}/*.yaml") + glob.glob(f"{d}/*.json"):
+            try:
+                if "nvidia.com/gpu" in Path(f).read_text(errors="replace"):
+                    return True
+            except OSError:
+                unreadable = True
+    return None if unreadable else False
+
+
+def nvidia_toolkit_check(mode):
+    """Refuse gpu = "nvidia" / "nvidia-cdi" when the host is not set up for it: Docker would otherwise fail with
+    unrelated messages (with no NVIDIA runtime and no spec, recent Docker reports "AMD CDI spec not found")."""
+    if DRY:
+        return
+    hint = '; or use gpu = "nvidia-host", which needs neither the toolkit nor root'
+    spec = nvidia_cdi_spec()
+    if mode == "nvidia-cdi" and spec is False:
+        sys.exit('gpu = "nvidia-cdi": no CDI spec for nvidia.com/gpu in /etc/cdi or /var/run/cdi '
+                 f"(`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`){hint}")
+    if mode == "nvidia":
+        try:
+            runtimes = json.loads(subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"],
+                                                 capture_output=True, text=True).stdout or "{}")
+        except ValueError:
+            runtimes = {}
+        if "nvidia" not in runtimes and spec is False:
+            sys.exit('gpu = "nvidia": Docker has no "nvidia" runtime and there is no NVIDIA CDI spec: the NVIDIA '
+                     "container toolkit is not configured for Docker (`sudo nvidia-ctk runtime configure "
+                     f"--runtime=docker`, then restart Docker){hint}")
+
+
+def log_args():
+    """Rotate the container log (the gate logs every request): only for drivers that take these options."""
+    driver = "json-file" if DRY else subprocess.run(["docker", "info", "--format", "{{.LoggingDriver}}"],
+                                                    capture_output=True, text=True).stdout.strip()
+    return ["--log-opt", "max-size=20m", "--log-opt", "max-file=5"] if driver in ("json-file", "local") else []
+
+
+def llm_run_args(path, c):
+    if not c["models_dir"].is_dir():
+        sys.exit(f"models_dir not found: {c['models_dir']}")
+    ids = container_ids()
+    if c["gpu"] in ("nvidia", "nvidia-cdi"):
+        nvidia_toolkit_check(c["gpu"])
+    gpu = {"amd": lambda: gpu_args("amd"), "nvidia": lambda: ["--gpus", "all"],
+           "nvidia-cdi": lambda: ["--device", "nvidia.com/gpu=all"], "nvidia-host": nvidia_host_args,
+           "none": lambda: []}[c["gpu"]]()
+    raw = tomllib.loads(path.read_text())
+    limits = limit_args(raw.get("limits", {}), str(path))
+    conf_dir = llm_config_dir(path)
+    ports = []
+    for b in c["bind"]:
+        addr = gateway_ip() if b == "docker0" else b
+        if not (addr.startswith("127.") or b == "docker0"):
+            print(f"warning: inference port published on {addr}: the gate has no API keys yet, firewall it",
+                  file=sys.stderr)
+        ports += ["-p", f"{addr}:{c['port']}:{LLM_DATA}"]
+    ports += ["-p", f"127.0.0.1:{c['control_port']}:{LLM_CONTROL}"]
+    env = dict(c["env"])
+    if c["control"] == "jail":
+        env["OPENJAIL_LLM_CONTROL_ON_DATA"] = "1"
+    if c["gpu"] != "none":
+        env["OPENJAIL_LLM_EXPECT_GPU"] = "1"  # the gate refuses to load on the CPU when llama-server sees no GPU
+    env["OPENJAIL_LLM_CONFIG"] = f"/etc/openjail-llm/conf/{path.name}"
+    fp = llm_fp(raw, c)
+    return ["run", "-d", "--init", "--name", LLM_NAME, "--restart", "unless-stopped", "--stop-timeout", "45",
+            "--label", "openjail=1", "--label", "openjail.role=llm", "--label", "openjail.tool=llm",
+            "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}", "--label", "openjail.llm.conf=dir",
+            "--user", f"{ids[0]}:{ids[1]}", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *log_args(), *limits, *gpu, *ports,
+            "-v", f"{c['models_dir']}:/models:ro", "-v", f"{conf_dir}:/etc/openjail-llm/conf:ro",
+            *env_args(f"{k}={v}" for k, v in env.items()), c["image"]]
+
+
+FIREWALL_HINT = ("a host firewall blocks traffic between the host and docker0: allow it, e.g. "
+                 "`sudo iptables -I OUTPUT -o docker0 -j ACCEPT` (and `-I INPUT -i docker0` for jails)")
+
+
+def llm_probe(c):
+    """Reach the running gate three ways: inside its container, from the host (published ports), and the way a jail
+    does (host.docker.internal = the docker0 address, from inside a container). Returns {path: (ok, detail)}."""
+    def inside(url):
+        r = subprocess.run(["docker", "exec", LLM_NAME, "python3", "-c",
+                            f"import urllib.request as u; u.urlopen({url!r}, timeout=5)"],
+                           capture_output=True, text=True)
+        return r.returncode == 0, (r.stderr.strip().splitlines() or ["ok"])[-1]
+
+    def host(url):
+        try:
+            with urllib.request.urlopen(url, timeout=5):
+                return True, "ok"
+        except (urllib.error.URLError, OSError) as e:
+            return False, str(getattr(e, "reason", e))
+
+    out = {"inside": inside(f"http://127.0.0.1:{LLM_CONTROL}/healthz"),
+           "host": host(f"http://127.0.0.1:{c['control_port']}/healthz")}
+    if "127.0.0.1" in c["bind"]:
+        out["host inference"] = host(f"http://127.0.0.1:{c['port']}/v1/models")
+    if "docker0" in c["bind"]:
+        out["jails"] = inside(f"http://{gateway_ip()}:{c['port']}/v1/models")
+    return out
+
+
+def cmd_llm_up(a):
+    path, _raw, c = llm_config()
+    if llm_running():
+        return print(f"{LLM_NAME} is already running (`openjail llm restart` applies config changes)")
+    if llm_exists():  # stopped, kept by the restart policy
+        docker("rm", LLM_NAME, capture_output=True)
+    if not DRY and subprocess.run(["docker", "image", "inspect", c["image"]], capture_output=True).returncode:
+        sys.exit(f"image {c['image']} not found: `openjail llm build` (or `openjail import`)")
+    llm_gate_check(c["image"])
+    r = docker(*llm_run_args(path, c), capture_output=not DRY, text=True)
+    if r.returncode:
+        err = (r.stderr or "").strip()
+        hint = " (another service on that port?)" if "address already in use" in err else ""
+        sys.exit(f"docker run failed: {err}{hint}")
+    if DRY:
+        return
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{c['control_port']}/healthz", timeout=2):
+                break
+        except (urllib.error.URLError, OSError):
+            time.sleep(0.5)
+    else:
+        p = llm_probe(c)
+        if p["inside"][0]:
+            sys.exit(f"{LLM_NAME} is running and its gate answers inside the container, but not from this host "
+                     f"(127.0.0.1:{c['control_port']}): {FIREWALL_HINT}. Then `openjail llm status`.")
+        docker("logs", "--tail", "30", LLM_NAME)
+        sys.exit(f"{LLM_NAME} started but its gate does not answer, even inside the container: log above")
+    print(f"{LLM_NAME} up ({c['image']}); models load on the first request")
+    for b in c["bind"]:
+        host = "host.docker.internal" if b == "docker0" else b
+        print(f"  inference: http://{host}:{c['port']}/v1" + ("  (from jails)" if b == "docker0" else ""))
+    print(f"  control:   http://127.0.0.1:{c['control_port']}/gate/status"
+          + ("  (also on the inference port)" if c["control"] == "jail" else ""))
+    devices = llm_devices()
+    if devices is not None:
+        print("  devices:   " + ("; ".join(devices) if devices else "none (CPU)"))
+        if not devices and c["gpu"] != "none":
+            sys.exit(f'gpu = "{c["gpu"]}" but llama-server sees no GPU: models would not load (the gate refuses to run '
+                     "them on the CPU). `openjail doctor`; `openjail llm logs`")
+
+
+def cmd_llm_down(a):
+    if not llm_exists() and not DRY:
+        return print(f"{LLM_NAME} is not running")
+    t0 = time.monotonic()
+    docker("stop", LLM_NAME, capture_output=True)  # SIGTERM: the gate stops llama-server first
+    docker("rm", LLM_NAME, capture_output=True)
+    if not DRY:
+        print(f"{LLM_NAME} stopped and removed ({time.monotonic() - t0:.1f}s)")
+
+
+def cmd_llm_restart(a):
+    _path, _raw, c = llm_config()
+    llm_gate_check(c["image"])  # before stopping the running one
+    cmd_llm_down(a)
+    cmd_llm_up(a)
+
+
+def fmt_gpu(g):
+    parts = [g.get("pci", "?")]
+    if g.get("vram_used_mib") is not None:
+        parts.append(f"VRAM {g['vram_used_mib']:.0f}/{g.get('vram_total_mib', 0):.0f} MiB")
+    temps = [f"{g[k]:.0f}°C {k[5:-2]}" for k in ("temp_edge_c", "temp_junction_c", "temp_mem_c") if g.get(k) is not None]
+    if temps:
+        parts.append(", ".join(temps))
+    if g.get("power_w") is not None:
+        parts.append(f"{g['power_w']:.0f}" + (f"/{g['power_cap_w']:.0f}" if g.get("power_cap_w") else "") + " W")
+    if g.get("sclk_mhz") is not None:
+        parts.append(f"{g['sclk_mhz']:.0f} MHz")
+    if g.get("busy_pct") is not None:
+        parts.append(f"{g['busy_pct']:.0f}% busy")
+    if g.get("fan_rpm") is not None:
+        parts.append(f"fan {g['fan_rpm']:.0f} rpm")
+    elif g.get("fan_pct") is not None:
+        parts.append(f"fan {g['fan_pct']:.0f}%")
+    return "  ".join(parts)
+
+
+def fmt_request(st):
+    parts = []
+    if st.get("prompt_n") is not None:
+        p = f"prompt {st['prompt_n']}" + (f" (+{st['cache_n']} cached)" if st.get("cache_n") else "")
+        if st.get("prompt_tps") and st["prompt_n"] >= 32:
+            p += f" at {st['prompt_tps']:.0f} t/s"
+        parts.append(p)
+    if st.get("gen_n") is not None:
+        parts.append(f"generated {st['gen_n']}" + (f" at {st['gen_tps']:.1f} t/s" if st.get("gen_tps") else ""))
+    if st.get("draft_n"):
+        parts.append(f"draft {100 * st['draft_accepted'] / st['draft_n']:.0f}% accepted")
+    if st.get("ttft_s") is not None:
+        parts.append(f"first token {st['ttft_s']:.1f}s")
+    return ", ".join(parts)
+
+
+def cmd_llm_status(a):
+    path, raw, c = llm_config()
+    if not llm_running():
+        return print(f"{LLM_NAME} is not running (`openjail llm up`)")
+    status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
+    if a.json:
+        return llm_print(status, body)
+    b = body.get("backend", {})
+    lease = f" by {body.get('holder')!r}, {body.get('expires_in')}s left" if body.get("state") == "paused" else ""
+    print(f"gate:     {body.get('state')}{lease}; {body.get('inflight')} request(s) in flight")
+    props = b.get("props") or {}
+    ctx = ""
+    if props.get("ctx_per_slot"):
+        n = props.get("slots")
+        ctx = (f"; context {props['ctx_per_slot']} x {n} slot{'s' if n != 1 else ''}"
+               + (", " + "+".join(props["modalities"]) if props.get("modalities") else ""))
+    print(f"backend:  {b.get('phase')}" + (f" {b.get('model')} (pid {b.get('pid')}, loaded in {b.get('load_seconds')}s)"
+                                          if b.get("phase") == "ready" else "") + ctx
+          + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+    if b.get("devices"):
+        print("devices:  " + "; ".join(b["devices"]))
+    for i, g in enumerate(body.get("gpus") or []):
+        print(("gpus:     " if i == 0 else "          ") + fmt_gpu(g))
+    req = body.get("requests") or {}
+    if req.get("last"):
+        print(f"requests: {req.get('total')} since start; last: {fmt_request(req['last'])}")
+        r = req.get("recent") or {}
+        bits = [f"generation {r['gen_tps_median']} t/s" if r.get("gen_tps_median") else None,
+                f"prefill {r['prompt_tps_median']:.0f} t/s" if r.get("prompt_tps_median") else None,
+                f"first token {r['ttft_s_median']}s" if r.get("ttft_s_median") is not None else None,
+                f"{r['cache_hit_pct']:.0f}% of prompt tokens cached" if r.get("cache_hit_pct") is not None else None,
+                f"draft {r['draft_accept_pct']:.0f}% accepted" if r.get("draft_accept_pct") is not None else None]
+        print(f"          last {r.get('requests')}, medians: " + ", ".join(x for x in bits if x))
+    print("models:   " + ", ".join(m["id"] + (" (default)" if m.get("default") else "") for m in body.get("models", [])))
+    for m in body.get("models", []):
+        for w in m.get("warnings") or []:
+            print(f"warning:  {m['id']}: {w}")
+    if b.get("config_changed"):
+        print("note:     the config file changed the loaded model's settings (or no longer parses): `openjail llm reload` applies it")
+    if llm_label("openjail.fp") != llm_fp(raw, c):
+        print(f"note:     [container]/[limits] in {path} changed since the container started (or it predates this "
+              "version): `openjail llm restart` to apply")
+
+
+def cmd_llm_history(a):
+    _path, _raw, c = llm_config()
+    if not llm_running():
+        return print(f"{LLM_NAME} is not running (`openjail llm up`)")
+    _status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
+    for e in body.get("history") or []:
+        extra = {k: v for k, v in e.items() if k not in ("at", "event")}
+        vram = extra.pop("vram_used_mib", None)
+        text = " ".join(f"{k}={v}" for k, v in extra.items() if v is not None)
+        if vram:
+            text += "  VRAM used: " + " / ".join(f"{v:.0f}" if v is not None else "?" for v in vram) + " MiB"
+        print(f"{e.get('at')}  {e.get('event'):<12} {text}")
+
+
+def cmd_llm_reload(a):
+    path, raw, c = llm_config()
+    if not llm_running():
+        return print(f"{LLM_NAME} is not running: `openjail llm up` reads the config")
+    llm_gate_check()
+    if llm_label("openjail.llm.conf") != "dir":
+        sys.exit(f"{LLM_NAME} was started by an older openjail (config mounted as a file, which the gate cannot "
+                 "re-read reliably): `openjail llm restart` once")
+    params = {"apply": "0" if a.no_restart else "1"}
+    if a.force:
+        params["force"] = "1"
+    status, body = llm_call_progress("POST", "/gate/reload", c["control_port"], params)
+    if status == 404:
+        sys.exit("this gate has no /gate/reload: rebuild the image (`openjail llm build`) and `openjail llm restart`")
+    if status >= 400:
+        sys.exit(f"reload failed ({status}): {body.get('message') or body.get('error') or body}")
+    print(f"config re-read ({'changed' if body.get('changed') else 'unchanged'}): models "
+          + ", ".join(m + (" (default)" if m == body.get("default") else "") for m in body.get("models", [])))
+    for m, ws in (body.get("warnings") or {}).items():
+        for w in ws:
+            print(f"warning: {m}: {w}")
+    if body.get("restarted"):
+        b = body.get("backend") or {}
+        print(f"restarted {body.get('model')} with the new settings ({b.get('load_seconds')}s)")
+    elif body.get("loaded_config_changed"):
+        print(f"{body.get('loaded')}: " + (body.get("message") or "settings changed; restart it with `openjail llm reload`"))
+    elif body.get("loaded"):
+        print(f"{body.get('loaded')}: settings unchanged, kept running")
+    else:
+        print("no model loaded: the next load uses the new config")
+    if llm_label("openjail.fp") != llm_fp(raw, c):
+        print("note: [container]/[limits] changed too: those need `openjail llm restart`")
+
+
+def llm_gate_exec(c, args, capture=True):
+    """Run the gate script with `args` against the current config: in the running container, else in a throwaway one
+    from the configured image (same code and paths as the service)."""
+    path = llm_config_path()
+    running = llm_running()
+    llm_gate_check(None if running else c["image"])
+    if running:
+        cmd = ["docker", "exec", LLM_NAME, "python3", "/opt/openjail-llm/llm_gate.py", *args]
+    else:
+        cmd = ["docker", "run", "--rm", "--entrypoint", "python3",
+               "-v", f"{llm_config_dir(path)}:/etc/openjail-llm/conf:ro",
+               "-e", f"OPENJAIL_LLM_CONFIG=/etc/openjail-llm/conf/{path.name}",
+               c["image"], "/opt/openjail-llm/llm_gate.py", *args]
+    return subprocess.run(cmd, capture_output=capture, text=True)
+
+
+def cmd_llm_config(a):
+    _path, _raw, c = llm_config()
+    r = llm_gate_exec(c, ["--check"] + (["--json"] if a.json else []), capture=False)
+    sys.exit(r.returncode)
+
+
+def cmd_llm_logs(a):
+    docker("logs", *(["-f"] if a.follow else []), "--tail", str(a.lines), LLM_NAME)
+
+
+def cmd_llm_pause(a):
+    params = {k: v for k, v in (("token", a.token), ("ttl", a.ttl), ("drain_timeout", a.drain_timeout)) if v}
+    if a.unload:
+        params["unload"] = "1"
+    if a.force:
+        params["force"] = "1"
+    port = llm_config()[2]["control_port"]
+    llm_print(*(llm_call_progress if a.unload else llm_call)("POST", "/gate/pause", port, params))
+
+
+def cmd_llm_resume(a):
+    params = {k: v for k, v in (("token", a.token), ("load", a.load)) if v}
+    port = llm_config()[2]["control_port"]
+    llm_print(*(llm_call_progress if a.load else llm_call)("POST", "/gate/resume", port, params))
+
+
+def cmd_llm_unload(a):
+    params = {"force": "1"} if a.force else {}
+    llm_print(*llm_call_progress("POST", "/gate/unload", llm_config()[2]["control_port"], params))
+
+
+def cmd_llm_load(a):
+    params = {"token": a.token} if a.token else {}
+    llm_print(*llm_call_progress("POST", "/gate/load", llm_config()[2]["control_port"], params,
+                                 {"model": a.model} if a.model else {}))
+
+
+def bench_sampler(port, stop, samples):
+    """Poll the gate's GPU readings every 2 s while a benchmark runs (temperatures, power, clocks: throttling)."""
+    while not stop.wait(2):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/gate/status", timeout=5) as r:
+                samples.append((time.time(), json.loads(r.read()).get("gpus") or []))
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+
+
+def bench_gpu_summary(samples):
+    """Per GPU, over the samples where it was busy (> 50%): max temperatures, mean/max power, mean/min clock."""
+    by = {}
+    for _t, gpus in samples:
+        for g in gpus:
+            if (g.get("busy_pct") or 0) > 50:
+                by.setdefault(g.get("pci", "?"), []).append(g)
+    out = {}
+    for pci, gs in by.items():
+        def vals(k):
+            return [g[k] for g in gs if g.get(k) is not None]
+        s = {"busy_samples": len(gs)}
+        for k in ("temp_edge_c", "temp_junction_c", "temp_mem_c"):
+            if vals(k):
+                s[k.replace("_c", "_max_c")] = max(vals(k))
+        if vals("power_w"):
+            s["power_mean_w"] = round(sum(vals("power_w")) / len(vals("power_w")), 1)
+            s["power_max_w"] = max(vals("power_w"))
+        if vals("sclk_mhz"):
+            s["sclk_mean_mhz"] = round(sum(vals("sclk_mhz")) / len(vals("sclk_mhz")))
+            s["sclk_min_mhz"] = min(vals("sclk_mhz"))
+        out[pci] = s
+    return out
+
+
+def cmd_llm_bench(a):
+    """llama-bench on a configured model, with the GPUs freed through the gate (pause + unload) and given back after;
+    GPU temperatures, power and clocks are sampled meanwhile. Results and provenance are saved as JSON."""
+    import threading
+    _path, _raw, c = llm_config()
+    if not llm_running():
+        sys.exit(f"{LLM_NAME} is not running (`openjail llm up`): the benchmark runs in its container")
+    r = llm_gate_exec(c, ["--bench-args"] + ([a.model] if a.model else []))
+    if r.returncode:
+        sys.exit((r.stderr or r.stdout).strip() or "cannot resolve the model's benchmark arguments")
+    spec = json.loads(r.stdout)
+    import shlex
+    extra = shlex.split(a.args or "")
+    args = spec["args"] + ["-p", a.prompt, "-n", a.gen, "-d", a.depth, "-r", str(a.repetitions), "-o", "json",
+                           "--progress", *extra]
+    for s in spec["skipped"]:
+        print(f"note: not in this benchmark: {s}", file=sys.stderr)
+    port = c["control_port"]
+    _st, before = llm_call("GET", "/gate/status", port, timeout=10)
+    loaded = (before.get("backend") or {}).get("model") if (before.get("backend") or {}).get("phase") == "ready" else None
+    token = f"openjail-bench-{os.getpid()}"
+    status, body = llm_call_progress("POST", "/gate/pause", port, {"token": token, "ttl": "21600", "unload": "1"})
+    if status >= 400 or not body.get("owned"):
+        if body.get("owned"):
+            llm_call("POST", "/gate/resume", port, {"token": token})
+        sys.exit(f"cannot free the GPUs: {body.get('error') or 'paused by ' + repr(body.get('holder'))} "
+                 "(the benchmark needs them to itself)")
+    samples, stop = [], threading.Event()
+    sampler = threading.Thread(target=bench_sampler, args=(port, stop, samples), daemon=True)
+    env = [x for k, v in spec["env"].items() for x in ("-e", f"{k}={v}")]
+    started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    print(f"llama-bench {spec['model']}: " + " ".join(args), file=sys.stderr)
+    sampler.start()
+    proc = None
+    try:
+        proc = subprocess.Popen(["docker", "exec", *env, LLM_NAME, "sh", "-c",
+                                 'echo $$ > /tmp/openjail-bench.pid; exec /opt/llama/llama-bench "$@"', "sh", *args],
+                                stdout=subprocess.PIPE, text=True)
+        out, _ = proc.communicate()
+    except KeyboardInterrupt:
+        subprocess.run(["docker", "exec", LLM_NAME, "sh", "-c", 'kill "$(cat /tmp/openjail-bench.pid)"'],
+                       capture_output=True)
+        if proc:
+            proc.wait()
+        print("\ninterrupted", file=sys.stderr)
+        out = None
+    finally:
+        stop.set()
+        sampler.join(5)
+        params = {"token": token}
+        if loaded and not a.no_restore:
+            params["load"] = loaded
+        rs, rb = llm_call_progress("POST", "/gate/resume", port, params)
+        if rs >= 400:
+            print(f"warning: resume after the benchmark: {rb}", file=sys.stderr)
+    if out is None:
+        sys.exit(130)
+    if proc.returncode:
+        sys.exit(f"llama-bench failed (exit {proc.returncode}); the model is back as before")
+    try:
+        results = json.loads(out)
+    except ValueError:
+        sys.exit("llama-bench output is not JSON:\n" + out[-2000:])
+    gpus = bench_gpu_summary(samples)
+    print(f"\n{'test':<10} {'depth':>8} {'t/s':>18}")
+    for t in results:
+        name = f"pp{t['n_prompt']}" if t.get("n_prompt") else f"tg{t['n_gen']}"
+        print(f"{name:<10} {t.get('n_depth', 0):>8} {t['avg_ts']:>10.2f} ± {t['stddev_ts']:<6.2f}")
+    if gpus:
+        print()
+        for pci, g in gpus.items():
+            bits = [f"hotspot max {g['temp_junction_max_c']:.0f}°C" if "temp_junction_max_c" in g else None,
+                    f"edge max {g['temp_edge_max_c']:.0f}°C" if "temp_edge_max_c" in g else None,
+                    f"power mean {g['power_mean_w']:.0f} W (max {g['power_max_w']:.0f})" if "power_mean_w" in g else None,
+                    f"clock mean {g['sclk_mean_mhz']} MHz (min {g['sclk_min_mhz']:.0f})" if "sclk_mean_mhz" in g else None]
+            print(f"{pci}: " + ", ".join(x for x in bits if x) + f"  ({g['busy_samples']} busy samples)")
+    ddir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "openjail" / "llm-bench"
+    ddir.mkdir(parents=True, exist_ok=True)
+    out_file = ddir / f"{time.strftime('%Y%m%d-%H%M%S')}-{spec['model']}.json"
+    image_id = subprocess.run(["docker", "inspect", "-f", "{{.Image}}", LLM_NAME], capture_output=True,
+                              text=True).stdout.strip()
+    out_file.write_text(json.dumps({
+        "started": started, "host": os.uname().nodename, "image": c["image"], "image_id": image_id,
+        "model": spec["model"], "llama_bench_args": args, "env": spec["env"], "container_env": c["env"],
+        "not_benchmarked": spec["skipped"], "results": results, "gpus": gpus,
+        "gpu_samples": [{"t": round(t, 1), "gpus": g} for t, g in samples]}, indent=1))
+    print(f"\nsaved: {out_file}")
+
+
+def llm_call_progress(method, path, port, params=None, body=None):
+    """llm_call for the calls that wait (a model load, running requests to finish): show what the gate is doing
+    meanwhile, on stderr (one updated line on a terminal, a line every 15 s otherwise)."""
+    import threading
+    result = {}
+
+    def call():
+        try:
+            result["r"] = llm_call(method, path, port, params, body)
+        except BaseException as e:  # noqa: BLE001 - re-raised below, in the main thread
+            result["e"] = e
+
+    th = threading.Thread(target=call, daemon=True)
+    t0, tty, last = time.monotonic(), sys.stderr.isatty(), 0.0
+    th.start()
+    th.join(2)
+    while th.is_alive():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/gate/status", timeout=5) as r:
+                st = json.loads(r.read())
+            b = st.get("backend", {})
+            what = (f"loading {b.get('loading') or b.get('model')}" if b.get("phase") == "starting" else
+                    f"waiting for {st.get('inflight')} running request(s)" if st.get("inflight") else
+                    f"backend {b.get('phase')}")
+        except (urllib.error.URLError, OSError, ValueError):
+            what = "waiting for the gate"
+        el = time.monotonic() - t0
+        if tty:
+            print(f"\r{what}... {el:.0f}s ", end="", file=sys.stderr, flush=True)
+        elif el - last >= 15:
+            print(f"{what}... {el:.0f}s", file=sys.stderr, flush=True)
+            last = el
+        th.join(2)
+    if tty and time.monotonic() - t0 > 2:
+        print(file=sys.stderr)
+    if "e" in result:
+        raise result["e"]
+    return result["r"]
+
+
+def llm_devices():
+    """The devices llama-server sees inside the running container (None if it cannot be asked)."""
+    if DRY:
+        return None
+    r = subprocess.run(["docker", "exec", LLM_NAME, "/opt/llama/llama-server", "--list-devices"],
+                       capture_output=True, text=True, timeout=180)
+    if "Available devices:" not in r.stdout + r.stderr:
+        return None
+    listed = (r.stdout + r.stderr).split("Available devices:", 1)[1]
+    return [l.strip() for l in listed.splitlines() if l.strip() and l.strip() != "(none)"]
+
+
+def add_llm_parser(s):
+    lp = s.add_parser("llm", help="the host's inference container (llama-server + gate): llm init|build|up|down|...")
+    lp.set_defaults(needs_project=False)
+    ls = lp.add_subparsers(dest="llm_cmd", required=True, metavar="ACTION")
+
+    def add(name, f, help):
+        sp = ls.add_parser(name, help=help)
+        sp.set_defaults(f=f, needs_project=False)
+        return sp
+
+    add("init", cmd_llm_init, "write ~/.config/openjail/llm.toml from the template").add_argument(
+        "--force", action="store_true", help="overwrite an existing file")
+    bp = add("build", cmd_llm_build, "build the image (llama.cpp from source at a pinned tag)")
+    bp.add_argument("--backend", choices=["rocm", "cuda", "cpu"], help="default: from the config's gpu, else rocm")
+    bp.add_argument("--llama-ref", help=f"llama.cpp tag (default {LLM_PIN[0]})")
+    bp.add_argument("--llama-commit", help="expected commit of --llama-ref ('' = do not check)")
+    bp.add_argument("--rocm-image", help="ROCm base image (default docker.io/rocm/dev-ubuntu-24.04:10.0.0-full)")
+    bp.add_argument("--gpu-targets", help="AMD GPU targets (default gfx1100)")
+    bp.add_argument("--cuda-version", help="CUDA version of the nvidia/cuda base images (default 12.8.1)")
+    bp.add_argument("--cuda-archs", help='CUDA architectures (default "86-real;89-real;89-virtual")')
+    bp.add_argument("--rocm-runtime", choices=["full", "trim"], default="full",
+                    help="trim: only the ROCm libraries llama.cpp uses and the --gpu-targets kernels (tags end in -trim)")
+    add("up", cmd_llm_up, "start the container (models load on the first request)")
+    add("down", cmd_llm_down, "stop and remove the container (llama-server is stopped first)")
+    add("restart", cmd_llm_restart, "down + up: applies [container]/[limits] changes (models: `reload`)")
+    add("status", cmd_llm_status, "gate state, lease, loaded model").add_argument(
+        "--json", action="store_true", help="the gate's raw /gate/status")
+    lg = add("logs", cmd_llm_logs, "container log (gate and llama-server)")
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.add_argument("-n", "--lines", type=int, default=100)
+    pp = add("pause", cmd_llm_pause, "pause inference (lease); --unload also frees the GPUs")
+    pp.add_argument("--token", help="lease owner (the same token renews or resumes)")
+    pp.add_argument("--ttl", help="lease seconds (default: the gate's default_ttl)")
+    pp.add_argument("--unload", action="store_true", help="wait for running requests, then stop llama-server")
+    pp.add_argument("--force", action="store_true", help="with --unload: do not wait, cut running requests")
+    pp.add_argument("--drain-timeout", help="seconds to wait for running requests (default: the gate's)")
+    rp = add("resume", cmd_llm_resume, "end a pause")
+    rp.add_argument("--token", help="resume only if this token holds the pause")
+    rp.add_argument("--load", metavar="MODEL", help='also load MODEL ("default" for the default model)')
+    add("unload", cmd_llm_unload, "stop llama-server once idle (the next request loads it again)").add_argument(
+        "--force", action="store_true", help="do not wait for running requests")
+    rl = add("reload", cmd_llm_reload, "re-read the config; restart the loaded model if its settings changed")
+    rl.add_argument("--no-restart", action="store_true", help="only re-read (the next load uses the new settings)")
+    rl.add_argument("--force", action="store_true", help="restart even if requests are running (they are cut)")
+    add("config", cmd_llm_config, "check the config and print each model's llama-server command line").add_argument(
+        "--json", action="store_true")
+    add("history", cmd_llm_history, "recent loads, stops, failures, pauses (with VRAM per GPU)")
+    bn = add("bench", cmd_llm_bench, "llama-bench on a model, GPUs freed meanwhile; temperatures/power sampled")
+    bn.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
+    bn.add_argument("-p", "--prompt", default="2048", help="prompt sizes, comma-separated (default 2048)")
+    bn.add_argument("-n", "--gen", default="128", help="generation lengths, comma-separated (default 128)")
+    bn.add_argument("-d", "--depth", default="0", help="context depths, comma-separated (default 0), e.g. 0,65536")
+    bn.add_argument("-r", "--repetitions", type=int, default=3)
+    bn.add_argument("--no-restore", action="store_true", help="do not reload the model that was loaded before")
+    bn.add_argument("--args", metavar="'ARGS'", help="more llama-bench arguments, quoted, e.g. --args '-ub 512'")
+    ld = add("load", cmd_llm_load, "load a model now (switching if another one runs)")
+    ld.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
+    ld.add_argument("--token", help="needed while a pause is held by that token")
+
 
 def main():
     global DRY, PRJ
@@ -2264,6 +3279,8 @@ def main():
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
     sp.add_argument("-o", "--output", default="openjail-bundle.tar")
     sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image and config/ (a ready-to-use template)")
+    sp.add_argument("--llm", action="append", metavar="IMAGE",
+                    help="also include an `openjail llm` image (repeatable), and llm/ (config template, docs)")
     add("import", cmd_import, "load an archive made by export").add_argument("file")
     add("stop", cmd_stop, "stop a container").add_argument("name", nargs="?")
     add("doctor", cmd_doctor, "check host, Docker, project config and model providers; print fixes")
@@ -2275,6 +3292,12 @@ def main():
     add("migrate", cmd_migrate, "one-time: copy the old per-project Docker volumes into the data dir (~/.local/share/openjail)",
         project=False).add_argument("--remove", action="store_true", help="delete each volume once copied")
     add("list", cmd_list, "list openjail containers", project=False).add_argument("-a", "--all", action="store_true")
+    up = add("uninstall", cmd_uninstall, "list everything openjail put on this host, with sizes; remove it after "
+             "confirmation", project=False)
+    up.add_argument("--yes", action="store_true", help="do not ask (needed when not on a terminal)")
+    up.add_argument("--keep-config", action="store_true", help="keep openjail's config directory")
+    up.add_argument("--keep-data", action="store_true", help="keep the per-project homes (opencode sessions, history)")
+    add_llm_parser(s)
     argv, rest = sys.argv[1:], []
     words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "exec")]
     if words:  # everything after it belongs to opencode (or the command), --help included

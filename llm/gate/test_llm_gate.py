@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""Tests for the openjail-llm gate: leases (ported from the previous gate), data-plane policy, and the
+llama-server lifecycle against a real child process (fake_llama_server.py).
+
+    python3 -m unittest -v test_llm_gate      (from this directory; needs aiohttp)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
+
+import llm_gate
+
+HERE = Path(__file__).resolve().parent
+FAKE = HERE / "fake_llama_server.py"
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # a zombie still answers kill(0): check its state
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class GateCase(unittest.IsolatedAsyncioTestCase):
+    gate_toml = 'default_state = "running"\nfailure_backoff = 30\n'
+    fake_env: dict = {}
+    gate_env: dict = {}
+    control_on_data = False
+    models_toml = '''
+[models.alpha]
+file = "alpha.gguf"
+default = true
+args = ["--ctx-size", "4096"]
+
+[models.beta]
+file = "/abs/beta.gguf"
+'''
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.record = tmp / "record.jsonl"
+        self._saved_env = dict(os.environ)
+        os.environ.update({"FAKE_LLAMA_RECORD": str(self.record), **self.fake_env})
+        cfg = self.cfg = tmp / "llm.toml"
+        self.write_models(self.models_toml)
+        env = {"OPENJAIL_LLM_BACKEND_PORT": str(free_port()), "OPENJAIL_LLM_MODELS_DIR": str(tmp)}
+        if self.control_on_data:
+            env["OPENJAIL_LLM_CONTROL_ON_DATA"] = "1"
+        env.update(self.gate_env)
+        self.settings = llm_gate.load_settings(cfg, env)
+        self.gate = llm_gate.Gate(self.settings)
+        await self.gate.startup()
+        data, control = self.gate.apps()
+        self.data = TestClient(TestServer(data, handler_cancellation=True))
+        self.control = TestClient(TestServer(control))
+        await self.data.start_server()
+        await self.control.start_server()
+
+    async def asyncTearDown(self):
+        await self.data.close()
+        await self.control.close()
+        await self.gate.shutdown()
+        os.environ.clear()
+        os.environ.update(self._saved_env)
+        try:
+            for pid in self.pids():
+                self.assertFalse(pid_alive(pid), f"llama-server stand-in {pid} left running")
+        finally:
+            self.tmp.cleanup()
+
+    # -- helpers -------------------------------------------------------------
+
+    def write_models(self, models_toml):
+        self.cfg.write_text(f"[gate]\n{self.gate_toml}\n[server]\ncommand = {json.dumps([sys.executable, str(FAKE)])}\n"
+                            f"{models_toml}")
+
+    def events(self, kind=None):
+        if not self.record.exists():
+            return []
+        evs = [json.loads(line) for line in self.record.read_text().splitlines()]
+        return [e for e in evs if kind is None or e["event"] == kind]
+
+    def pids(self):
+        return [e["pid"] for e in self.events("start")]
+
+    async def ctl(self, method, path, json_body=None, **params):
+        r = await self.control.request(method, path, params=params, json=json_body)
+        return r.status, await r.json()
+
+    async def pause(self, **params):
+        return await self.ctl("POST", "/gate/pause", **params)
+
+    async def resume(self, **params):
+        return await self.ctl("POST", "/gate/resume", **params)
+
+    async def status(self):
+        s, body = await self.ctl("GET", "/gate/status")
+        self.assertEqual(s, 200)
+        return body
+
+    async def chat(self, **extra):
+        r = await self.data.post("/v1/chat/completions", json={"model": "x", "messages": [], **extra})
+        return r.status, await r.json()
+
+    async def wait_for(self, cond, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() > deadline:
+                self.fail("condition not met in time")
+            await asyncio.sleep(0.02)
+
+
+# ============================================================================
+# Leases (ported from the previous gate's tests, same contract)
+# ============================================================================
+
+class LeaseTests(GateCase):
+    gate_toml = 'default_state = "running"\ndefault_ttl = 3600\n'
+
+    async def test_running_status_has_no_lease_fields(self):
+        body = await self.status()
+        self.assertEqual(body["state"], "running")
+        self.assertNotIn("holder", body)
+        self.assertEqual(body["api_version"], 2)
+        for key in ("upstream", "gate", "apis", "paused_blocks_model_loading", "backend", "inflight"):
+            self.assertIn(key, body)
+
+    async def test_paused_status_reports_holder_and_remaining(self):
+        await self.pause(token="gpujob-1", ttl="100")
+        body = await self.status()
+        self.assertEqual((body["state"], body["holder"]), ("paused", "gpujob-1"))
+        self.assertTrue(98 < body["expires_in"] <= 100)
+
+    async def test_tokenless_pause_has_null_holder_and_default_ttl(self):
+        await self.pause()
+        body = await self.status()
+        self.assertIsNone(body["holder"])
+        self.assertGreater(body["expires_in"], 3598)
+
+    async def test_pause_reports_previous_and_ownership(self):
+        s, body = await self.pause(token="A", ttl="60")
+        self.assertEqual((s, body["previous"], body["holder"], body["owned"]), (200, "running", "A", True))
+        s, body = await self.pause(token="B", ttl="60")
+        self.assertEqual((s, body["previous"], body["holder"], body["owned"]), (200, "paused", "A", False))
+
+    async def test_invalid_parameters_are_rejected(self):
+        for params in ({"ttl": "0"}, {"ttl": "-5"}, {"ttl": "abc"}, {"ttl": "nan"}, {"ttl": "inf"}, {"token": ""},
+                       {"token": "x" * (llm_gate.MAX_TOKEN_LENGTH + 1)}, {"unload": "maybe"},
+                       {"drain_timeout": "0"}):
+            with self.subTest(params=params):
+                s, _ = await self.pause(**params)
+                self.assertEqual(s, 400)
+        self.assertEqual((await self.status())["state"], "running")
+
+    async def test_expiry_resumes_and_logs(self):
+        with self.assertLogs("openjail-llm", level="WARNING") as logs:
+            await self.pause(token="A", ttl="0.2")
+            await asyncio.sleep(0.5)
+        self.assertEqual((await self.status())["state"], "running")
+        self.assertTrue(any("expired" in line for line in logs.output))
+
+    async def test_renewal_by_holder_extends_lease(self):
+        await self.pause(token="A", ttl="0.4")
+        await asyncio.sleep(0.25)
+        s, body = await self.pause(token="A", ttl="0.4")
+        self.assertTrue(body["owned"])
+        await asyncio.sleep(0.25)
+        self.assertEqual((await self.status())["state"], "paused")
+        await asyncio.sleep(0.4)
+        self.assertEqual((await self.status())["state"], "running")
+
+    async def test_renewal_requires_holder_token(self):
+        await self.pause(token="A", ttl="0.3")
+        self.assertFalse((await self.pause(token="B", ttl="60"))[1]["owned"])
+        self.assertFalse((await self.pause(ttl="60"))[1]["owned"])
+        await asyncio.sleep(0.5)
+        self.assertEqual((await self.status())["state"], "running")
+
+    async def test_stale_timer_does_not_end_a_new_pause(self):
+        await self.pause(token="A", ttl="0.2")
+        await self.resume(token="A")
+        await self.pause(token="B", ttl="60")
+        await asyncio.sleep(0.4)
+        body = await self.status()
+        self.assertEqual((body["state"], body["holder"]), ("paused", "B"))
+
+    async def test_resume_with_wrong_token_is_409(self):
+        await self.pause(token="A", ttl="60")
+        s, body = await self.resume(token="B")
+        self.assertEqual((s, body["error"], body["holder"]), (409, "gate_held_by_other", "A"))
+        self.assertEqual((await self.status())["state"], "paused")
+
+    async def test_token_cannot_resume_anonymous_pause(self):
+        await self.pause()
+        s, body = await self.resume(token="A")
+        self.assertEqual(s, 409)
+        self.assertIsNone(body["holder"])
+
+    async def test_resume_with_holder_token(self):
+        await self.pause(token="A", ttl="60")
+        self.assertEqual(await self.resume(token="A"), (200, {"state": "running", "previous": "paused"}))
+
+    async def test_tokenless_resume_is_unconditional(self):
+        await self.pause(token="A", ttl="60")
+        s, body = await self.resume()
+        self.assertEqual((s, body["state"]), (200, "running"))
+
+    async def test_resume_when_running_is_a_noop(self):
+        self.assertEqual(await self.resume(token="A"), (200, {"state": "running", "previous": "running"}))
+
+
+class NoDefaultTtlTests(GateCase):
+    gate_toml = 'default_state = "running"\ndefault_ttl = 0\n'
+
+    async def test_tokenless_pause_never_expires(self):
+        _, body = await self.pause()
+        self.assertIsNone(body["expires_in"])
+
+
+class StartupPausedTests(GateCase):
+    gate_toml = 'default_state = "paused"\n'
+
+    async def test_startup_pause_has_no_holder_and_no_lease(self):
+        body = await self.status()
+        self.assertEqual((body["state"], body["holder"], body["expires_in"]), ("paused", None, None))
+
+
+# ============================================================================
+# Data plane policy
+# ============================================================================
+
+class DataPolicyTests(GateCase):
+    async def test_models_list_answered_by_gate_even_when_paused(self):
+        await self.pause(token="A", ttl="60")
+        r = await self.data.get("/v1/models")
+        body = await r.json()
+        self.assertEqual(r.status, 200)
+        self.assertEqual([m["id"] for m in body["data"]], ["alpha", "beta"])
+        self.assertTrue(body["data"][0]["meta"]["default"])
+        r = await self.data.get("/v1/models/beta")
+        self.assertEqual((await r.json())["id"], "beta")
+        self.assertEqual((await self.data.get("/v1/models/nope")).status, 404)
+        self.assertEqual(self.pids(), [], "listing models must not start llama-server")
+
+    async def test_paused_gate_refuses_inference_before_any_load(self):
+        await self.pause(token="A", ttl="60")
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (423, "llm_gate_paused"))
+        self.assertEqual(self.pids(), [])
+
+    async def test_endpoints_outside_the_allowlist_are_404(self):
+        for method, path in (("GET", "/slots"), ("POST", "/slots/0"), ("GET", "/props"), ("POST", "/props"),
+                             ("GET", "/"), ("GET", "/metrics"), ("POST", "/v1/embeddings"), ("GET", "/health"),
+                             ("POST", "/tools"), ("GET", "/gate/status")):
+            with self.subTest(path=path):
+                r = await self.data.request(method, path)
+                self.assertEqual(r.status, 404)
+        self.assertEqual(self.pids(), [])
+
+    async def test_authorization_is_not_forwarded(self):
+        r = await self.data.post("/v1/chat/completions", json={"messages": []},
+                                 headers={"Authorization": "Bearer secret"})
+        self.assertEqual(r.status, 200)
+        self.assertFalse(self.events("request")[0]["authorization"])
+
+    async def test_cors_headers_from_backend_are_dropped(self):
+        r = await self.data.post("/v1/chat/completions", json={"messages": [], "stream": True})
+        await r.read()
+        self.assertNotIn("Access-Control-Allow-Origin", r.headers)
+
+
+class ControlOnDataTests(GateCase):
+    control_on_data = True
+
+    async def test_gate_endpoints_also_on_data_port(self):
+        r = await self.data.get("/gate/status")
+        self.assertEqual(r.status, 200)
+        r = await self.data.post("/gate/pause", params={"token": "gpujob", "ttl": "60"})
+        self.assertEqual((await r.json())["holder"], "gpujob")
+
+
+# ============================================================================
+# Lifecycle against a real child process
+# ============================================================================
+
+class LazyLoadTests(GateCase):
+    fake_env = {"FAKE_LLAMA_LOAD_DELAY": "0.4"}
+
+    async def test_first_request_loads_default_model(self):
+        s, body = await self.chat()
+        self.assertEqual((s, body["choices"][0]["message"]["content"]), (200, "ok from alpha"))
+        st = (await self.status())["backend"]
+        self.assertEqual((st["phase"], st["model"], st["loads"]), ("ready", "alpha", 1))
+        start = self.events("start")[0]["argv"]
+        self.assertEqual(start[start.index("--model") + 1], str(Path(self.settings.models_dir) / "alpha.gguf"))
+        self.assertIn("--no-webui", start)
+        self.assertEqual(start[start.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(start[-2:], ["--ctx-size", "4096"])
+
+    async def test_concurrent_requests_start_one_process(self):
+        results = await asyncio.gather(*(self.chat() for _ in range(6)))
+        self.assertEqual({s for s, _ in results}, {200})
+        self.assertEqual(len(self.pids()), 1)
+        self.assertEqual(self.gate.inflight, 0)
+
+    async def test_client_gone_during_load_does_not_cancel_the_load(self):
+        task = asyncio.create_task(self.chat())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await self.wait_for(lambda: self.gate.backend.phase == "ready")
+        self.assertEqual(len(self.pids()), 1)
+        await self.wait_for(lambda: self.gate.inflight == 0)
+
+
+class StreamingTests(GateCase):
+    async def test_chunks_are_forwarded_as_they_come(self):
+        await self.chat()  # load first
+        t0 = time.monotonic()
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 4, "fake_delay": 0.3})
+        first = await r.content.readline()
+        t_first = time.monotonic() - t0
+        rest = await r.read()
+        t_all = time.monotonic() - t0
+        self.assertTrue(first.startswith(b"data: "))
+        self.assertIn(b"[DONE]", rest)
+        self.assertLess(t_first, 0.25)
+        self.assertGreater(t_all, 1.0)
+        self.assertEqual(self.gate.inflight, 0)
+
+    async def test_client_disconnect_closes_upstream_and_releases_inflight(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 50, "fake_delay": 0.1})
+        await r.content.readline()
+        self.assertEqual(self.gate.inflight, 1)
+        r.close()
+        await self.wait_for(lambda: self.gate.inflight == 0)
+        await self.wait_for(lambda: bool(self.events("aborted")))
+
+
+class PauseUnloadTests(GateCase):
+    gate_toml = 'default_state = "running"\ndrain_timeout = 5\n'
+
+    async def test_pause_with_unload_stops_the_process(self):
+        await self.chat()
+        pid = self.pids()[0]
+        s, body = await self.pause(token="img", ttl="60", unload="1")
+        self.assertEqual((s, body["unloaded"], body["model"], body["owned"]), (200, True, "alpha", True))
+        self.assertFalse(pid_alive(pid))
+        self.assertEqual((await self.status())["backend"]["phase"], "stopped")
+        self.assertEqual((await self.chat())[0], 423)
+        self.assertEqual(len(self.pids()), 1, "nothing may reload while paused")
+
+    async def test_pause_unload_waits_for_inflight_stream(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 5, "fake_delay": 0.1})
+        await r.content.readline()
+        s, body = await self.pause(token="img", ttl="60", unload="1")
+        self.assertEqual((s, body["unloaded"]), (200, True))
+        self.assertIn(b"[DONE]", await r.read(), "the running stream must finish, not be cut")
+        self.assertEqual(len(self.events("done")), 2)
+
+    async def test_pause_unload_busy_after_drain_timeout(self):
+        await self.chat()
+        pid = self.pids()[0]
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 20, "fake_delay": 0.1})
+        await r.content.readline()
+        s, body = await self.pause(token="img", ttl="60", unload="1", drain_timeout="0.3")
+        self.assertEqual((s, body["error"], body["unloaded"], body["state"]), (409, "busy", False, "paused"))
+        self.assertTrue(pid_alive(pid))
+        self.assertIn(b"[DONE]", await r.read())
+        s, body = await self.ctl("POST", "/gate/unload")
+        self.assertEqual((s, body["unloaded"]), (200, True))
+        self.assertFalse(pid_alive(pid))
+
+    async def test_force_cuts_running_stream(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 50, "fake_delay": 0.1})
+        await r.content.readline()
+        s, body = await self.pause(token="img", ttl="60", unload="1", force="1")
+        self.assertEqual((s, body["unloaded"]), (200, True))
+        with self.assertRaises(Exception):
+            data = await r.read()
+            self.assertNotIn(b"[DONE]", data)
+            raise RuntimeError("stream ended without [DONE]")
+        await self.wait_for(lambda: self.gate.inflight == 0)
+
+    async def test_pause_without_lease_ownership_does_not_unload(self):
+        await self.chat()
+        await self.pause(token="A", ttl="60")
+        s, body = await self.pause(token="B", ttl="60", unload="1")
+        self.assertEqual((s, body["owned"]), (200, False))
+        self.assertNotIn("unloaded", body)
+        self.assertEqual(self.gate.backend.phase, "ready")
+
+    async def test_resume_with_load(self):
+        await self.pause(token="img", ttl="60", unload="1")
+        s, body = await self.resume(token="img", load="default")
+        self.assertEqual((s, body["state"], body["model"], body["previous"]), (200, "running", "alpha", "paused"))
+        self.assertEqual(self.gate.backend.phase, "ready")
+
+    async def test_unload_while_running_reloads_on_next_request(self):
+        await self.chat()
+        s, body = await self.ctl("POST", "/gate/unload")
+        self.assertEqual((s, body["model"]), (200, "alpha"))
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+        self.assertEqual(len(self.pids()), 2)
+
+    async def test_unload_when_nothing_loaded(self):
+        s, body = await self.ctl("POST", "/gate/unload")
+        self.assertEqual((s, body["unloaded"], body["model"]), (200, False, None))
+
+
+class LoadTests(GateCase):
+    async def test_load_switches_model(self):
+        await self.chat()
+        first = self.pids()[0]
+        s, body = await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.assertEqual((s, body["model"]), (200, "beta"))
+        self.assertFalse(pid_alive(first))
+        start = self.events("start")[1]["argv"]
+        self.assertEqual(start[start.index("--model") + 1], "/abs/beta.gguf")
+        s, body = await self.chat()
+        self.assertEqual(body["choices"][0]["message"]["content"], "ok from beta")
+        # after an unload, the lazy load brings back the model loaded last, not the default
+        await self.ctl("POST", "/gate/unload")
+        s, body = await self.chat()
+        self.assertEqual(body["choices"][0]["message"]["content"], "ok from beta")
+
+    async def test_unknown_model(self):
+        s, body = await self.ctl("POST", "/gate/load", {"model": "gamma"})
+        self.assertEqual(s, 400)
+        s, _ = await self.ctl("POST", "/gate/resume", load="gamma")
+        self.assertEqual(s, 400)
+
+    async def test_load_refused_while_someone_else_holds_the_pause(self):
+        await self.pause(token="img", ttl="60")
+        s, body = await self.ctl("POST", "/gate/load", {"model": "alpha"})
+        self.assertEqual((s, body["error"]), (409, "gate_held_by_other"))
+        s, body = await self.ctl("POST", "/gate/load", {"model": "alpha"}, token="img")
+        self.assertEqual((s, body["state"]), (200, "paused"))
+
+    async def test_resume_and_load_respects_the_lease(self):
+        await self.pause(token="img", ttl="60")
+        s, body = await self.ctl("POST", "/gate/resume-and-load", {"model": "alpha"})
+        self.assertEqual(s, 409)
+        self.assertEqual((await self.status())["state"], "paused")
+        s, body = await self.ctl("POST", "/gate/resume-and-load", {"model": "alpha"}, token="img")
+        self.assertEqual((s, body["state"], body["model"]), (200, "running", "alpha"))
+        self.assertEqual(self.gate.state.holder, None)
+        self.assertIsNone(self.gate.state._timer)
+
+
+class FailureTests(GateCase):
+    fake_env = {"FAKE_LLAMA_EXIT": "7"}
+
+    async def test_exit_during_load_then_backoff(self):
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (502, "backend_exited"))
+        self.assertIn("code 7", body["message"])
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (503, "backend_failed"))
+        self.assertEqual(len(self.pids()), 1, "no new start inside the backoff")
+        s, body = await self.ctl("POST", "/gate/load", {"model": "alpha"})
+        self.assertEqual(s, 502)
+        self.assertEqual(len(self.pids()), 2, "an explicit load retries at once")
+        self.assertEqual((await self.status())["backend"]["phase"], "failed")
+
+
+class ErrorTailTests(GateCase):
+    fake_env = {"FAKE_LLAMA_EXIT": "6"}
+
+    async def test_llama_server_error_lines_are_quoted(self):
+        s, body = await self.chat()
+        self.assertEqual(s, 502)
+        self.assertIn("cudaMalloc failed: out of memory", body["message"])
+        self.assertIn("GGML_ASSERT", body["message"])
+        self.assertNotIn("initializing", body["message"])
+        self.assertIn("out of memory", (await self.status())["backend"]["last_error"])
+
+
+class GpuExpectedTests(GateCase):
+    gate_env = {"OPENJAIL_LLM_EXPECT_GPU": "1"}
+
+    async def test_devices_checked_once_and_reported(self):
+        self.assertEqual((await self.chat())[0], 200)
+        await self.ctl("POST", "/gate/unload")
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(len(self.events("list-devices")), 1, "checked once, until it succeeds")
+        self.assertEqual((await self.status())["backend"]["devices"], ["Fake0: Fake GPU (1024 MiB, 1000 MiB free)"])
+
+
+class NoGpuTests(GateCase):
+    gate_env = {"OPENJAIL_LLM_EXPECT_GPU": "1"}
+    fake_env = {"FAKE_LLAMA_DEVICES": "none"}
+
+    async def test_load_refused_when_no_gpu_is_visible(self):
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (503, "no_gpu"))
+        self.assertIn("no usable GPU found", body["message"])
+        self.assertEqual(self.pids(), [], "llama-server must not start on the CPU")
+        self.assertEqual((await self.status())["backend"]["phase"], "failed")
+
+
+class NoGpuNotExpectedTests(GateCase):
+    fake_env = {"FAKE_LLAMA_DEVICES": "none"}
+
+    async def test_cpu_instances_do_not_check(self):
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(self.events("list-devices"), [])
+
+
+class LoadTimeoutTests(GateCase):
+    gate_toml = 'default_state = "running"\nload_timeout = 0.5\n'
+    fake_env = {"FAKE_LLAMA_LOAD_DELAY": "30"}
+
+    async def test_load_timeout_kills_the_process(self):
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (504, "load_timeout"))
+        self.assertFalse(pid_alive(self.pids()[0]))
+
+
+class SigkillTests(GateCase):
+    gate_toml = 'default_state = "running"\nstop_timeout = 0.5\n'
+    fake_env = {"FAKE_LLAMA_IGNORE_TERM": "1"}
+
+    async def test_unload_kills_a_process_ignoring_sigterm(self):
+        await self.chat()
+        pid = self.pids()[0]
+        t0 = time.monotonic()
+        s, body = await self.ctl("POST", "/gate/unload")
+        self.assertEqual((s, body["unloaded"]), (200, True))
+        self.assertFalse(pid_alive(pid))
+        self.assertGreaterEqual(time.monotonic() - t0, 0.5)
+        self.assertTrue(self.events("term_ignored"))
+
+
+class CrashTests(GateCase):
+    gate_toml = 'default_state = "running"\nfailure_backoff = 0\n'
+    fake_env = {"FAKE_LLAMA_CRASH_AFTER": "0.6"}
+
+    async def test_crash_after_ready_is_reported_and_next_request_reloads(self):
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+        await self.wait_for(lambda: self.gate.backend.phase == "failed")
+        self.assertIn("unexpectedly", (await self.status())["backend"]["last_error"])
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+        self.assertEqual(len(self.pids()), 2)
+
+
+class IdleUnloadTests(GateCase):
+    gate_toml = 'default_state = "running"\nidle_unload = 1\n'
+
+    async def test_idle_model_is_unloaded(self):
+        await self.chat()
+        pid = self.pids()[0]
+        await self.wait_for(lambda: self.gate.backend.phase == "stopped", timeout=4)
+        self.assertFalse(pid_alive(pid))
+
+    async def test_idle_unload_never_cuts_a_stream(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"stream": True, "fake_chunks": 25, "fake_delay": 0.1})
+        self.assertIn(b"[DONE]", await r.read())
+        self.assertEqual(len(self.events("done")), 2)
+
+
+class ShutdownTests(GateCase):
+    async def test_shutdown_stops_backend(self):
+        await self.chat()
+        pid = self.pids()[0]
+        await self.gate.shutdown()
+        self.assertFalse(pid_alive(pid))
+
+
+class AccessLogTests(unittest.TestCase):
+    def test_healthz_is_not_logged(self):
+        from types import SimpleNamespace as NS
+        logger = llm_gate.AccessLogger(llm_gate.log, "")
+        with self.assertLogs("openjail-llm", level="INFO") as logs:
+            logger.log(NS(path="/healthz", path_qs="/healthz", remote="1.2.3.4", method="GET"), NS(status=200), 0.001)
+            logger.log(NS(path="/v1/models", path_qs="/v1/models", remote="1.2.3.4", method="GET"), NS(status=200), 0.002)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('"GET /v1/models" 200', logs.output[0])
+
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+class ConfigTests(unittest.TestCase):
+    def load(self, text, env=None):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write(text)
+        try:
+            return llm_gate.load_settings(f.name, env or {})
+        finally:
+            os.unlink(f.name)
+
+    def test_minimal(self):
+        s = self.load('[models.q]\nfile = "q.gguf"\n')
+        self.assertEqual((s.default_model, s.default_state, s.data_port, s.control_port), ("q", "running", 11435, 11436))
+        self.assertEqual(s.command_for(s.models["q"])[:3], ["/opt/llama/llama-server", "--model", "/models/q.gguf"])
+        self.assertFalse(s.control_on_data)
+
+    def test_forbidden_args(self):
+        for arg in ("--tools", "--agent", "--host", "--port=9", "-hf", "--api-key", "--sleep-idle-seconds",
+                    "--mcp-servers-config", "--slot-save-path", "--webui"):
+            with self.subTest(arg=arg), self.assertRaises(llm_gate.ConfigError):
+                self.load(f'[models.q]\nfile = "q.gguf"\nargs = ["{arg}", "x"]\n')
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[server]\nargs = ["--tools", "all"]\n[models.q]\nfile = "q.gguf"\n')
+
+    def test_several_models_need_one_default(self):
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[models.a]\nfile = "a"\n[models.b]\nfile = "b"\n')
+
+    def test_unknown_keys(self):
+        for text in ('[gate]\nnope = 1\n[models.q]\nfile = "q"\n', '[models.q]\nfile = "q"\nnope = 3\n',
+                     '[other]\n[models.q]\nfile = "q"\n', '[gate]\nextra_paths = ["/x"]\n[models.q]\nfile = "q"\n',
+                     '[gate]\ndefault_state = "off"\n[models.q]\nfile = "q"\n'):
+            with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
+                self.load(text)
+
+    def test_cli_tables_are_ignored(self):
+        s = self.load('[container]\ngpu = "amd"\n[limits]\nmemory = "8g"\n[models.q]\nfile = "q"\n')
+        self.assertEqual(s.default_model, "q")
+
+    def test_env_overrides(self):
+        s = self.load('[gate]\nextra_paths = ["POST /tokenize"]\n[models.q]\nfile = "q"\n',
+                      {"OPENJAIL_LLM_DATA_PORT": "1", "OPENJAIL_LLM_CONTROL_ON_DATA": "1"})
+        self.assertEqual(s.data_port, 1)
+        self.assertTrue(s.control_on_data)
+        self.assertIn(("POST", "/tokenize"), s.allowed)
+
+
+
+# ============================================================================
+# Typed model keys, re-read at load, /gate/reload
+# ============================================================================
+
+class TypedConfigTests(unittest.TestCase):
+    def load(self, text, env=None):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write(text)
+        try:
+            return llm_gate.load_settings(f.name, env or {})
+        finally:
+            os.unlink(f.name)
+
+    def cmd(self, model_toml, name="q", server=""):
+        s = self.load(f"{server}[models.{name}]\n{model_toml}")
+        full = s.command_for(s.models[name])
+        return s, full[full.index("--no-webui") + 1:]
+
+    def test_typed_keys_become_flags(self):
+        s, args = self.cmd('file = "q.gguf"\nctx = 65536\nparallel = 1\nkv = "q8_0"\nsplit = "tensor"\n'
+                           'tensor_split = [1, 1]\ngpu_layers = "all"\nmtp = true\ntemplate = "t.jinja"\n'
+                           'mmproj = "/x/mm.gguf"\nimage_min_tokens = 1024\nargs = ["--jinja"]\n')
+        self.assertEqual(args, ["--ctx-size", "65536", "--parallel", "1", "--cache-type-k", "q8_0", "--cache-type-v",
+                                "q8_0", "--split-mode", "tensor", "--tensor-split", "1,1", "--n-gpu-layers", "999",
+                                "--spec-type", "draft-mtp", "--chat-template-file", "/models/t.jinja",
+                                "--mmproj", "/x/mm.gguf", "--image-min-tokens", "1024", "-fit", "off", "--jinja"])
+        self.assertEqual(s.models["q"].warnings, [])
+
+    def test_ctx_is_per_slot(self):
+        _, args = self.cmd('file = "q"\nctx = 32768\nparallel = 4\nshared_kv = false\n')
+        self.assertEqual(args[:5], ["--ctx-size", "131072", "--parallel", "4", "--no-kv-unified"])
+
+    def test_fit(self):
+        self.assertNotIn("-fit", self.cmd('file = "q"\nfit = true\n')[1])
+        self.assertEqual(self.cmd('file = "q"\nargs = ["-fit", "on"]\n')[1].count("-fit"), 1)
+        self.assertEqual(self.cmd('file = "q"\n', server='[server]\nargs = ["--fit", "on"]\n')[1].count("-fit"), 0)
+
+    def test_one_source_per_setting(self):
+        for text in ('ctx = 4096\nargs = ["--ctx-size", "8"]', 'kv = "q8_0"\nargs = ["-ctk=f16"]',
+                     'mtp = true\nargs = ["--spec-type", "ngram"]', 'split = "layer"\nargs = ["-sm", "row"]'):
+            with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
+                self.load(f'[models.q]\nfile = "q"\n{text}\n')
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[server]\nargs = ["--parallel", "2"]\n[models.q]\nfile = "q"\nparallel = 1\n')
+
+    def test_invalid_values(self):
+        for text in ('ctx = 10', 'parallel = 0', 'kv = "q3"', 'split = "rows"', 'tensor_split = [1]',
+                     'tensor_split = [0, 0]', 'gpu_layers = -2', 'mtp = "yes"', 'image_min_tokens = 1024',
+                     'env = { OPENJAIL_LLM_X = "1" }', 'env = { LD_PRELOAD = "/x" }', 'env = { A = true }',
+                     'shared_kv = 1', 'extends = "nope"'):
+            with self.subTest(text=text), self.assertRaises(llm_gate.ConfigError):
+                self.load(f'[models.q]\nfile = "q"\n{text}\n')
+
+    def test_extends(self):
+        s = self.load('[models.base]\nfile = "q.gguf"\nctx = 8192\nparallel = 1\nkv = "q8_0"\ndefault = true\n'
+                      'args = ["--jinja"]\n[models.wide]\nextends = "base"\nctx = 65536\n'
+                      '[models.wider]\nextends = "wide"\nargs = []\n')
+        self.assertEqual(s.default_model, "base")  # default is not inherited
+        w, ww = s.models["wide"], s.models["wider"]
+        self.assertEqual((w.file, w.ctx, w.kv, w.args, w.default), ("q.gguf", 65536, "q8_0", ["--jinja"], False))
+        self.assertEqual((ww.ctx, ww.args), (65536, []))
+        with self.assertRaises(llm_gate.ConfigError):
+            self.load('[models.a]\nfile = "a"\nextends = "b"\n[models.b]\nfile = "b"\nextends = "a"\ndefault = true\n')
+
+    def test_warnings(self):
+        s = self.load('[models.q]\nfile = "q"\nsplit = "tensor"\ntensor_split = [49.9, 50.1]\nkv = "q4_1"\n')
+        w = " | ".join(s.models["q"].warnings)
+        for part in ("not even", "q4_1", "parallel not set", "ctx not set"):
+            self.assertIn(part, w)
+        s = self.load('[models.q]\nfile = "q"\nctx = 4096\nparallel = 1\nsplit = "tensor"\n'
+                      'args = ["--flash-attn", "off"]\n')
+        self.assertIn("flash attention", " ".join(s.models["q"].warnings))
+
+    def test_bench_args(self):
+        s = self.load('[models.q]\nfile = "q.gguf"\nctx = 4096\nparallel = 1\nkv = "q8_0"\nsplit = "tensor"\n'
+                      'tensor_split = [1, 1]\nmtp = true\nmmproj = "m.gguf"\nargs = ["--device", "ROCm1,ROCm0"]\n')
+        args, skipped = s.bench_args(s.models["q"])
+        self.assertEqual(args, ["-m", "/models/q.gguf", "-ngl", "999", "-sm", "tensor", "-ts", "1/1", "-ctk", "q8_0",
+                                "-ctv", "q8_0", "-fa", "on", "-dev", "ROCm1/ROCm0"])
+        self.assertEqual(len(skipped), 3)
+        s = self.load('[models.q]\nfile = "q"\nargs = ["--n-gpu-layers", "20", "--flash-attn", "off", "-ctk", "f16"]\n')
+        self.assertEqual(s.bench_args(s.models["q"])[0], ["-m", "/models/q", "-ngl", "20", "-ctk", "f16", "-fa", "off"])
+
+
+class EnvAndPropsTests(GateCase):
+    fake_env = {"FAKE_LLAMA_ENV": "HIP_VISIBLE_DEVICES,FAKE_OTHER"}
+    models_toml = '[models.alpha]\nfile = "alpha.gguf"\nctx = 4096\nparallel = 2\nenv = { HIP_VISIBLE_DEVICES = "1,0" }\n'
+
+    async def test_env_props_history(self):
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+        self.assertEqual(self.events("start")[0]["env"], {"HIP_VISIBLE_DEVICES": "1,0", "FAKE_OTHER": None})
+        st = await self.status()
+        self.assertEqual(st["backend"]["props"], {"ctx_per_slot": 4096, "slots": 2, "modalities": [],
+                                                  "build": "b0-fake"})
+        self.assertFalse(st["backend"]["config_changed"])
+        await self.ctl("POST", "/gate/unload")
+        events = [e["event"] for e in (await self.status())["history"]]
+        self.assertEqual(events, ["load", "ready", "stopped"])
+
+
+class ReloadTests(GateCase):
+    async def test_config_is_reread_at_load(self):
+        await self.chat()
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        self.assertEqual(self.events("start")[0]["argv"][-1], "4096")
+        await self.ctl("POST", "/gate/unload")
+        await self.chat()
+        self.assertEqual(self.events("start")[1]["argv"][-1], "8192")
+
+    async def test_reload_reports_and_applies(self):
+        await self.chat()
+        first = self.pids()[0]
+        s, body = await self.ctl("POST", "/gate/reload")
+        self.assertEqual((s, body["changed"], body["loaded_config_changed"]), (200, False, False))
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        self.assertTrue((await self.status())["backend"]["config_changed"])  # seen before any reload
+        s, body = await self.ctl("POST", "/gate/reload")
+        self.assertEqual((body["changed"], body["loaded_config_changed"], body["restarted"]), (True, True, False))
+        self.assertTrue((await self.status())["backend"]["config_changed"])
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["restarted"], body["model"]), (200, True, "alpha"))
+        self.assertFalse(pid_alive(first))
+        self.assertEqual(self.events("start")[1]["argv"][-1], "8192")
+        self.assertFalse((await self.status())["backend"]["config_changed"])
+
+    async def test_reload_keeps_the_switched_model(self):
+        await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.write_models(self.models_toml + 'args = ["--jinja"]\n')
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["model"]), (200, "beta"))
+
+    async def test_invalid_config_is_refused_and_old_one_kept(self):
+        await self.chat()
+        self.write_models("[models.alpha]\nfile = 3\n")
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["error"]), (400, "config_error"))
+        self.assertEqual((await self.status())["backend"]["phase"], "ready")
+        await self.ctl("POST", "/gate/unload")
+        s, body = await self.chat()
+        self.assertEqual((s, body["error"]), (500, "config_error"))
+        self.write_models(self.models_toml)
+        s, _ = await self.chat()
+        self.assertEqual(s, 200)
+
+    async def test_no_restart_while_paused(self):
+        await self.chat()
+        self.write_models(self.models_toml.replace('"4096"', '"8192"'))
+        await self.pause(token="img")
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["restarted"]), (200, False))
+        self.assertIn("next load", body["message"])
+        self.assertEqual(len(self.pids()), 1)
+
+    async def test_removed_model_falls_back_to_default(self):
+        await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.write_models(self.models_toml.split("[models.beta]")[0])
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["model"]), (200, "alpha"))
+
+
+# ============================================================================
+# Per-request statistics
+# ============================================================================
+
+class StatsTests(GateCase):
+    async def test_stats_from_json_and_stream(self):
+        await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"messages": [], "stream": True, "fake_chunks": 5})
+        await r.read()
+        req = (await self.status())["requests"]
+        self.assertEqual(req["total"], 2)
+        last = req["last"]
+        self.assertEqual((last["prompt_n"], last["cache_n"], last["gen_n"], last["gen_tps"], last["draft_n"],
+                          last["draft_accepted"], last["model"]), (10, 2, 5, 20.0, 4, 3, "alpha"))
+        self.assertIsNotNone(last["ttft_s"])
+        self.assertEqual(req["recent"]["requests"], 2)
+        self.assertEqual(req["recent"]["draft_accept_pct"], 75.0)
+        self.assertAlmostEqual(req["recent"]["cache_hit_pct"], 16.7)
+
+    async def test_extract_timings(self):
+        self.assertEqual(llm_gate.extract_timings(b'{"a":1,"timings":{"prompt_n":3,"x":{"y":2}}}'),
+                         {"prompt_n": 3, "x": {"y": 2}})
+        sse = b'data: {"timings":{"prompt_n":1}}\n\ndata: {"choices":[],"timings":{"prompt_n":9}}\n\ndata: [DONE]\n\n'
+        self.assertEqual(llm_gate.extract_timings(sse), {"prompt_n": 9})
+        self.assertIsNone(llm_gate.extract_timings(b'{"timings": {"prompt_n": 3'))
+        self.assertIsNone(llm_gate.extract_timings(b'{"content":"no"}'))
+        st = llm_gate.request_stats({"prompt_n": 1553, "cache_n": 0, "prompt_per_second": 534.1, "predicted_n": 400,
+                                     "predicted_per_second": 58.95, "draft_n": 468, "draft_n_accepted": 243},
+                                    2.9, 9.7, "q")
+        self.assertEqual(llm_gate.describe_stats(st), "prompt 1553 at 534 t/s, generated 400 at 59.0 t/s, "
+                                                      "draft 243/468 (52%), first token 2.9s")
+
+
+# ============================================================================
+# GPU readings
+# ============================================================================
+
+class GpuReadingTests(unittest.TestCase):
+    def test_amd_sysfs(self):
+        with tempfile.TemporaryDirectory() as root:
+            r = Path(root)
+            pci = r / "devices/pci0000:00/0000:03:00.0"
+            hw = pci / "hwmon/hwmon3"
+            hw.mkdir(parents=True)
+            (r / "class/drm").mkdir(parents=True)
+            (r / "class/drm/card1").mkdir()
+            (r / "class/drm/card1/device").symlink_to(pci)
+            (r / "class/drm/card1-DP-1").mkdir()  # connectors are skipped
+            files = {pci / "mem_info_vram_total": 24 * 1024 ** 3, pci / "mem_info_vram_used": 20 * 1024 ** 3,
+                     pci / "gpu_busy_percent": 97, hw / "temp1_input": 77000, hw / "temp1_label": "edge",
+                     hw / "temp2_input": 106000, hw / "temp2_label": "junction", hw / "power1_average": 277000000,
+                     hw / "power1_cap": 303000000, hw / "fan1_input": 2727, hw / "freq1_input": 2474000000,
+                     hw / "freq1_label": "sclk"}
+            for f, v in files.items():
+                f.write_text(f"{v}\n")
+            g = llm_gate.amd_gpus(root)
+        self.assertEqual(g, [{"pci": "0000:03:00.0", "vram_total_mib": 24576.0, "vram_used_mib": 20480.0,
+                              "busy_pct": 97.0, "temp_edge_c": 77.0, "temp_junction_c": 106.0, "power_w": 277.0,
+                              "power_cap_w": 303.0, "fan_rpm": 2727.0, "sclk_mhz": 2474.0}])
+
+    def test_no_gpu(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(llm_gate.amd_gpus(root), [])
+
+
+
+class ModelsMetaTests(GateCase):
+    models_toml = ('[models.alpha]\nfile = "alpha.gguf"\ndefault = true\nctx = 4096\nparallel = 2\n'
+                   'mmproj = "mm.gguf"\nmtp = true\n'
+                   '[models.beta]\nfile = "beta.gguf"\nargs = ["--ctx-size", "8192", "--parallel", "4"]\n')
+
+    async def models(self):
+        r = await self.data.get("/v1/models")
+        return {m["id"]: m["meta"] for m in (await r.json())["data"]}
+
+    async def test_meta_from_config_then_loaded(self):
+        m = await self.models()
+        self.assertEqual(m["alpha"], {"default": True, "loaded": False, "ctx": 4096, "slots": 2, "vision": True,
+                                      "mtp": True, "source": "config"})
+        self.assertEqual((m["beta"]["ctx"], m["beta"]["slots"], m["beta"]["vision"]), (2048, 4, False))
+        self.assertEqual(self.pids(), [])  # listing loads nothing
+        await self.chat()
+        a = (await self.models())["alpha"]
+        self.assertEqual((a["loaded"], a["source"], a["ctx"], a["slots"], a["vision"]), (True, "loaded", 4096, 2, True))
+        r = await self.data.get("/v1/models/beta")
+        self.assertEqual((await r.json())["meta"]["source"], "config")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,104 @@
+# openjail-llm: one inference container per host (`openjail llm ...`).
+# Default location: ~/.config/openjail/llm.toml (or $OPENJAIL_LLM_CONFIG). `openjail llm init` writes this file.
+# Its directory is mounted read-only into the container (keep the file in a directory of its own). [container] and
+# [limits] are read by the openjail script (`openjail llm restart` applies them); [gate], [server] and [models.*] by the
+# gate inside the container, which re-reads them at each model load (`openjail llm reload` applies them at once).
+
+[container]
+# amd: ROCm image.
+# nvidia-host (recommended on NVIDIA): CUDA image; the /dev/nvidia* nodes are passed and the host's own driver
+#   libraries (libcuda and a few others, found with ldconfig) mounted read-only. No container toolkit, no root,
+#   follows driver updates, and mounts far less than the toolkit (no graphics, video, Xorg or OpenCL files).
+# nvidia: --gpus all, needs the NVIDIA container toolkit configured for Docker (root).
+# nvidia-cdi: --device nvidia.com/gpu=all, needs a CDI spec (/etc/cdi/nvidia.yaml, regenerated after driver updates).
+# none: CPU image.
+# Pick GPUs with env CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (check the numbering first).
+gpu = "amd"
+# Host directory with the GGUF files, mounted read-only at /models.
+models_dir = "~/models"
+# Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
+# image = "openjail/llm:rocm"
+# Inference port, published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
+# address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
+# the gate has no API keys yet.
+port = 11435
+bind = ["127.0.0.1", "docker0"]
+# Control port (/gate/*), published on 127.0.0.1 only.
+control_port = 11436
+# "host": /gate/* only on the control port (default).
+# "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (e.g. a GPU job in a jail).
+control = "host"
+# Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+
+# Same keys as a project's [limits] (memory, memory_swap, cpus, pids); unset keys default to 3/4 of
+# the host's RAM and CPUs and 4096 processes, "none" removes a limit.
+[limits]
+# memory = "24g"
+
+[gate]
+# State when the container starts: running, or paused (nothing loads until a resume).
+default_state = "running"
+# Pause lease (seconds) for POST /gate/pause without ?ttl=; 0 = such pauses never expire.
+default_ttl = 3600
+# Unload the model after this many seconds without inference; 0 = never.
+idle_unload = 0
+# Seconds allowed for a model load (a 29 GB GGUF from a cold page cache takes a while).
+load_timeout = 900
+# Seconds a pause+unload waits for running requests before answering 409 "busy".
+drain_timeout = 120
+# Seconds between SIGTERM and SIGKILL when stopping llama-server.
+stop_timeout = 30
+# Log a gap of this many seconds without upstream bytes mid-response (0 = off).
+stall_log = 30
+# After a failed load, requests get 503 for this long instead of starting it again.
+failure_backoff = 30
+# Endpoints beyond the default inference allowlist, as "METHOD /path".
+# extra_paths = ["POST /tokenize"]
+
+[server]
+# Arguments for every model. --model, --host, --port, --alias and --no-webui are set by the gate;
+# the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
+args = ["--flash-attn", "on", "--jinja"]
+
+# One table per model; with several, exactly one has default = true (the model loaded on demand).
+# `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.
+# Keys (all optional except file):
+#   file              GGUF file, relative to models_dir (or an absolute path inside the container, under /models)
+#   ctx               context per slot, in tokens (llama-server gets --ctx-size ctx x parallel)
+#   parallel          slots (concurrent requests); unset, llama-server makes 4 slots sharing one pool
+#   shared_kv         true: the slots share one pool of ctx x parallel tokens, one slot may use it all
+#   kv                KV cache type: f16 (llama.cpp's default), q8_0, q4_0, bf16, ...
+#   split             how the weights spread over GPUs: layer, row, tensor, none
+#   tensor_split      shares per GPU, e.g. [1, 1]. With split = "tensor", keep them equal: attention and its KV cache
+#                     are split in whole KV heads, so an uneven ratio moves whole heads (llm/README.md)
+#   gpu_layers        "all" or a number
+#   mtp               true: speculative decoding with the model's own MTP block (GGUFs that keep it)
+#   template          chat template file, relative to models_dir
+#   mmproj            vision projector file, relative to models_dir; image_min_tokens: minimum tokens per image
+#   fit               true: llama.cpp's auto-fit (default off: what is set here is what loads, or the load fails)
+#   env               environment for llama-server, e.g. { HIP_VISIBLE_DEVICES = "1,0" }
+#   extends           another model's name: start from its keys (default is not inherited; args replaces)
+#   args              any other llama-server flags (not those a key above sets: one source per setting)
+[models.qwen38]
+file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
+default = true
+ctx = 262144
+parallel = 1
+kv = "q8_0"
+split = "layer"
+gpu_layers = "all"
+template = "qwen3.8-froggeric.jinja"
+
+# Measured best on 2x RX 7900 XTX (llm/BENCHMARKS.md): tensor split + MTP + q8_0 KV at 262K with vision fits with
+# 2.5-3 GB free per card; ~57 tok/s generation (layer split: ~22), 28-29 tok/s at 214K tokens of context. The projector
+# goes to the first device: HIP_VISIBLE_DEVICES = "1,0" puts it on GPU1 (GPU0 drives the display). To use it, move
+# default = true here.
+# [models.qwen38-fast]
+# extends = "qwen38"
+# split = "tensor"
+# tensor_split = [1, 1]
+# mtp = true
+# mmproj = "mmproj-Qwen3.8-27B-Uncensored-F16.gguf"
+# image_min_tokens = 1024
+# env = { HIP_VISIBLE_DEVICES = "1,0" }
