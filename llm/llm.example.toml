@@ -33,6 +33,10 @@ control = "host"
 
 # Same keys as a project's [limits] (memory, memory_swap, cpus, pids); unset keys default to 3/4 of
 # the host's RAM and CPUs and 4096 processes, "none" removes a limit.
+# llama-server's host memory counts against `memory`: the prompt cache (--cache-ram in a model's args, MiB), the
+# vision projector, its buffers, and the model file's page cache (reclaimable). A prompt cache close to the limit gets
+# llama-server killed by the out-of-memory killer when it saves a slot (e.g. a subagent returning to its parent);
+# `openjail llm status` shows the peak, the limit and the kills.
 [limits]
 # memory = "24g"
 

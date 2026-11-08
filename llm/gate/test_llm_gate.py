@@ -908,5 +908,50 @@ class ModelsMetaTests(GateCase):
         self.assertEqual((await r.json())["meta"]["source"], "config")
 
 
+
+class CgroupMemoryTests(unittest.TestCase):
+    """Out-of-memory kills of llama-server, read from the container's cgroup (v2 and v1 file layouts)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir))
+        self.old = llm_gate.CGROUP
+        llm_gate.CGROUP = self.dir
+        self.addCleanup(lambda: setattr(llm_gate, "CGROUP", self.old))
+
+    def v2(self, kills, limit="23622320128", peak="23622787072"):
+        (self.dir / "memory.events").write_text(f"low 0\nhigh 0\nmax 358\noom 0\noom_kill {kills}\noom_group_kill 0\n")
+        (self.dir / "memory.max").write_text(limit + "\n")
+        (self.dir / "memory.peak").write_text(peak + "\n")
+
+    def test_reads_v2(self):
+        self.v2(21)
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": 23622320128, "peak": 23622787072, "oom_kill": 21})
+
+    def test_unlimited_and_missing(self):
+        self.v2(0, limit="max")
+        self.assertIsNone(llm_gate.cgroup_memory()["max"])
+        for f in self.dir.iterdir():
+            f.unlink()
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": None, "peak": None, "oom_kill": None})
+
+    def test_reads_v1(self):
+        (self.dir / "memory").mkdir()
+        (self.dir / "memory/memory.oom_control").write_text("oom_kill_disable 0\nunder_oom 0\noom_kill 3\n")
+        (self.dir / "memory/memory.limit_in_bytes").write_text("8589934592\n")
+        (self.dir / "memory/memory.max_usage_in_bytes").write_text("8589000000\n")
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": 8589934592, "peak": 8589000000, "oom_kill": 3})
+
+    def test_message_only_for_a_new_kill_by_sigkill(self):
+        self.v2(21)
+        msg = llm_gate.oom_message(-9, 20)
+        self.assertIn("out-of-memory killer", msg)
+        self.assertIn("22.0 GiB", msg)
+        self.assertIn("--cache-ram", msg)
+        self.assertIsNone(llm_gate.oom_message(-9, 21))   # no new kill: another SIGKILL
+        self.assertIsNone(llm_gate.oom_message(1, 20))    # not SIGKILL
+        self.assertIsNotNone(llm_gate.oom_message(-9, None))  # no baseline: a kill counted is enough
+
+
 if __name__ == "__main__":
     unittest.main()
