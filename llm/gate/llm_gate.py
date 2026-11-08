@@ -111,6 +111,48 @@ API_VERSION = 2
 # What the openjail script can expect from this gate (config keys, endpoints): bumped with each such change and
 # stamped on the image (label openjail.llm.gate); `openjail llm up` refuses an image older than it needs.
 GATE_VERSION = 3
+
+# The container's own cgroup (cgroup namespace): memory limit, peak and out-of-memory kills.
+CGROUP = Path(os.environ.get("OPENJAIL_LLM_CGROUP", "/sys/fs/cgroup"))
+
+
+def cgroup_memory(root: Path = None) -> dict:
+    """{"max": bytes or None, "peak": bytes or None, "oom_kill": count or None} from cgroup v2, else v1."""
+    root = root or CGROUP
+
+    def read(*names):
+        for n in names:
+            try:
+                return (root / n).read_text().strip()
+            except OSError:
+                continue
+        return None
+
+    def num(v):
+        return int(v) if v and v.isdigit() and int(v) < 1 << 62 else None
+    out = {"max": num(read("memory.max", "memory/memory.limit_in_bytes")),
+           "peak": num(read("memory.peak", "memory/memory.max_usage_in_bytes")), "oom_kill": None}
+    ev = read("memory.events", "memory/memory.oom_control") or ""
+    m = re.search(r"^oom_kill (\d+)", ev, re.M)
+    if m:
+        out["oom_kill"] = int(m[1])
+    return out
+
+
+def gib(n) -> str:
+    return f"{n / 2**30:.1f} GiB" if n is not None else "unknown"
+
+
+def oom_message(code, before) -> Optional[str]:
+    """When llama-server died of SIGKILL and the cgroup counted a new out-of-memory kill: say so, with the numbers."""
+    if code != -9:
+        return None
+    now = cgroup_memory()
+    if now["oom_kill"] is None or (before is not None and now["oom_kill"] <= before):
+        return None
+    return (f"llama-server was killed by the out-of-memory killer: the container's memory limit is {gib(now['max'])} "
+            f"(peak {gib(now['peak'])}, {now['oom_kill']} kill(s) since the container started). Lower --cache-ram (or "
+            "ctx/parallel) in the model's args, or raise [limits] memory in llm.toml if the host has the RAM")
 MAX_TOKEN_LENGTH = 256
 
 log = logging.getLogger("openjail-llm")
@@ -921,6 +963,7 @@ class Backend:
                 self._failed(e.message)
                 raise
             self._out.clear()
+            self._oom_before = cgroup_memory()["oom_kill"]
             try:
                 # output through the gate (to the container log, line by line), so that the last error lines can be
                 # quoted in last_error
@@ -959,7 +1002,8 @@ class Backend:
         while True:
             if proc.returncode is not None:
                 raise BackendError(502, "backend_exited",
-                                   f"llama-server exited during load with code {proc.returncode}"
+                                   oom_message(proc.returncode, getattr(self, "_oom_before", None))
+                                   or f"llama-server exited during load with code {proc.returncode}"
                                    + await self._error_tail())
             try:
                 async with self.session.get(self.url + "/health") as r:
@@ -994,7 +1038,8 @@ class Backend:
         code = await proc.wait()
         if proc is not self.proc or self._expected_exit:
             return
-        msg = f"llama-server exited unexpectedly with code {code}" + await self._error_tail()
+        msg = oom_message(code, getattr(self, "_oom_before", None)) or (
+            f"llama-server exited unexpectedly with code {code}" + await self._error_tail())
         log.error("%s (model %s)", msg, self.model)
         self._failed(msg)
         self.event("crashed", model=self.model, detail=msg)

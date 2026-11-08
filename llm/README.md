@@ -107,6 +107,17 @@ sizes is `/opt/openjail-llm/trim-manifest.txt` in the image. A missing kernel fi
 it: compare the trimmed and the full image with `llama-bench` across prompt and batch sizes (same results, same speed)
 before using it. Tested here on a fake ROCm tree only.
 
+## Memory
+
+The container's memory limit (`[limits] memory`, default 3/4 of the host's RAM) covers llama-server's host memory:
+the prompt cache (`--cache-ram`, in MiB, in a model's `args`), the vision projector, its buffers, and the model file's
+page cache (which the kernel can drop). When the prompt cache is sized close to the limit, saving one more slot (e.g.
+an opencode subagent handing back to its parent: the slot is picked by LRU and the previous state is cached) pushes
+the container over and the kernel kills llama-server (exit code -9). The gate then says so ("killed by the
+out-of-memory killer", with the limit and the peak), and `openjail llm status` shows `memory: peak ... of limit ...;
+N out-of-memory kill(s)`. Seen on a 32 GB host: limit 22 GiB, `--cache-ram 20480` -> 21 kills; size the cache well
+below the limit (e.g. 8192 there).
+
 ## Offline (air-gapped) hosts
 
 `openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`

@@ -3009,6 +3009,13 @@ def cmd_llm_status(a):
                 f"{r['cache_hit_pct']:.0f}% of prompt tokens cached" if r.get("cache_hit_pct") is not None else None,
                 f"draft {r['draft_accept_pct']:.0f}% accepted" if r.get("draft_accept_pct") is not None else None]
         print(f"          last {r.get('requests')}, medians: " + ", ".join(x for x in bits if x))
+    mem = llm_memory()
+    if mem and (mem["max"] or mem["peak"] or mem["oom_kill"]):
+        def g(n):
+            return f"{n / 2**30:.1f} GiB" if n is not None else "?"
+        print(f"memory:   peak {g(mem['peak'])} of " + (f"limit {g(mem['max'])}" if mem["max"] else "no limit")
+              + (f"; {mem['oom_kill']} out-of-memory kill(s) since the container started: lower --cache-ram "
+                 "(or ctx) in the model's args, or raise [limits] memory" if mem["oom_kill"] else ""))
     print("models:   " + ", ".join(m["id"] + (" (default)" if m.get("default") else "") for m in body.get("models", [])))
     for m in body.get("models", []):
         for w in m.get("warnings") or []:
@@ -3018,6 +3025,30 @@ def cmd_llm_status(a):
     if llm_label("openjail.fp") != llm_fp(raw, c):
         print(f"note:     [container]/[limits] in {path} changed since the container started (or it predates this "
               "version): `openjail llm restart` to apply")
+
+
+def llm_memory():
+    """The LLM container's memory limit, peak and out-of-memory kills, from its own cgroup (v2, else v1). None if
+    unreadable."""
+    sh = ("for f in memory.max memory.peak memory.events memory/memory.limit_in_bytes memory/memory.max_usage_in_bytes "
+          "memory/memory.oom_control; do [ -r /sys/fs/cgroup/$f ] && echo \"== $f\" && cat /sys/fs/cgroup/$f; done")
+    r = subprocess.run([engine(), "exec", LLM_NAME, "sh", "-c", sh], capture_output=True, text=True)
+    if r.returncode not in (0, 1) or "== " not in r.stdout:
+        return None
+    files, cur = {}, None
+    for line in r.stdout.splitlines():
+        if line.startswith("== "):
+            cur = line[3:].split("/")[-1]
+            files[cur] = ""
+        elif cur:
+            files[cur] += line + "\n"
+
+    def num(*names):
+        v = next((files[n].strip() for n in names if n in files), "")
+        return int(v) if v.isdigit() and int(v) < 1 << 62 else None
+    m = re.search(r"^oom_kill (\d+)", files.get("memory.events", "") + files.get("memory.oom_control", ""), re.M)
+    return {"max": num("memory.max", "memory.limit_in_bytes"), "peak": num("memory.peak", "memory.max_usage_in_bytes"),
+            "oom_kill": int(m[1]) if m else None}
 
 
 def cmd_llm_history(a):
@@ -3302,8 +3333,8 @@ def add_llm_parser(s):
     lp.set_defaults(needs_project=False)
     ls = lp.add_subparsers(dest="llm_cmd", required=True, metavar="ACTION")
 
-    def add(name, f, help):
-        sp = ls.add_parser(name, help=help)
+    def add(name, f, help, aliases=()):
+        sp = ls.add_parser(name, help=help, aliases=list(aliases))
         sp.set_defaults(f=f, needs_project=False)
         return sp
 
@@ -3324,7 +3355,7 @@ def add_llm_parser(s):
     add("restart", cmd_llm_restart, "down + up: applies [container]/[limits] changes (models: `reload`)")
     add("status", cmd_llm_status, "gate state, lease, loaded model").add_argument(
         "--json", action="store_true", help="the gate's raw /gate/status")
-    lg = add("logs", cmd_llm_logs, "container log (gate and llama-server)")
+    lg = add("logs", cmd_llm_logs, "container log (gate and llama-server)", aliases=["log"])
     lg.add_argument("-f", "--follow", action="store_true")
     lg.add_argument("-n", "--lines", type=int, default=100)
     pp = add("pause", cmd_llm_pause, "pause inference (lease); --unload also frees the GPUs")
