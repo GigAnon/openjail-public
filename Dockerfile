@@ -1,10 +1,17 @@
 FROM debian:13-slim
 
+# xvfb/xauth: a virtual X display (xvfb-run). The lib* list: what an Electron app needs (Electron 44's ldd, plus
+# electron-builder's default .deb dependencies), e.g. draw.io desktop run with `xvfb-run -a <app> --no-sandbox
+# --disable-gpu`; fonts-liberation so rendered text has glyphs.
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash ca-certificates curl git less procps ripgrep fd-find jq unzip zip \
         python3 python3-pip python3-venv python-is-python3 file nano \
         xvfb xauth \
+        libglib2.0-0t64 libgtk-3-0t64 libnss3 libnspr4 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+        libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxkbcommon0 libgbm1 libnotify4 libsecret-1-0 libxss1 libxtst6 xdg-utils fonts-liberation \
     && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 
