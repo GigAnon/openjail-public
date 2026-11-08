@@ -314,6 +314,7 @@ def phash(p):
 TEMPLATE = """# openjail project config. This directory is never mounted into the container.
 # gpu = "amd"
 # engine = "podman"                   # docker or podman; default: rootless Podman if it works, else Docker
+# path = ["/tools/bin"]               # folders put in front of the image's PATH (e.g. a [[mounts]] destination)
 # config_dir = "~/.config/opencode"   # opencode config root; default: this jail's opencode/ folder if it exists
 #                                     # (next to config/ and workspace/), else ~/.config/opencode
 # web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
@@ -577,6 +578,36 @@ def env_args(items):
     return r
 
 
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def image_path(img):
+    """The PATH an image sets (Config.Env), else Debian's default."""
+    if DRY:
+        return DEFAULT_PATH
+    r = subprocess.run([engine(), "image", "inspect", "-f", "{{json .Config.Env}}", img], capture_output=True, text=True)
+    try:
+        env = json.loads(r.stdout) or []
+    except ValueError:
+        env = []
+    return next((e.split("=", 1)[1] for e in env if e.startswith("PATH=")), DEFAULT_PATH)
+
+
+def path_env(img, extra_env):
+    """`path = [...]` in openjail.toml: folders put in front of the image's PATH (inside the container, e.g. where a
+    [[mounts]] entry lands). [], when the toml has no `path`."""
+    dirs = PRJ.cfg.get("path")
+    if dirs is None:
+        return []
+    if isinstance(dirs, str):
+        dirs = [dirs]
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and d.startswith("/") for d in dirs):
+        sys.exit('path in openjail.toml: a list of absolute folders inside the container, e.g. path = ["/tools/bin"]')
+    if any(e.split("=", 1)[0] == "PATH" for e in extra_env):
+        sys.exit("openjail.toml sets both `path` and PATH in [env] (or -e PATH): keep one")
+    return ["-e", "PATH=" + ":".join([*dirs, image_path(img)])]
+
+
 def project_image(a):
     """The project's own image from config/Dockerfile, without building it: (tag, built), (None, False) when the base
     image is missing (the tag depends on it), None without a Dockerfile. The tag changes with the base image and with
@@ -790,7 +821,8 @@ def run_args(a, role, detach=False):
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home}:{HOME}", "-v", f"{tmp}:/tmp"]
     r += mounts
-    r += env_args([*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env])
+    env = [*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env]
+    r += path_env(a.image, env) + env_args(env)
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
@@ -1972,6 +2004,8 @@ def cmd_info(a):
                       "identity": [str(pw), str(gr)], "extra": extra,
                       "gpu": (a.gpu or PRJ.cfg.get("gpu")) or None}
     info["env"] = sorted({*PRJ.cfg.get("env", {}), *(e.split("=", 1)[0] for e in a.env)} - RESERVED_ENV)
+    p = PRJ.cfg.get("path")
+    info["path"] = [p] if isinstance(p, str) else p
     try:
         lim = limit_args()
         info["limits"] = {k.lstrip("-"): v for k, v in zip(lim[::2], lim[1::2])}
@@ -2043,6 +2077,8 @@ def info_text(i, a):
     if m["gpu"]:
         print(f"gpu        {m['gpu']}: /dev/kfd, /dev/dri")
     print(f"env        {', '.join(i['env']) or 'none'} (names only)")
+    if i.get("path"):
+        print(f"path       {':'.join(i['path'])} in front of the image's PATH")
     lim = i["limits"]
     if "error" in lim:
         print(f"limits     {lim['error']}")

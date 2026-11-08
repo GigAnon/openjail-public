@@ -291,6 +291,7 @@ toml, else the jail's `opencode/` folder if it exists, else `~/.config/opencode`
 ```toml
 gpu = "amd"
 engine = "podman"                      # docker or podman (default: rootless Podman if it works, else Docker)
+path = ["/tools/bin"]                  # folders put in front of the image's PATH (inside the container)
 web_password = "choose-one"            # `openjail web`: fixed login instead of one-time links (the agent can read it)
 config_dir = "~/.config/opencode"      # opencode config root (default: ./opencode/ if present, else this); relative = under config/
 [env]                                  # plain environment variables for the container
@@ -310,6 +311,10 @@ pids = 4096                            # processes and threads; default 4096
 src = "~/models"
 dst = "/models"                        # read-only unless rw = true
 ```
+
+`path` extends the container's PATH for everything in it (opencode, its shells, `openjail bash`, `exec`) without
+repeating the image's own folders: openjail reads the image's PATH and puts these in front. Point it at where a
+`[[mounts]]` entry lands. Setting PATH in `[env]` instead replaces it whole; openjail refuses both at once.
 
 `"none"` removes a limit. The defaults are computed on each start from the host running the container, so a jail dir
 moved to another machine adapts; `openjail init` writes them, commented, for the host it runs on. Rootless Docker
