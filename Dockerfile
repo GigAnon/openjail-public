@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash ca-certificates curl git less procps ripgrep fd-find jq unzip zip \
         python3 python3-pip python3-venv python-is-python3 file nano \
+        xvfb xauth \
     && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 

@@ -245,6 +245,9 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
 - Project mounted at `/workspace`, run as the host uid:gid (image is user-agnostic). With rootless Docker (detected
   from `docker info`; `OPENJAIL_ROOTLESS=1|0` overrides), the container runs as its uid 0, which the daemon maps to
   you: files it writes are yours on the host. GPU access and `openjail web` are untested in that mode.
+- The image: Debian 13 slim with bash, git, curl, ripgrep, fd, jq, zip/unzip, file, less, nano, Python 3 (pip, venv)
+  and `xvfb-run` (a virtual X display for programs that need one: `xvfb-run -a <program>`); add more per project with
+  `config/Dockerfile`.
 - Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, `--pull never` (a missing image is an error, never
   a download). Network: Docker's default bridge; rootless Podman: a user-mode network per container. Under Podman also
   `--userns=keep-id` (rootless) and a seccomp profile that blocks new namespaces, like Docker's default.
