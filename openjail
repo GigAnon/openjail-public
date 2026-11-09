@@ -500,7 +500,10 @@ def gpu_args(kind):
     return r
 
 
-LIMIT_KEYS = {"memory", "memory_swap", "cpus", "pids"}
+LIMIT_KEYS = {"memory", "memory_swap", "cpus", "pids", "shm"}
+# /dev/shm: the engines' 64 MiB default breaks Chromium/Electron, Python multiprocessing, PyTorch workers and NCCL
+# ("No space left on device", 2026-11-09). A tmpfs: costs nothing until used, then counts against the memory limit.
+SHM_DEFAULT = "1g"
 
 
 def host_cpus():
@@ -517,7 +520,7 @@ def host_limits():
         mem = f"{max(1, kib * 3 // 4 >> 20)}g"
     except (OSError, TypeError, ValueError):
         mem = None
-    return {"memory": mem, "memory_swap": mem, "cpus": max(1, host_cpus() * 3 // 4), "pids": 4096}
+    return {"memory": mem, "memory_swap": mem, "cpus": max(1, host_cpus() * 3 // 4), "pids": 4096, "shm": SHM_DEFAULT}
 
 
 def size_bytes(s):
@@ -527,7 +530,7 @@ def size_bytes(s):
 
 
 def limit_args(cfg=None, where="openjail.toml"):
-    """--memory, --memory-swap, --cpus, --pids-limit from [limits] (the project's, unless cfg is given); missing keys
+    """--memory, --memory-swap, --cpus, --pids-limit, --shm-size from [limits] (the project's, unless cfg is given); missing keys
     get host_limits(), "none" drops one."""
     cfg = PRJ.cfg.get("limits", {}) if cfg is None else cfg
     if not isinstance(cfg, dict) or set(cfg) - LIMIT_KEYS:
@@ -565,6 +568,10 @@ def limit_args(cfg=None, where="openjail.toml"):
         if not str(v["pids"]).isdigit() or int(v["pids"]) < 1:
             sys.exit(f"[limits] pids = {v['pids']!r}: a whole number above 0, or \"none\"")
         r += ["--pids-limit", str(int(v["pids"]))]
+    if v["shm"] is not None:  # "none": the engine's default (64 MiB)
+        if not (isinstance(v["shm"], str) and size_bytes(v["shm"])):
+            sys.exit(f'[limits] shm = {v["shm"]!r}: a size with a unit, e.g. "2g", or "none"')
+        r += ["--shm-size", v["shm"].strip()]
     return r
 
 
@@ -1817,6 +1824,10 @@ def audit_container(au, a, name, temp, info):
     else:
         au.say("+pids", "PASS" if pl > 0 else "FAIL", f"process limit {pl}" if pl > 0 else "no process limit (CIS 5.28)",
                "" if pl > 0 else '[limits] pids in openjail.toml (default 4096)')
+    shm = hc.get("ShmSize") or 0
+    au.say("+shm", "INFO", f"/dev/shm {human(shm)}" + (" (engine default: Chromium, multiprocessing, NCCL may fail)"
+                                                        if shm and shm <= 64 << 20 else ""),
+           "" if shm > 64 << 20 else f'[limits] shm in openjail.toml (default {SHM_DEFAULT})')
     ro = bool(hc.get("ReadonlyRootfs"))
     au.say("R12", "PASS" if ro else "FAIL", "read-only root filesystem" if ro else "writable root filesystem")
     au.say("R12-", "N/A", "root filesystem read-only")
@@ -2094,7 +2105,8 @@ def info_text(i, a):
         mem, sw = lim.get("memory"), lim.get("memory-swap")
         parts = ([f"memory {mem}" + (" (no swap)" if sw == mem else f", RAM + swap {sw}" if sw else "")] if mem else ["memory: no limit"])
         parts += [f"cpus {lim['cpus']}" if "cpus" in lim else "cpus: no limit",
-                  f"pids {lim['pids-limit']}" if "pids-limit" in lim else "pids: no limit"]
+                  f"pids {lim['pids-limit']}" if "pids-limit" in lim else "pids: no limit",
+                  f"/dev/shm {lim['shm-size']}" if "shm-size" in lim else "/dev/shm: engine default (64m)"]
         print("limits     " + ", ".join(parts) + ("   (defaults from this host)" if not PRJ.cfg.get("limits") else ""))
     print(f"security   {', '.join(i['security'])}")
 
@@ -2906,9 +2918,6 @@ def llm_run_args(path, c):
             "--label", "openjail=1", "--label", "openjail.role=llm", "--label", "openjail.tool=llm",
             "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}", "--label", "openjail.llm.conf=dir",
             "--user", f"{ids[0]}:{ids[1]}", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
-            # NCCL (CUDA tensor split) moves data through /dev/shm when the GPUs have no peer-to-peer path: the
-            # 64 MiB default fails with "unhandled system error" (2026-11-09). Counted against [limits] memory when used.
-            "--shm-size", "1g",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *userns_args(), *seccomp_args(),
             *log_args(), *limits, *gpu, *ports,
             "-v", f"{c['models_dir']}:/models:ro", "-v", f"{conf_dir}:/etc/openjail-llm/conf:ro",

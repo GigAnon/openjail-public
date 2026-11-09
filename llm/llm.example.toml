@@ -31,8 +31,9 @@ control = "host"
 # Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
 # env = { HIP_VISIBLE_DEVICES = "0,1" }
 
-# Same keys as a project's [limits] (memory, memory_swap, cpus, pids); unset keys default to 3/4 of
-# the host's RAM and CPUs and 4096 processes, "none" removes a limit.
+# Same keys as a project's [limits] (memory, memory_swap, cpus, pids, shm); unset keys default to 3/4 of
+# the host's RAM and CPUs, 4096 processes and a 1 GiB /dev/shm (NCCL needs it for CUDA tensor split), "none" removes
+# a limit (shm: back to the engine's 64 MiB).
 # llama-server's host memory counts against `memory`: the prompt cache (--cache-ram in a model's args, MiB), the
 # vision projector, its buffers, and the model file's page cache (reclaimable). A prompt cache close to the limit gets
 # llama-server killed by the out-of-memory killer when it saves a slot (e.g. a subagent returning to its parent);

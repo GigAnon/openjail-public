@@ -254,7 +254,8 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
 - Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, `--pull never` (a missing image is an error, never
   a download). Network: Docker's default bridge; rootless Podman: a user-mode network per container. Under Podman also
   `--userns=keep-id` (rootless) and a seccomp profile that blocks new namespaces, like Docker's default.
-- Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default.
+- Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default. `/dev/shm` is 1 GiB
+  (the engines' 64 MiB breaks Chromium/Electron, Python multiprocessing, PyTorch workers, NCCL).
 - Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
   else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
   `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
@@ -310,6 +311,7 @@ memory = "24g"                         # default: 3/4 of the host's RAM
 memory_swap = "24g"                    # RAM + swap; default: same as memory (no swap); "-1" = unlimited swap
 cpus = 12                              # default: 3/4 of the host's CPUs (more than the host has is lowered to it)
 pids = 4096                            # processes and threads; default 4096
+shm = "1g"                             # /dev/shm size (counts against memory once used); default 1g, "none" = 64m
 [[mounts]]
 src = "~/models"
 dst = "/models"                        # read-only unless rw = true
