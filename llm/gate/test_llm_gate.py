@@ -72,14 +72,17 @@ file = "/abs/beta.gguf"
         self.settings = llm_gate.load_settings(cfg, env)
         self.gate = llm_gate.Gate(self.settings)
         await self.gate.startup()
-        data, control = self.gate.apps()
-        self.data = TestClient(TestServer(data, handler_cancellation=True))
+        datas, control = self.gate.apps()
+        self.datas = {n: TestClient(TestServer(d, handler_cancellation=True)) for n, d in datas.items()}
+        self.data = next(iter(self.datas.values()))
         self.control = TestClient(TestServer(control))
-        await self.data.start_server()
+        for d in self.datas.values():
+            await d.start_server()
         await self.control.start_server()
 
     async def asyncTearDown(self):
-        await self.data.close()
+        for d in self.datas.values():
+            await d.close()
         await self.control.close()
         await self.gate.shutdown()
         os.environ.clear()
@@ -143,7 +146,7 @@ class LeaseTests(GateCase):
         body = await self.status()
         self.assertEqual(body["state"], "running")
         self.assertNotIn("holder", body)
-        self.assertEqual(body["api_version"], 2)
+        self.assertEqual(body["api_version"], 3)
         for key in ("upstream", "gate", "apis", "paused_blocks_model_loading", "backend", "inflight"):
             self.assertIn(key, body)
 
@@ -818,6 +821,242 @@ class ReloadTests(GateCase):
         self.write_models(self.models_toml.split("[models.beta]")[0])
         s, body = await self.ctl("POST", "/gate/reload", apply="1")
         self.assertEqual((s, body["model"]), (200, "alpha"))
+
+
+# ============================================================================
+# Instances: several llama-servers behind one gate
+# ============================================================================
+
+INSTANCES_TOML = """
+[models.alpha]
+file = "alpha.gguf"
+env = { HIP_VISIBLE_DEVICES = "9", FAKE_OTHER = "model" }
+
+[models.beta]
+file = "beta.gguf"
+
+[models.gamma]
+file = "gamma.gguf"
+
+[instances.big]
+models = ["alpha", "beta"]
+default = "alpha"
+port = 21435
+env = { HIP_VISIBLE_DEVICES = "0,1" }
+args = ["--cache-ram", "4096"]
+
+[instances.small]
+models = ["beta", "gamma"]
+default = "gamma"
+port = 21437
+env = { HIP_VISIBLE_DEVICES = "2" }
+"""
+
+
+class InstanceConfigTests(unittest.TestCase):
+    def load(self, text, env=None):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "llm.toml"
+            p.write_text(text)
+            return llm_gate.load_settings(p, env or {})
+
+    def test_implicit_default_instance(self):
+        s = self.load('[models.a]\nfile = "a.gguf"\n', {"OPENJAIL_LLM_DATA_PORT": "1234"})
+        self.assertFalse(s.explicit_instances)
+        self.assertEqual(list(s.instances), ["default"])
+        i = s.instances["default"]
+        self.assertEqual((i.models, i.default_model, i.port, i.backend_port), (["a"], "a", 1234, 8000))
+
+    def test_instances(self):
+        s = self.load(INSTANCES_TOML)
+        self.assertTrue(s.explicit_instances)
+        big, small = s.instances["big"], s.instances["small"]
+        self.assertEqual((big.port, big.backend_port, small.port, small.backend_port), (21435, 8000, 21437, 8001))
+        self.assertEqual(s.default_model, "alpha")  # no default = true anywhere: the first instance's
+        # env: model, then instance (instance wins); args: the instance's last
+        self.assertEqual(s.env_for(s.models["alpha"], big), {"HIP_VISIBLE_DEVICES": "0,1", "FAKE_OTHER": "model"})
+        cmd = s.command_for(s.models["alpha"], big)
+        self.assertEqual(cmd[cmd.index("--port") + 1], "8000")
+        self.assertEqual(cmd[-2:], ["--cache-ram", "4096"])
+        cmd = s.command_for(s.models["beta"], small)
+        self.assertEqual(cmd[cmd.index("--port") + 1], "8001")
+        self.assertNotIn("--cache-ram", cmd)
+        self.assertEqual(s.warnings, [])
+
+    def test_resolve(self):
+        s = self.load(INSTANCES_TOML)
+        self.assertEqual([x.name if hasattr(x, "name") else x for x in s.resolve("alpha", None)], ["big", "alpha"])
+        self.assertEqual(s.resolve("gamma", None)[0].name, "small")
+        self.assertEqual(s.resolve(None, "small")[1], "gamma")
+        self.assertEqual(s.resolve("beta", "big")[0].name, "big")
+        for model, inst, msg in (("beta", None, "several instances serve 'beta'"), (None, None, "several instances"),
+                                 ("alpha", "small", "does not serve"), ("x", None, "unknown model"),
+                                 (None, "x", "unknown instance")):
+            with self.assertRaisesRegex(llm_gate.ConfigError, msg):
+                s.resolve(model, inst)
+        with self.assertRaises(llm_gate.AmbiguousInstance):
+            s.resolve("beta", None)
+
+    def test_errors(self):
+        base = '[models.a]\nfile = "a.gguf"\nctx = 4096\n[models.b]\nfile = "b.gguf"\n'
+        for extra, msg in (
+                ('[instances.x]\nmodels = ["z"]\nport = 1\n', "unknown model 'z'"),
+                ('[instances.x]\nmodels = []\nport = 1\n', "models: the"),
+                ('[instances.x]\nmodels = ["a", "b"]\nport = 1\n', "default = "),
+                ('[instances.x]\nmodels = ["a"]\n', "port is required"),
+                ('[instances.x]\nmodels = ["a"]\nport = 5\n[instances.y]\nmodels = ["b"]\nport = 5\n', "already used"),
+                ('[instances.x]\nmodels = ["a"]\nport = 11436\n', "control port"),
+                ('[instances.x]\nmodels = ["a"]\nport = 8000\n', "reserved for llama-server"),
+                ('[instances.x]\nmodels = ["a"]\nport = 1\nargs = ["-c", "8"]\n', "model a sets ctx"),
+                ('[instances.x]\nmodels = ["a"]\nport = 1\nargs = ["--port", "8"]\n', "set by the gate"),
+                ('[instances.x]\nmodels = ["a"]\nport = 1\nenv = { LD_PRELOAD = "x" }\n', "not allowed"),
+                ('[instances.x]\nmodels = ["a"]\nport = 1\ngpu = 1\n', "unknown key"),
+                ('[instances."a b"]\nmodels = ["a"]\nport = 1\n', "instance names")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(llm_gate.ConfigError, msg):
+                self.load(base + extra)
+        # without [instances], several models still need one default
+        with self.assertRaisesRegex(llm_gate.ConfigError, "exactly one needs default"):
+            self.load(base)
+
+    def test_device_warnings(self):
+        s = self.load(INSTANCES_TOML.replace('HIP_VISIBLE_DEVICES = "2"', 'HIP_VISIBLE_DEVICES = "1"'))
+        self.assertEqual(s.warnings, ["instances big, small share HIP_VISIBLE_DEVICES=1: their models must fit in "
+                                      "its VRAM together"])
+        s = self.load(INSTANCES_TOML.replace('env = { HIP_VISIBLE_DEVICES = "2" }\n', ""))
+        self.assertIn("instance small: no device selection", s.warnings[0])
+
+    def test_memory_warning(self):
+        s = self.load(INSTANCES_TOML)
+        self.assertEqual(llm_gate.memory_warnings(s, None), [])
+        self.assertEqual(llm_gate.memory_warnings(s, 64 * 2**30), [])
+        w = llm_gate.memory_warnings(s, 16 * 2**30)  # 4096 + 8192 (llama.cpp's default) MiB
+        self.assertIn("big 4096 MiB, small 8192 MiB", w[0])
+
+
+class InstancesTests(GateCase):
+    fake_env = {"FAKE_LLAMA_ENV": "HIP_VISIBLE_DEVICES,FAKE_OTHER"}
+    models_toml = INSTANCES_TOML
+
+    async def chat_on(self, name, **extra):
+        r = await self.datas[name].post("/v1/chat/completions", json={"model": "x", "messages": [], **extra})
+        return r.status, await r.json()
+
+    def port_of(self, start):
+        argv = start["argv"]
+        return int(argv[argv.index("--port") + 1])
+
+    async def test_each_instance_runs_its_own_server(self):
+        self.assertEqual(set(self.datas), {"big", "small"})
+        self.assertEqual((await self.chat_on("big"))[0], 200)
+        self.assertEqual((await self.chat_on("small"))[0], 200)
+        starts = {e["alias"]: e for e in self.events("start")}
+        self.assertEqual(set(starts), {"alpha", "gamma"})
+        self.assertEqual(starts["alpha"]["env"], {"HIP_VISIBLE_DEVICES": "0,1", "FAKE_OTHER": "model"})
+        self.assertEqual(starts["gamma"]["env"], {"HIP_VISIBLE_DEVICES": "2", "FAKE_OTHER": None})
+        self.assertEqual(self.port_of(starts["gamma"]), self.port_of(starts["alpha"]) + 1)
+        both = {i.name: i.backend.alive() for i in self.gate.instances.values()}
+        self.assertEqual(both, {"big": True, "small": True})
+        r = await self.datas["small"].get("/v1/models")
+        ids = [(m["id"], m["meta"]["default"], m["meta"]["loaded"]) for m in (await r.json())["data"]]
+        self.assertEqual(ids, [("beta", False, False), ("gamma", True, True)])
+
+    async def test_status_v3(self):
+        await self.chat_on("small")
+        st = await self.status()
+        self.assertEqual((st["api_version"], st["state"]), (3, "running"))
+        self.assertNotIn("backend", st)  # several instances: no single-instance fields at the top
+        self.assertEqual(st["instances"]["small"]["backend"]["model"], "gamma")
+        self.assertEqual(st["instances"]["big"]["backend"]["phase"], "stopped")
+        self.assertEqual((st["instances"]["big"]["port"], st["instances"]["big"]["default"]), (21435, "alpha"))
+        self.assertEqual({m["id"]: m["instances"] for m in st["models"]},
+                         {"alpha": ["big"], "beta": ["big", "small"], "gamma": ["small"]})
+        self.assertEqual(st["instances"]["small"]["requests"]["total"], 1)
+        self.assertEqual(st["instances"]["big"]["requests"]["total"], 0)
+
+    async def test_pause_without_instance_pauses_all(self):
+        s, body = await self.pause(token="img", ttl="60")
+        self.assertEqual((s, body["owned"], body["state"], body["previous"]), (200, True, "paused", "running"))
+        self.assertEqual(set(body["instances"]), {"big", "small"})
+        self.assertEqual((await self.chat_on("big"))[0], 423)
+        self.assertEqual((await self.chat_on("small"))[0], 423)
+        st = await self.status()
+        self.assertEqual((st["state"], st["holder"]), ("paused", "img"))
+        s, body = await self.resume(token="img")
+        self.assertEqual((s, body["previous"]), (200, "paused"))
+        self.assertEqual((await self.chat_on("small"))[0], 200)
+
+    async def test_pause_one_instance(self):
+        s, body = await self.pause(token="img", instance="small")
+        self.assertEqual((s, body["owned"], list(body["instances"])), (200, True, ["small"]))
+        self.assertEqual((await self.chat_on("big"))[0], 200)
+        self.assertEqual((await self.chat_on("small"))[0], 423)
+        st = await self.status()
+        self.assertEqual((st["state"], st["instances"]["small"]["holder"]), ("mixed", "img"))
+        self.assertNotIn("holder", st)
+        # pausing everything by someone else: nothing changes (small is held by img)
+        s, body = await self.pause(token="other")
+        self.assertEqual((s, body["owned"], body["holder"]), (200, False, "img"))
+        self.assertEqual((await self.chat_on("big"))[0], 200)
+        # resume of everything by another token: refused as a whole
+        s, body = await self.resume(token="other")
+        self.assertEqual((s, body["error"], body["instance"]), (409, "gate_held_by_other", "small"))
+        s, _ = await self.resume(token="img", instance="small")
+        self.assertEqual((await self.status())["state"], "running")
+
+    async def test_pause_unload_all(self):
+        await self.chat_on("big")
+        await self.chat_on("small")
+        s, body = await self.pause(token="bench", unload="1")
+        self.assertEqual((s, body["unloaded"], sorted(body["unloaded_models"])), (200, True, ["alpha", "gamma"]))
+        self.assertTrue(all(not i.backend.alive() for i in self.gate.instances.values()))
+        # resume-and-load without instance=: resumes every instance, loads on the one serving the model
+        s, body = await self.ctl("POST", "/gate/resume-and-load", {"model": "alpha"}, token="bench")
+        self.assertEqual((s, body["instance"], body["model"], body["previous"]), (200, "big", "alpha", "paused"))
+        self.assertEqual((await self.status())["state"], "running")
+
+    async def test_load_needs_instance_for_shared_model(self):
+        s, body = await self.ctl("POST", "/gate/load", {"model": "beta"})
+        self.assertEqual((s, body["error"]), (400, "instance_required"))
+        self.assertIn("big, small", body["message"])
+        s, body = await self.ctl("POST", "/gate/load", {"model": "beta"}, instance="small")
+        self.assertEqual((s, body["instance"], body["model"]), (200, "small", "beta"))
+        s, body = await self.ctl("POST", "/gate/load", {"model": "alpha"}, instance="small")
+        self.assertEqual(s, 400)
+        self.assertIn("does not serve", body["error"])
+        s, body = await self.ctl("POST", "/gate/load", instance="big")
+        self.assertEqual((s, body["model"]), (200, "alpha"))
+        s, body = await self.ctl("POST", "/gate/unload", instance="nope")
+        self.assertEqual(s, 400)
+
+    async def test_unload_one_or_all(self):
+        await self.chat_on("big")
+        await self.chat_on("small")
+        s, body = await self.ctl("POST", "/gate/unload", instance="small")
+        self.assertEqual((s, body["unloaded_models"]), (200, ["gamma"]))
+        self.assertTrue(self.gate.instances["big"].backend.alive())
+        s, body = await self.ctl("POST", "/gate/unload")
+        self.assertEqual((s, body["unloaded_models"]), (200, ["alpha"]))
+
+    async def test_reload(self):
+        await self.chat_on("small")
+        self.write_models(self.models_toml.replace('HIP_VISIBLE_DEVICES = "2"', 'HIP_VISIBLE_DEVICES = "3"'))
+        st = await self.status()
+        self.assertTrue(st["instances"]["small"]["backend"]["config_changed"])
+        self.assertFalse(st["instances"]["big"]["backend"]["config_changed"])
+        s, body = await self.ctl("POST", "/gate/reload", apply="1")
+        self.assertEqual((s, body["instances"]["small"]["restarted"], body["instances"]["big"]["restarted"]),
+                         (200, True, False))
+        self.assertEqual(self.events("start")[-1]["env"]["HIP_VISIBLE_DEVICES"], "3")
+        # the layout (instances, ports) only changes with a restart of the container
+        self.write_models(self.models_toml.replace("port = 21437", "port = 21439"))
+        s, body = await self.ctl("POST", "/gate/reload")
+        self.assertEqual((s, body["error"]), (400, "config_error"))
+        self.assertIn("openjail llm restart", body["message"])
+
+    async def test_healthz(self):
+        r = await self.control.get("/healthz")
+        body = await r.json()
+        self.assertEqual((body["state"], body["phases"]), ("running", {"big": "stopped", "small": "stopped"}))
 
 
 # ============================================================================
