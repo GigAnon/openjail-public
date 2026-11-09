@@ -63,7 +63,12 @@ failure_backoff = 30
 [server]
 # Arguments for every model. --model, --host, --port, --alias and --no-webui are set by the gate;
 # the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
-args = ["--flash-attn", "on", "--jinja"]
+# --cache-ram: host RAM for llama-server's prompt cache, in MiB (llama.cpp's default 8192; -1 unlimited, 0 off). It
+# keeps earlier prompts' state, so a session coming back to its slot (opencode: subagent -> parent) is not processed
+# again. It counts against [limits] memory: close to the limit, llama-server gets OOM-killed when it saves a slot.
+# With [instances], each one has its own cache: they add up. A 100K-token Qwen3.8-27B state with q8_0 KV is ~6 GB.
+# host: (`openjail llm init` writes this host's RAM and the value it suggests here)
+args = ["--flash-attn", "on", "--jinja", "--cache-ram", "8192"]
 
 # One table per model; with several (and no [instances]), exactly one has default = true (the model loaded on demand).
 # `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.

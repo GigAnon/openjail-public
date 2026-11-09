@@ -2703,10 +2703,42 @@ def cmd_llm_init(a):
         sys.exit(f"template not found: {src} (llm/ must sit next to the openjail script)")
     if DRY:
         return print(f"would write {path}")
+    text, note = llm_init_host(src.read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(src, path)
+    path.write_text(text)
     path.chmod(0o600)
+    if note:
+        print(note)
     print(f"wrote {path}: set gpu, models_dir and [models.*], then `openjail llm build` and `openjail llm up`")
+
+
+def llm_cache_ram(limit_bytes):
+    """A --cache-ram (MiB) for a container memory limit: half of what is left after 8 GiB for llama-server's own host
+    memory (projector, buffers, pinned transfer buffers), in whole GiB, between 2 and 64 GiB (beyond that, a cache
+    holds more sessions than a host serves at once)."""
+    left = limit_bytes - (8 << 30)
+    return max(2048, min(65536, (left // 2 >> 30) << 10))
+
+
+def llm_init_host(template):
+    """The template with this host's --cache-ram suggestion (value and the `# host:` comment), or unchanged."""
+    lim = size_bytes(host_limits()["memory"] or "")
+    try:
+        ram = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1]) << 10
+    except (OSError, TypeError, ValueError):
+        ram = None
+    if not lim or not ram or '"--cache-ram", "8192"' not in template:
+        return template, None
+    mib = llm_cache_ram(lim)
+    import textwrap
+    note = "\n".join(textwrap.wrap(
+        f"host: {ram / 2**30:.0f} GiB of RAM, container limit {lim >> 30} GiB by default ([limits] memory): --cache-ram "
+        f"{mib} = half of what the limit leaves after 8 GiB for llama-server itself, kept within 2-64 GiB (written by "
+        f"`openjail llm init` on {time.strftime('%Y-%m-%d')}). To go higher, raise [limits] memory first.",
+        width=118, initial_indent="# ", subsequent_indent="# "))
+    text = re.sub(r"^# host: .*$", lambda _m: note, template, count=1, flags=re.M)
+    text = text.replace('"--cache-ram", "8192"', f'"--cache-ram", "{mib}"', 1)
+    return text, f"--cache-ram {mib} MiB for this host ({ram / 2**30:.0f} GiB of RAM, container limit {lim >> 30} GiB)"
 
 
 def cmd_llm_build(a):
