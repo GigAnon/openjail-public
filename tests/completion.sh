@@ -10,7 +10,7 @@ python3 -c "import argcomplete" 2>/dev/null || { echo "SKIP  argcomplete not ins
 pass=0 fail=0
 tmp=$(mktemp -d) && mkdir -p "$tmp/projA" "$tmp/projB" && touch "$tmp/images.tar.gz"
 trap 'rm -rf "$tmp"' EXIT
-printf '[models.qwen38]\nfile = "a.gguf"\n[models.small]\nfile = "b.gguf"\n' > "$tmp/llm.toml"
+printf '[models.qwen38]\nfile = "a.gguf"\n[models.small]\nfile = "b.gguf"\n[instances.big]\nmodels = ["qwen38"]\nport = 1\n[instances.small]\nmodels = ["small"]\nport = 2\n' > "$tmp/llm.toml"
 
 # what openjail offers for a command line (completing its last word)
 comp() {
@@ -38,6 +38,7 @@ t "openjail info --s" "--sizes"
 t "openjail import $tmp/ima" "$tmp/images.tar.gz"
 t "openjail llm load " "default qwen38 small"            # model names from llm.toml
 t "openjail llm bench q" "qwen38"
+t "openjail llm load --instance " "big small"   # instance names from llm.toml
 t "openjail " "*"
 names=$("$oj" list 2>/dev/null | awk 'NR > 1 {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')
 if [ -n "$names" ]; then t "openjail stop " "$names"; else echo "SKIP  container names (no openjail container running)"; fi

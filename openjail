@@ -1516,15 +1516,20 @@ def doctor_llm(d):
             d.say("FAIL", "llm gpu amd runtime", rt.split(": the GPU")[0], rt.split(". ", 1)[1])
     if not llm_running():
         return d.say("INFO", "llm container", f"{LLM_NAME} is not running (`openjail llm up`)")
+    if llm_label("openjail.fp") != llm_fp(_raw, c):
+        d.say("WARN", "llm container", f"[container]/[limits]/instance ports in {path} changed since it started: "
+              "the checks below test the new settings", "openjail llm restart")
     p = llm_probe(c)
     if not p["inside"][0]:
         return d.say("FAIL", "llm gate", f"no answer even inside the container ({p['inside'][1]})", "openjail llm logs")
     for path_name, (ok, detail) in p.items():
         if path_name == "inside":
             continue
+        base, _, inst = path_name.partition(" [")
+        port = c["instances"][inst[:-1]][0] if inst else c["port"]
         where = {"host": f"control port 127.0.0.1:{c['control_port']}",
-                 "host inference": f"inference port 127.0.0.1:{c['port']}",
-                 "jails": f"host.docker.internal:{c['port']} ({gateway_ip()}) from a container"}[path_name]
+                 "host inference": f"inference port 127.0.0.1:{port}",
+                 "jails": f"host.docker.internal:{port} ({gateway_ip()}) from a container"}[base]
         d.say("PASS" if ok else "FAIL", f"llm from {path_name}", f"{where}: {'reachable' if ok else detail}",
               "" if ok else FIREWALL_HINT)
     devices = llm_devices()
@@ -1537,10 +1542,13 @@ def doctor_llm(d):
         d.say("INFO", "llm devices", "; ".join(devices) if devices else "none (gpu = \"none\": CPU)")
     if p["host"][0]:
         status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
-        b = body.get("backend", {})
-        d.say("INFO", "llm gate", f"{body.get('state')}; backend {b.get('phase')}"
-              + (f" {b.get('model')}" if b.get("model") else "")
-              + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+        for name, i in (body.get("instances") or {"": body}).items():
+            b = i.get("backend", {})
+            d.say("INFO", "llm gate" + (f" [{name}]" if c["explicit"] else ""), f"{i.get('state')}; backend {b.get('phase')}"
+                  + (f" {b.get('model')}" if b.get("model") else "")
+                  + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+        for w in body.get("warnings") or []:
+            d.say("WARN", "llm config", w)
 
 
 def cmd_doctor(a):
@@ -2539,7 +2547,7 @@ LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-ho
 NVIDIA_HOST_LIBS = (r"libcuda\.so\.1", r"libnvidia-ptxjitcompiler\.so\.1", r"libnvidia-nvvm\.so\.\d+",
                     r"libnvidia-gpucomp\.so\.[\d.]+", r"libnvidia-tileiras\.so\.[\d.]+", r"libnvidia-ml\.so\.1",
                     r"libnvidia-cfg\.so\.1")
-LLM_GATE_VERSION = 3  # the gate version (llm/gate/llm_gate.py GATE_VERSION) this script needs
+LLM_GATE_VERSION = 4  # the gate version (llm/gate/llm_gate.py GATE_VERSION) this script needs
 LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
 
 
@@ -2584,17 +2592,38 @@ def llm_config():
     env = c.get("env", {})
     if not isinstance(env, dict) or not all(isinstance(v, (str, int, float)) for v in env.values()):
         sys.exit("[container] env: a table of strings")
+    # inference ports: {instance: (published port, port inside the container)}; the gate checks the rest of
+    # [instances] (`openjail llm config`)
+    inst_raw = raw.get("instances")
+    if inst_raw:
+        if not isinstance(inst_raw, dict) or not all(isinstance(t, dict) for t in inst_raw.values()):
+            sys.exit(f"[instances] in {path}: one [instances.<name>] table per llama-server")
+        if "port" in c:
+            sys.exit(f"[container] port in {path}: with [instances], each instance has its own port")
+        instances = {}
+        for name, t in inst_raw.items():
+            v = t.get("port")
+            if isinstance(v, bool) or not isinstance(v, int) or not 0 < v < 65536:
+                sys.exit(f"[instances.{name}] port = {v!r}: a port number")
+            if v in (x for x, _ in instances.values()) or v == ports["control_port"]:
+                sys.exit(f"[instances.{name}] port {v}: already used")
+            instances[name] = (v, v)
+        ports["port"] = next(iter(instances.values()))[0]
+    else:
+        instances = {"default": (ports["port"], LLM_DATA)}
     return path, raw, {
         "gpu": gpu, "backend": LLM_BACKEND[gpu], "models_dir": models.resolve(),
         "image": c.get("image") or f"{LLM_IMAGE}:{LLM_BACKEND[gpu]}", "bind": bind, "control": control,
-        "env": {str(k): str(v) for k, v in env.items()}, **ports}
+        "env": {str(k): str(v) for k, v in env.items()}, "instances": instances, "explicit": bool(inst_raw), **ports}
 
 
 def llm_fp(raw, c):
     """What `restart` applies: [container], [limits] and the models dir. Model tables are re-read by the gate at
     each load and by `openjail llm reload`, so editing them does not call for a restart."""
-    key = json.dumps({"container": raw.get("container"), "limits": raw.get("limits"), "models": str(c["models_dir"]),
-                      "mount": "dir"}, sort_keys=True, default=str)
+    key = {"container": raw.get("container"), "limits": raw.get("limits"), "models": str(c["models_dir"]), "mount": "dir"}
+    if c["explicit"]:  # the instances and their ports (the rest of [instances] follows `reload`)
+        key["instances"] = c["instances"]
+    key = json.dumps(key, sort_keys=True, default=str)
     return hashlib.sha1(key.encode()).hexdigest()[:10]
 
 
@@ -2831,7 +2860,8 @@ def llm_run_args(path, c):
         if not (addr.startswith("127.") or b == "docker0"):
             print(f"warning: inference port published on {addr}: the gate has no API keys yet, firewall it",
                   file=sys.stderr)
-        ports += ["-p", f"{addr}:{c['port']}:{LLM_DATA}"]
+        for host_port, port in c["instances"].values():
+            ports += ["-p", f"{addr}:{host_port}:{port}"]
     ports += ["-p", f"127.0.0.1:{c['control_port']}:{LLM_CONTROL}"]
     env = dict(c["env"])
     if c["control"] == "jail":
@@ -2872,10 +2902,12 @@ def llm_probe(c):
 
     out = {"inside": inside(f"http://127.0.0.1:{LLM_CONTROL}/healthz"),
            "host": host(f"http://127.0.0.1:{c['control_port']}/healthz")}
-    if "127.0.0.1" in c["bind"]:
-        out["host inference"] = host(f"http://127.0.0.1:{c['port']}/v1/models")
-    if "docker0" in c["bind"]:
-        out["jails"] = inside(f"http://{gateway_ip()}:{c['port']}/v1/models")
+    for name, (port, _) in c["instances"].items():
+        sfx = f" [{name}]" if c["explicit"] else ""
+        if "127.0.0.1" in c["bind"]:
+            out["host inference" + sfx] = host(f"http://127.0.0.1:{port}/v1/models")
+        if "docker0" in c["bind"]:
+            out["jails" + sfx] = inside(f"http://{gateway_ip()}:{port}/v1/models")
     return out
 
 
@@ -2910,9 +2942,11 @@ def cmd_llm_up(a):
         docker("logs", "--tail", "30", LLM_NAME)
         sys.exit(f"{LLM_NAME} started but its gate does not answer, even inside the container: log above")
     print(f"{LLM_NAME} up ({c['image']}); models load on the first request")
-    for b in c["bind"]:
-        host = "host.docker.internal" if b == "docker0" else b
-        print(f"  inference: http://{host}:{c['port']}/v1" + ("  (from jails)" if b == "docker0" else ""))
+    for name, (port, _) in c["instances"].items():
+        for b in c["bind"]:
+            host = "host.docker.internal" if b == "docker0" else b
+            print(f"  inference: http://{host}:{port}/v1" + ("  (from jails)" if b == "docker0" else "")
+                  + (f"  [{name}]" if c["explicit"] else ""))
     print(f"  control:   http://127.0.0.1:{c['control_port']}/gate/status"
           + ("  (also on the inference port)" if c["control"] == "jail" else ""))
     devices = llm_devices()
@@ -2980,35 +3014,24 @@ def cmd_llm_status(a):
     path, raw, c = llm_config()
     if not llm_running():
         return print(f"{LLM_NAME} is not running (`openjail llm up`)")
-    status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
+    params = {"instance": a.instance} if a.instance else None
+    status, body = llm_call("GET", "/gate/status", c["control_port"], params, timeout=10)
     if a.json:
         return llm_print(status, body)
-    b = body.get("backend", {})
-    lease = f" by {body.get('holder')!r}, {body.get('expires_in')}s left" if body.get("state") == "paused" else ""
-    print(f"gate:     {body.get('state')}{lease}; {body.get('inflight')} request(s) in flight")
-    props = b.get("props") or {}
-    ctx = ""
-    if props.get("ctx_per_slot"):
-        n = props.get("slots")
-        ctx = (f"; context {props['ctx_per_slot']} x {n} slot{'s' if n != 1 else ''}"
-               + (", " + "+".join(props["modalities"]) if props.get("modalities") else ""))
-    print(f"backend:  {b.get('phase')}" + (f" {b.get('model')} (pid {b.get('pid')}, loaded in {b.get('load_seconds')}s)"
-                                          if b.get("phase") == "ready" else "") + ctx
-          + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
-    if b.get("devices"):
-        print("devices:  " + "; ".join(b["devices"]))
-    for i, g in enumerate(body.get("gpus") or []):
-        print(("gpus:     " if i == 0 else "          ") + fmt_gpu(g))
-    req = body.get("requests") or {}
-    if req.get("last"):
-        print(f"requests: {req.get('total')} since start; last: {fmt_request(req['last'])}")
-        r = req.get("recent") or {}
-        bits = [f"generation {r['gen_tps_median']} t/s" if r.get("gen_tps_median") else None,
-                f"prefill {r['prompt_tps_median']:.0f} t/s" if r.get("prompt_tps_median") else None,
-                f"first token {r['ttft_s_median']}s" if r.get("ttft_s_median") is not None else None,
-                f"{r['cache_hit_pct']:.0f}% of prompt tokens cached" if r.get("cache_hit_pct") is not None else None,
-                f"draft {r['draft_accept_pct']:.0f}% accepted" if r.get("draft_accept_pct") is not None else None]
-        print(f"          last {r.get('requests')}, medians: " + ", ".join(x for x in bits if x))
+    insts = body.get("instances") or {"default": body}
+    if a.instance:
+        if a.instance not in insts:
+            sys.exit(f"unknown instance {a.instance!r}; known: {', '.join(insts)}")
+        insts = {a.instance: insts[a.instance]}
+    for name, i in insts.items():
+        pad = ""
+        if c["explicit"]:
+            print(f"instance {name} (port {i.get('port')}" + "".join(f"; {k}={v}" for k, v in (i.get("env") or {}).items())
+                  + ")")
+            pad = "  "
+        llm_status_instance(i, pad, models=c["explicit"])
+    for n, g in enumerate(body.get("gpus") or []):
+        print(("gpus:     " if n == 0 else "          ") + fmt_gpu(g))
     mem = llm_memory()
     if mem and (mem["max"] or mem["peak"] or mem["oom_kill"]):
         def g(n):
@@ -3016,15 +3039,49 @@ def cmd_llm_status(a):
         print(f"memory:   peak {g(mem['peak'])} of " + (f"limit {g(mem['max'])}" if mem["max"] else "no limit")
               + (f"; {mem['oom_kill']} out-of-memory kill(s) since the container started: lower --cache-ram "
                  "(or ctx) in the model's args, or raise [limits] memory" if mem["oom_kill"] else ""))
-    print("models:   " + ", ".join(m["id"] + (" (default)" if m.get("default") else "") for m in body.get("models", [])))
+    if not c["explicit"]:
+        print("models:   " + ", ".join(m["id"] + (" (default)" if m.get("default") else "") for m in body.get("models", [])))
     for m in body.get("models", []):
         for w in m.get("warnings") or []:
             print(f"warning:  {m['id']}: {w}")
-    if b.get("config_changed"):
-        print("note:     the config file changed the loaded model's settings (or no longer parses): `openjail llm reload` applies it")
+    for w in body.get("warnings") or []:
+        print(f"warning:  {w}")
+    if any((i.get("backend") or {}).get("config_changed") for i in insts.values()):
+        print("note:     the config file changed a loaded model's settings (or no longer parses): `openjail llm reload` applies it")
     if llm_label("openjail.fp") != llm_fp(raw, c):
         print(f"note:     [container]/[limits] in {path} changed since the container started (or it predates this "
               "version): `openjail llm restart` to apply")
+
+
+def llm_status_instance(i, pad="", models=False):
+    """The status lines of one instance (gate state, backend, requests)."""
+    b = i.get("backend", {})
+    lease = f" by {i.get('holder')!r}, {i.get('expires_in')}s left" if i.get("state") == "paused" else ""
+    print(f"{pad}gate:     {i.get('state')}{lease}; {i.get('inflight')} request(s) in flight")
+    props = b.get("props") or {}
+    ctx = ""
+    if props.get("ctx_per_slot"):
+        n = props.get("slots")
+        ctx = (f"; context {props['ctx_per_slot']} x {n} slot{'s' if n != 1 else ''}"
+               + (", " + "+".join(props["modalities"]) if props.get("modalities") else ""))
+    print(f"{pad}backend:  {b.get('phase')}" + (f" {b.get('model')} (pid {b.get('pid')}, loaded in {b.get('load_seconds')}s)"
+                                               if b.get("phase") == "ready" else "") + ctx
+          + (f"; last error: {b['last_error']}" if b.get("last_error") else ""))
+    if b.get("devices"):
+        print(f"{pad}devices:  " + "; ".join(b["devices"]))
+    req = i.get("requests") or {}
+    if req.get("last"):
+        print(f"{pad}requests: {req.get('total')} since start; last: {fmt_request(req['last'])}")
+        r = req.get("recent") or {}
+        bits = [f"generation {r['gen_tps_median']} t/s" if r.get("gen_tps_median") else None,
+                f"prefill {r['prompt_tps_median']:.0f} t/s" if r.get("prompt_tps_median") else None,
+                f"first token {r['ttft_s_median']}s" if r.get("ttft_s_median") is not None else None,
+                f"{r['cache_hit_pct']:.0f}% of prompt tokens cached" if r.get("cache_hit_pct") is not None else None,
+                f"draft {r['draft_accept_pct']:.0f}% accepted" if r.get("draft_accept_pct") is not None else None]
+        print(f"{pad}          last {r.get('requests')}, medians: " + ", ".join(x for x in bits if x))
+    if models:
+        print(f"{pad}models:   " + ", ".join(m + (" (default)" if m == i.get("default") else "")
+                                         for m in i.get("models") or []))
 
 
 def llm_memory():
@@ -3056,13 +3113,18 @@ def cmd_llm_history(a):
     if not llm_running():
         return print(f"{LLM_NAME} is not running (`openjail llm up`)")
     _status, body = llm_call("GET", "/gate/status", c["control_port"], timeout=10)
-    for e in body.get("history") or []:
+    insts = body.get("instances") or {"default": body}
+    if a.instance and a.instance not in insts:
+        sys.exit(f"unknown instance {a.instance!r}; known: {', '.join(insts)}")
+    events = sorted(((e, name) for name, i in insts.items() if not a.instance or name == a.instance
+                     for e in i.get("history") or []), key=lambda x: x[0].get("at") or "")
+    for e, name in events:
         extra = {k: v for k, v in e.items() if k not in ("at", "event")}
         vram = extra.pop("vram_used_mib", None)
         text = " ".join(f"{k}={v}" for k, v in extra.items() if v is not None)
         if vram:
             text += "  VRAM used: " + " / ".join(f"{v:.0f}" if v is not None else "?" for v in vram) + " MiB"
-        print(f"{e.get('at')}  {e.get('event'):<12} {text}")
+        print(f"{e.get('at')}  " + (f"{name:<10} " if len(insts) > 1 else "") + f"{e.get('event'):<12} {text}")
 
 
 def cmd_llm_reload(a):
@@ -3079,22 +3141,29 @@ def cmd_llm_reload(a):
     status, body = llm_call_progress("POST", "/gate/reload", c["control_port"], params)
     if status == 404:
         sys.exit("this gate has no /gate/reload: rebuild the image (`openjail llm build`) and `openjail llm restart`")
-    if status >= 400:
+    if status >= 400 and not body.get("instances"):
         sys.exit(f"reload failed ({status}): {body.get('message') or body.get('error') or body}")
     print(f"config re-read ({'changed' if body.get('changed') else 'unchanged'}): models "
-          + ", ".join(m + (" (default)" if m == body.get("default") else "") for m in body.get("models", [])))
+          + ", ".join(m + (" (default)" if m == body.get("default") and not c["explicit"] else "")
+                      for m in body.get("models", [])))
     for m, ws in (body.get("warnings") or {}).items():
         for w in ws:
             print(f"warning: {m}: {w}")
-    if body.get("restarted"):
-        b = body.get("backend") or {}
-        print(f"restarted {body.get('model')} with the new settings ({b.get('load_seconds')}s)")
-    elif body.get("loaded_config_changed"):
-        print(f"{body.get('loaded')}: " + (body.get("message") or "settings changed; restart it with `openjail llm reload`"))
-    elif body.get("loaded"):
-        print(f"{body.get('loaded')}: settings unchanged, kept running")
-    else:
-        print("no model loaded: the next load uses the new config")
+    for w in body.get("config_warnings") or []:
+        print(f"warning: {w}")
+    for name, r in (body.get("instances") or {"": body}).items():
+        who = f"[{name}] " if name else ""
+        if r.get("restarted"):
+            b = r.get("backend") or {}
+            print(f"{who}restarted {r.get('model')} with the new settings ({b.get('load_seconds')}s)")
+        elif r.get("error"):
+            print(f"{who}{r.get('loaded')}: {r.get('message') or r['error']}")
+        elif r.get("loaded_config_changed"):
+            print(f"{who}{r.get('loaded')}: " + (r.get("message") or "settings changed; restart it with `openjail llm reload`"))
+        elif r.get("loaded"):
+            print(f"{who}{r.get('loaded')}: settings unchanged, kept running")
+        else:
+            print(f"{who}no model loaded: the next load uses the new config")
     if llm_label("openjail.fp") != llm_fp(raw, c):
         print("note: [container]/[limits] changed too: those need `openjail llm restart`")
 
@@ -3126,7 +3195,8 @@ def cmd_llm_logs(a):
 
 
 def cmd_llm_pause(a):
-    params = {k: v for k, v in (("token", a.token), ("ttl", a.ttl), ("drain_timeout", a.drain_timeout)) if v}
+    params = {k: v for k, v in (("token", a.token), ("ttl", a.ttl), ("drain_timeout", a.drain_timeout),
+                                ("instance", a.instance)) if v}
     if a.unload:
         params["unload"] = "1"
     if a.force:
@@ -3136,18 +3206,20 @@ def cmd_llm_pause(a):
 
 
 def cmd_llm_resume(a):
-    params = {k: v for k, v in (("token", a.token), ("load", a.load)) if v}
+    params = {k: v for k, v in (("token", a.token), ("load", a.load), ("instance", a.instance)) if v}
     port = llm_config()[2]["control_port"]
     llm_print(*(llm_call_progress if a.load else llm_call)("POST", "/gate/resume", port, params))
 
 
 def cmd_llm_unload(a):
     params = {"force": "1"} if a.force else {}
+    if a.instance:
+        params["instance"] = a.instance
     llm_print(*llm_call_progress("POST", "/gate/unload", llm_config()[2]["control_port"], params))
 
 
 def cmd_llm_load(a):
-    params = {"token": a.token} if a.token else {}
+    params = {k: v for k, v in (("token", a.token), ("instance", a.instance)) if v}
     llm_print(*llm_call_progress("POST", "/gate/load", llm_config()[2]["control_port"], params,
                                  {"model": a.model} if a.model else {}))
 
@@ -3194,7 +3266,8 @@ def cmd_llm_bench(a):
     _path, _raw, c = llm_config()
     if not llm_running():
         sys.exit(f"{LLM_NAME} is not running (`openjail llm up`): the benchmark runs in its container")
-    r = llm_gate_exec(c, ["--bench-args"] + ([a.model] if a.model else []))
+    r = llm_gate_exec(c, ["--bench-args"] + ([a.model] if a.model else [])
+                      + (["--instance", a.instance] if a.instance else []))
     if r.returncode:
         sys.exit((r.stderr or r.stdout).strip() or "cannot resolve the model's benchmark arguments")
     spec = json.loads(r.stdout)
@@ -3206,7 +3279,10 @@ def cmd_llm_bench(a):
         print(f"note: not in this benchmark: {s}", file=sys.stderr)
     port = c["control_port"]
     _st, before = llm_call("GET", "/gate/status", port, timeout=10)
-    loaded = (before.get("backend") or {}).get("model") if (before.get("backend") or {}).get("phase") == "ready" else None
+    # every instance is paused and unloaded (the benchmark needs the GPUs to itself); their models come back after
+    loaded = {name: (i.get("backend") or {}).get("model")
+              for name, i in (before.get("instances") or {"": before}).items()
+              if (i.get("backend") or {}).get("phase") == "ready"}
     token = f"openjail-bench-{os.getpid()}"
     status, body = llm_call_progress("POST", "/gate/pause", port, {"token": token, "ttl": "21600", "unload": "1"})
     if status >= 400 or not body.get("owned"):
@@ -3218,7 +3294,8 @@ def cmd_llm_bench(a):
     sampler = threading.Thread(target=bench_sampler, args=(port, stop, samples), daemon=True)
     env = [x for k, v in spec["env"].items() for x in ("-e", f"{k}={v}")]
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    print(f"llama-bench {spec['model']}: " + " ".join(args), file=sys.stderr)
+    print(f"llama-bench {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "") + ": "
+          + " ".join(args), file=sys.stderr)
     sampler.start()
     proc = None
     try:
@@ -3236,12 +3313,13 @@ def cmd_llm_bench(a):
     finally:
         stop.set()
         sampler.join(5)
-        params = {"token": token}
-        if loaded and not a.no_restore:
-            params["load"] = loaded
-        rs, rb = llm_call_progress("POST", "/gate/resume", port, params)
+        rs, rb = llm_call("POST", "/gate/resume", port, {"token": token})
         if rs >= 400:
             print(f"warning: resume after the benchmark: {rb}", file=sys.stderr)
+        for name, model in ({} if a.no_restore else loaded).items():
+            rs, rb = llm_call_progress("POST", "/gate/load", port, {"instance": name} if name else {}, {"model": model})
+            if rs >= 400:
+                print(f"warning: reloading {model} after the benchmark: {rb}", file=sys.stderr)
     if out is None:
         sys.exit(130)
     if proc.returncode:
@@ -3270,7 +3348,7 @@ def cmd_llm_bench(a):
                               text=True).stdout.strip()
     out_file.write_text(json.dumps({
         "started": started, "host": os.uname().nodename, "image": c["image"], "image_id": image_id,
-        "model": spec["model"], "llama_bench_args": args, "env": spec["env"], "container_env": c["env"],
+        "model": spec["model"], "instance": spec.get("instance"), "llama_bench_args": args, "env": spec["env"], "container_env": c["env"],
         "not_benchmarked": spec["skipped"], "results": results, "gpus": gpus,
         "gpu_samples": [{"t": round(t, 1), "gpus": g} for t, g in samples]}, indent=1))
     print(f"\nsaved: {out_file}")
@@ -3296,10 +3374,11 @@ def llm_call_progress(method, path, port, params=None, body=None):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/gate/status", timeout=5) as r:
                 st = json.loads(r.read())
-            b = st.get("backend", {})
-            what = (f"loading {b.get('loading') or b.get('model')}" if b.get("phase") == "starting" else
+            bs = [i.get("backend", {}) for i in (st.get("instances") or {"": st}).values()]
+            loading = [b.get("loading") or b.get("model") for b in bs if b.get("phase") == "starting"]
+            what = (f"loading {', '.join(loading)}" if loading else
                     f"waiting for {st.get('inflight')} running request(s)" if st.get("inflight") else
-                    f"backend {b.get('phase')}")
+                    "backend " + "/".join(dict.fromkeys(b.get("phase") or "?" for b in bs)))
         except (urllib.error.URLError, OSError, ValueError):
             what = "waiting for the gate"
         el = time.monotonic() - t0
@@ -3353,8 +3432,9 @@ def add_llm_parser(s):
     add("up", cmd_llm_up, "start the container (models load on the first request)")
     add("down", cmd_llm_down, "stop and remove the container (llama-server is stopped first)")
     add("restart", cmd_llm_restart, "down + up: applies [container]/[limits] changes (models: `reload`)")
-    add("status", cmd_llm_status, "gate state, lease, loaded model").add_argument(
-        "--json", action="store_true", help="the gate's raw /gate/status")
+    st = add("status", cmd_llm_status, "gate state, lease, loaded model (per instance)")
+    st.add_argument("--json", action="store_true", help="the gate's raw /gate/status")
+    st.add_argument("--instance", help="only this instance")
     lg = add("logs", cmd_llm_logs, "container log (gate and llama-server)", aliases=["log"])
     lg.add_argument("-f", "--follow", action="store_true")
     lg.add_argument("-n", "--lines", type=int, default=100)
@@ -3364,17 +3444,21 @@ def add_llm_parser(s):
     pp.add_argument("--unload", action="store_true", help="wait for running requests, then stop llama-server")
     pp.add_argument("--force", action="store_true", help="with --unload: do not wait, cut running requests")
     pp.add_argument("--drain-timeout", help="seconds to wait for running requests (default: the gate's)")
+    pp.add_argument("--instance", help="only this instance (default: all of them)")
     rp = add("resume", cmd_llm_resume, "end a pause")
     rp.add_argument("--token", help="resume only if this token holds the pause")
     rp.add_argument("--load", metavar="MODEL", help='also load MODEL ("default" for the default model)')
-    add("unload", cmd_llm_unload, "stop llama-server once idle (the next request loads it again)").add_argument(
-        "--force", action="store_true", help="do not wait for running requests")
+    rp.add_argument("--instance", help="only this instance (default: all of them; --load: where MODEL loads)")
+    up = add("unload", cmd_llm_unload, "stop llama-server once idle (the next request loads it again)")
+    up.add_argument("--force", action="store_true", help="do not wait for running requests")
+    up.add_argument("--instance", help="only this instance (default: all of them)")
     rl = add("reload", cmd_llm_reload, "re-read the config; restart the loaded model if its settings changed")
     rl.add_argument("--no-restart", action="store_true", help="only re-read (the next load uses the new settings)")
     rl.add_argument("--force", action="store_true", help="restart even if requests are running (they are cut)")
     add("config", cmd_llm_config, "check the config and print each model's llama-server command line").add_argument(
         "--json", action="store_true")
-    add("history", cmd_llm_history, "recent loads, stops, failures, pauses (with VRAM per GPU)")
+    add("history", cmd_llm_history, "recent loads, stops, failures, pauses (with VRAM per GPU)").add_argument(
+        "--instance", help="only this instance")
     bn = add("bench", cmd_llm_bench, "llama-bench on a model, GPUs freed meanwhile; temperatures/power sampled")
     bn.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
     bn.add_argument("-p", "--prompt", default="2048", help="prompt sizes, comma-separated (default 2048)")
@@ -3383,9 +3467,11 @@ def add_llm_parser(s):
     bn.add_argument("-r", "--repetitions", type=int, default=3)
     bn.add_argument("--no-restore", action="store_true", help="do not reload the model that was loaded before")
     bn.add_argument("--args", metavar="'ARGS'", help="more llama-bench arguments, quoted, e.g. --args '-ub 512'")
+    bn.add_argument("--instance", help="with that instance's env and args (needed when several serve the model)")
     ld = add("load", cmd_llm_load, "load a model now (switching if another one runs)")
     ld.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
     ld.add_argument("--token", help="needed while a pause is held by that token")
+    ld.add_argument("--instance", help="where to load it (needed when several instances serve the model)")
 
 
 def build_parser():
@@ -3481,6 +3567,13 @@ def complete_models(prefix, **_):
         return []
 
 
+def complete_instances(prefix, **_):
+    try:
+        return [i for i in tomllib.loads(llm_config_path().read_text()).get("instances", {}) if i.startswith(prefix)]
+    except Exception:
+        return []
+
+
 def complete_dirs(prefix, **_):
     base = os.path.expanduser(prefix)
     return [p + "/" for p in glob.glob(base + "*") if os.path.isdir(p)]
@@ -3496,6 +3589,8 @@ def set_completers(parser):
             act.completer = complete_containers
         elif act.dest == "model" or act.dest == "load":
             act.completer = complete_models
+        elif act.dest == "instance":
+            act.completer = complete_instances
         elif act.dest in ("project", "config_dir", "dir"):
             act.completer = complete_dirs
 
