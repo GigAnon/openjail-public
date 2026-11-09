@@ -60,8 +60,13 @@ Control plane (all parameters are query-string parameters unless noted):
     temperatures, power, clocks; NVIDIA: nvidia-smi); recent lifecycle events (loads, stops, failures,
     pauses, with VRAM per GPU after loads and stops).
 
+Instances: with [instances.<name>] tables, one llama-server per instance, each with its own data port (its `port`),
+pause lease and loaded model, from a subset of the [models.*] (`models`), with its own `env` and `args` (after the
+model's: the instance wins). /gate/* take instance=; pause/resume/unload without it apply to every instance. Without
+[instances], one implicit instance "default" on the data port: the api_version 2 gate. See API.md, Instances.
+
 Configuration: TOML file (OPENJAIL_LLM_CONFIG, default /etc/openjail-llm/llm.toml) with [gate],
-[server] and [models.<name>] tables; see llm.example.toml. Models have typed keys (ctx, parallel, kv,
+[server], [models.<name>] and [instances.<name>] tables; see llm.example.toml. Models have typed keys (ctx, parallel, kv,
 split, tensor_split, mtp, mmproj, env, extends...) turned into llama-server flags, plus raw args;
 `llm_gate.py --check` prints the resulting command lines and warnings, `--bench-args MODEL` the
 equivalent llama-bench arguments. Environment overrides:

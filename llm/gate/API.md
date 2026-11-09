@@ -1,7 +1,8 @@
 # openjail-llm gate: API for clients
 
-The gate sits in front of one llama-server process in the `openjail-llm` container. Clients get inference
-(OpenAI- and Anthropic-compatible) on the **data port**, and lifecycle control (pause, unload, load, reload,
+The gate sits in front of the llama-server processes in the `openjail-llm` container: one by default, or one per
+**instance** (`[instances.*]` in the config, see [Instances](#instances)). Clients get inference (OpenAI- and
+Anthropic-compatible) on a **data port** (one per instance), and lifecycle control (pause, unload, load, reload,
 status) on the **control port**. This file is the contract for clients; `llm_gate.py`'s docstring is the
 maintainer's view, and the code is the reference when they differ.
 
@@ -13,14 +14,35 @@ migration table at the end).
 
 | Listener | In the container | Published by `openjail llm up` | Reached from a jail as |
 |---|---|---|---|
-| data | `0.0.0.0:11435` | `127.0.0.1:<port>` and the docker0 address (`bind` in `[container]`) | `http://host.docker.internal:<port>` |
+| data | `0.0.0.0:11435`; with instances, each instance's `port` | `127.0.0.1:<port>` and the docker0 address (`bind` in `[container]`); instances: the same port number | `http://host.docker.internal:<port>` |
 | control | `0.0.0.0:11436` | `127.0.0.1:<control_port>` only | not reachable, unless `control = "jail"` |
 
 With `control = "jail"` in `[container]`, every `/gate/*` endpoint is also served on the data port, for
 clients that can only reach the data port (a GPU job running in a jail). Default ports: 11435 and 11436. There are no
 API keys: an `Authorization` header is accepted and dropped, never forwarded.
 
-`GET /healthz` answers on both listeners: `{"ok": true, "state": "running"|"paused", "phase": "<backend phase>"}`.
+`GET /healthz` answers on every listener: `{"ok": true, "state": "running"|"paused"|"mixed", "phase": "<backend
+phase>"|"mixed"}`, plus `"phases": {instance: phase}` with several instances.
+
+## Instances
+
+With `[instances.<name>]` tables, the gate runs one llama-server per instance, each with its own data port, pause
+lease, loaded model, statistics and history. An instance lists the `[models.*]` it may load (a model can be listed
+by several), its default model, its `env` (e.g. `HIP_VISIBLE_DEVICES`) and extra llama-server `args`. Without
+`[instances]`, there is one instance named `default` and the gate behaves as with api_version 2.
+
+- **Inference:** each data port serves its own instance. `GET /v1/models` lists that instance's models.
+- **Control:** every `/gate/*` endpoint takes `instance=<name>`.
+  - `pause`, `resume`, `unload`, `resume-and-load` **without `instance=` apply to every instance**. Leases are
+    all or nothing: if another token holds the pause of any one of them, nothing changes (`owned: false`, or
+    409 for a resume).
+  - `load` (and `resume?load=`, `resume-and-load`) needs to know where to load. Without `instance=`, it is the only
+    instance serving that model; when several do, or no model is named and there are several instances: **400**
+    `{"error": "instance_required", "message"}`.
+  - Answers that cover several instances (or any, when instances are configured) add `"instances": {name: {...}}`
+    with each one's details.
+- Instances that share a GPU compete for its VRAM; the gate warns (`warnings` in `/gate/status`) but does not
+  arbitrate: pause one before loading a large model in the other.
 
 ## Data plane (inference)
 
@@ -39,7 +61,7 @@ Request handling:
 - **While paused**, inference is refused before it reaches llama-server: **423** `{"error": "llm_gate_paused", ...}`.
   Retry after the pause ends; don't treat it as a failure of the model.
 - **Nothing loaded:** the request first loads a model (a "lazy load"): the last one loaded through
-  `/gate/load`, `resume?load=` or `resume-and-load` if any, else the default model. The request waits for the
+  `/gate/load`, `resume?load=` or `resume-and-load` if any, else the default model (of that instance). The request waits for the
   load, up to `[gate] load_timeout` (900 s by default). A 27B model takes 20-40 s.
 - **The request's `model` field does not choose the model.** Whatever is loaded answers. To switch models, use
   `POST /gate/load`. `GET /v1/models` lists the names, with `meta.loaded` and `meta.default`.
@@ -94,6 +116,7 @@ body). Every answer is JSON. Validation:
 - `token`: 1 to 256 characters.
 - `ttl`, `drain_timeout`: a positive number of seconds.
 - Flags (`unload`, `force`, `apply`): `1`, `true`, `yes` or empty for on; `0`, `false`, `no` for off.
+- `instance`: one of the configured instances (see [Instances](#instances)).
 - Anything else: 400 `{"error": "<message>"}`.
 
 ### Leases: who may pause
@@ -114,14 +137,24 @@ body). Every answer is JSON. Validation:
 
 ### `GET /gate/status`
 
+With a single instance, the per-instance fields (`backend`, `requests`, `history`, `idle_for`, `upstream`,
+`gate`, and the lease) are also at the top level, as in api_version 2. With several, they are only under
+`instances`; the top-level `state` is `mixed` when the instances differ, and `holder`/`expires_in` appear when
+one token holds the pause of every instance.
+
 ```jsonc
 {
-  "api_version": 2,
+  "api_version": 3,
   "state": "running",                 // or "paused", then also "holder" and "expires_in" (seconds, null = no expiry)
   "default_ttl": 3600.0,
-  "inflight": 0,                      // inference requests in progress
+  "inflight": 0,                      // inference requests in progress (all instances)
   "idle_for": 12.3,                   // seconds since the last inference activity
   "idle_unload": 600.0,               // null = never
+  "instances": {"default": {"state": "running", "inflight": 0, "idle_for": 12.3, "port": 11435,
+                            "models": ["qwen38"], "default": "qwen38", "env": {},
+                            "backend": {...}, "requests": {...}, "history": [...], "upstream": ..., "gate": ...}},
+  "warnings": [],                     // config-wide: instances sharing a device, prompt caches above the memory limit
+  "memory": {"max": 23622320128, "peak": 20401094656, "oom_kill": 0},   // the container's cgroup
   "backend": {
     "kind": "llama-server",
     "phase": "ready",                 // stopped | starting | ready | stopping | failed
@@ -134,7 +167,7 @@ body). Every answer is JSON. Validation:
     "config_changed": false,          // the config file now asks for other settings than the running ones
     "url": "http://127.0.0.1:8000"
   },
-  "models": [{"id": "qwen38", "default": true, "warnings": []}],
+  "models": [{"id": "qwen38", "default": true, "instances": ["default"], "warnings": []}],
   "requests": {
     "total": 42,
     "last": {"at": 1762500000.0, "model": "qwen38", "prompt_n": 1553, "cache_n": 0, "prompt_tps": 534.1,
@@ -163,32 +196,33 @@ body). Every answer is JSON. Validation:
 - **Stability:** `api_version` changes when a field changes meaning or disappears. New fields can appear at any
   time: ignore the ones you don't know.
 
-### `POST /gate/pause?token=&ttl=&unload=1&force=1&drain_timeout=`
+### `POST /gate/pause?token=&ttl=&unload=1&force=1&drain_timeout=&instance=`
 
-Pauses, or renews a pause held by the same token. Answer **200**:
+Pauses, or renews a pause held by the same token (every instance, or `instance=`). Answer **200**:
 `{"state": "paused", "previous": "running"|"paused", "holder", "expires_in", "owned": true|false}`.
 
 With `unload=1`, and only if `owned`, the gate then waits for running inference to finish (`drain_timeout`,
 default `[gate] drain_timeout` = 120 s) and stops llama-server. All of its VRAM and RAM is released: the process
 ends. Pause and unload are one operation, so nothing can reload the model in between.
 
-- **Unloaded:** **200** with `"unloaded": true, "model": "<name>"|null`. The model is `null` if nothing was
-  loaded.
+- **Unloaded:** **200** with `"unloaded": true, "model": "<name>"|null, "unloaded_models": [...]`. The model is
+  `null` if nothing was loaded (or if the pause covered several instances: see `unloaded_models`).
 - **Requests still running at the deadline:** **409** `{"error": "busy", "inflight": N, "unloaded": false, ...}`.
   The gate stays paused (you own the pause) and the model stays loaded. Retry, or use `force=1`.
 - **`force=1`:** stops at once; running streams are cut.
 
-### `POST /gate/resume?token=&load=`
+### `POST /gate/resume?token=&load=&instance=`
 
-Ends the pause (lease rules above). Answer **200** `{"state": "running", "previous": ...}`.
+Ends the pause (lease rules above), of every instance or of `instance=`. Answer **200** `{"state": "running", "previous": ...}`.
 
 With `load=<model>` (or `load=default`), the gate also loads that model and answers once it is ready. The
 answer is then that of `/gate/load` below, with `previous`. Loading here is how a client gets the model warm
 again after its GPU work.
 
-### `POST /gate/load?token=&drain_timeout=` (body `{"model": "<name>"}`, optional)
+### `POST /gate/load?token=&drain_timeout=&instance=` (body `{"model": "<name>"}`, optional)
 
-Loads a model, or switches to it; no body or `"default"` means the default model. The gate drains running
+Loads a model, or switches to it; no body or `"default"` means the default model. With instances, `instance=` or
+the model says where (see [Instances](#instances)); the answer names it in `"instance"`. The gate drains running
 requests before a switch.
 
 - **While someone else holds a pause:** **409** `gate_held_by_other`. The holder itself may load while paused.
@@ -198,15 +232,16 @@ requests before a switch.
 
 The loaded model becomes the one later lazy loads bring back.
 
-### `POST /gate/unload?force=1&drain_timeout=`
+### `POST /gate/unload?force=1&drain_timeout=&instance=`
 
-Stops llama-server once idle. Answer **200** `{"unloaded": true|false, "model", "state", "unloaded_models": [...]}`,
+Stops llama-server (every instance's, or `instance=`) once idle. Answer **200** `{"unloaded": true|false, "model", "state", "unloaded_models": [...]}`,
 or **409** `busy`. The gate's state doesn't change: if it's running, the next inference request loads the model
 again. There is no lease check, so to keep the GPUs free use `pause?unload=1` instead.
 
-### `POST /gate/resume-and-load?token=` (body `{"model": "<name>"}`, required)
+### `POST /gate/resume-and-load?token=&instance=` (body `{"model": "<name>"}`, required)
 
-Resume, then load, in one call; the same as `resume?load=`. Refused with **409** when the pause is held by another
+Resume, then load, in one call; the same as `resume?load=`. Without `instance=` it resumes every instance and loads
+on the one serving the model. Refused with **409** when the pause is held by another
 token; a tokenless call only ends a tokenless pause. This is stricter than the previous gate, which resumed
 unconditionally.
 
@@ -220,6 +255,9 @@ change to the model that is already loaded.
 - **`apply=1`:** a loaded model whose command line or environment changed is restarted once idle. The answer
   then has `"restarted": true, "model", "backend"`. While the gate is paused, it is not restarted: it picks up
   the new config at its next load, and `message` says so.
+- **Instances:** each one's `loaded`, `loaded_config_changed`, `restarted`... are under `instances`. Adding or
+  removing an instance, or changing a port, needs a restart of the container (`openjail llm restart`): `reload`
+  answers 400 `config_error` and keeps the running settings.
 - **Invalid file:** **400** `{"error": "config_error", "message"}`. The previous settings stay in force.
 
 ## Load errors
@@ -229,7 +267,8 @@ A request or control call that needs a model load can fail with
 
 | Status | `error` | Meaning |
 |---|---|---|
-| 400 | `unknown_model` | Not in the config. |
+| 400 | `unknown_model` | Not in the config (or not served by that instance). |
+| 400 | `instance_required` | Several instances serve the model (or no model was named): pass `instance=`. |
 | 500 | `config_error` | The config file does not parse or validate. Nothing was started. Fix the file; the next request retries at once. |
 | 502 | `backend_start_failed` | llama-server could not be started. |
 | 502 | `backend_exited` | llama-server exited during the load. `message` quotes its last error lines (e.g. out of memory). |

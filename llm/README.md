@@ -45,8 +45,13 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
   asleep hangs or crashes it); `idle_unload` in `[gate]` does the same job from outside.
 - **`pause?unload=1`** pauses, waits for running requests (`drain_timeout`), then unloads: one operation, so nothing
   reloads the model in between. Busy at the deadline: 409, still paused, model kept; `force=1` cuts running requests.
+- **Instances** (`[instances.<name>]`): several llama-servers in the one container, each with its own data port,
+  lease, loaded model and statistics, a subset of the `[models.*]`, and its own `env` (GPU selection) and `args`.
+  `/gate/*` take `instance=`; pause, resume and unload without it act on every instance (leases all or nothing), load
+  finds the instance from the model. `openjail llm status/pause/resume/unload/load/history/bench` take `--instance`.
+  Without `[instances]`: one instance, as before. Details: [gate/API.md](gate/API.md#instances).
 - Differences from the previous gate: `/gate/resume-and-load` respects the lease (409 when another token holds it; a
-  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 2`, `backend`, `inflight`;
+  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 3`, `instances`, `inflight`;
   the default state is `running`; no Ollama-native `/api/*`.
 
 ## NVIDIA without the container toolkit
@@ -165,14 +170,15 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   load) and per GPU: VRAM, temperatures (edge, hotspot, memory), power and cap, clock, load, fan (AMD from sysfs;
   NVIDIA from nvidia-smi when mounted). `openjail llm history`: loads, stops, failures, pauses, with VRAM per GPU after
   each load and stop.
-- **`openjail llm bench [MODEL]`**: pauses the gate and unloads (refused if someone else holds a pause), runs
+- **`openjail llm bench [MODEL] [--instance NAME]`**: pauses every instance and unloads (refused if someone else
+  holds a pause), runs
   `llama-bench` in the container with the model's split, tensor split, KV type, devices and env (`-p`, `-n`, `-d`
-  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads the
-  model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
+  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads each
+  instance's model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
   saves results and provenance (image, args, env, samples) to `~/.local/share/openjail/llm-bench/`. llama-bench has no
   speculative decoding and no projector: MTP gains do not show there, compare like with like.
 
 ## Not done yet
 
-Several instances per host, the config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
+The config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
 "host"`.

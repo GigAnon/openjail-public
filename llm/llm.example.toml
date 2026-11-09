@@ -18,7 +18,7 @@ gpu = "amd"
 models_dir = "~/models"
 # Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
 # image = "openjail/llm:rocm"
-# Inference port, published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
+# Inference port (without [instances]), published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
 # address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
 # the gate has no API keys yet.
 port = 11435
@@ -65,7 +65,7 @@ failure_backoff = 30
 # the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
 args = ["--flash-attn", "on", "--jinja"]
 
-# One table per model; with several, exactly one has default = true (the model loaded on demand).
+# One table per model; with several (and no [instances]), exactly one has default = true (the model loaded on demand).
 # `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.
 # Keys (all optional except file):
 #   file              GGUF file, relative to models_dir (or an absolute path inside the container, under /models)
@@ -106,3 +106,29 @@ template = "qwen3.8-froggeric.jinja"
 # mmproj = "mmproj-Qwen3.8-27B-Uncensored-F16.gguf"
 # image_min_tokens = 1024
 # env = { HIP_VISIBLE_DEVICES = "1,0" }
+
+# Instances: several llama-servers in this container, behind the same gate, each with its own inference port,
+# pause lease and loaded model (e.g. a big model on two GPUs and a small one on a third). Each lists the [models.*]
+# it may load (a model can be listed by several); without [instances], one instance serves every model on `port`.
+# Keys:
+#   models    model names (required)
+#   default   the one loaded on demand (optional with a single model, or when one listed model has default = true)
+#   port      its inference port, published as is (required; [container] port is then not used)
+#   env       environment for its llama-server, over the model's env: GPU selection belongs here
+#   args      llama-server flags for every model of this instance, after the model's (e.g. ["--cache-ram", "4096"]);
+#             not those a model key sets
+# `openjail llm pause/resume/unload` act on every instance unless given --instance; `load` finds the instance from the
+# model, or needs --instance when several serve it. Adding an instance or changing a port: `openjail llm restart`.
+# Instances that share a GPU (or select none) compete for its VRAM: the gate warns. Their prompt caches (--cache-ram,
+# llama.cpp's default 8192 MiB each) add up against [limits] memory.
+# [instances.main]
+# models = ["qwen38", "qwen38-fast"]
+# default = "qwen38"
+# port = 11435
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+#
+# [instances.small]
+# models = ["qwen3-4b"]
+# port = 11437
+# env = { HIP_VISIBLE_DEVICES = "2" }
+# args = ["--cache-ram", "2048"]
