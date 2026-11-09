@@ -5,7 +5,8 @@ free the GPUs on request. Jails reach it at `host.docker.internal:11435`, plain
 opencode on the host at `127.0.0.1:11435`.
 
 ```
-openjail llm init        # ~/.config/openjail/llm.toml from llm.example.toml: set gpu, models_dir, [models.*]
+openjail llm init        # ./llm.toml from llm.example.toml: set gpu, models_dir, [models.*]
+openjail llm config push llm.toml   # validated, into the volume openjail-llm-config (every user of the engine reads it)
 openjail llm build       # image from source: openjail/llm:<llama.cpp tag>-<backend><version> and :<backend>
 openjail llm up          # container openjail-llm (restart policy unless-stopped); the model loads on first use
 openjail llm status      # gate state, lease, loaded model
@@ -14,6 +15,13 @@ openjail llm resume --token me --load default
 openjail llm logs -f
 openjail llm down
 ```
+
+Config: `openjail llm config` (check: each model's command line), `config pull [FILE]`, `config push FILE` (checked by
+the image's gate first; the previous version is kept), `config rollback`; then `openjail llm reload` (or `restart` for
+`[container]`, `[limits]`, instance ports; `status` says which). Writes go through a short-lived container running as
+the container's root with no capabilities (the volume's top directory belongs to it under Docker and rootless Podman);
+the files are 0644. `$OPENJAIL_LLM_CONFIG=FILE` bypasses the volume. Before the volume: `~/.config/openjail/llm.toml`,
+still read (with a note) until the first push. Under rootless Podman the volume is per user, like the container.
 
 opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:11435/v1` in a jail; the model id is the
 `[models.<name>]` name.
@@ -81,8 +89,7 @@ tell this apart from a gate that does not answer, and give the rule:
 ## Podman
 
 `openjail llm` follows openjail's engine choice (rootless Podman when it works, else Docker; `OPENJAIL_ENGINE`
-forces one). Under rootless Podman the container runs with `--userns=keep-id` (your `llm.toml` stays readable at mode
-600), `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
+forces one). Under rootless Podman the container runs with `--userns=keep-id`, `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
 and `gpu = "nvidia"` (Docker's runtime) is refused: use `nvidia-host` or `nvidia-cdi`. Podman jails reach the server
 through the host's docker0 address, so `bind = ["docker0"]` needs Docker installed alongside for now; a Podman-only
 host is an open item. The restart policy survives a reboot only with `systemctl --user enable
@@ -126,7 +133,7 @@ below the limit (e.g. 8192 there).
 ## Offline (air-gapped) hosts
 
 `openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`
-loads it and says so; `openjail llm init` then works from the extracted bundle. Model files are not in the bundle.
+loads it and says so; `openjail llm init` and `openjail llm config push` then work from the extracted bundle. Model files are not in the bundle.
 
 ## Performance notes (measurements: [BENCHMARKS.md](BENCHMARKS.md))
 

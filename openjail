@@ -1494,9 +1494,8 @@ def doctor_in(d, a, name):
 def doctor_llm(d):
     """The host's LLM container (`openjail llm`), when this user has a config for it: config, image, GPU access, and
     whether the gate is reachable from inside its container, from the host and from jails."""
-    path = llm_config_path()
-    if not path.is_file():
-        return d.say("INFO", "llm", f"no config at {path} (`openjail llm init` to use one)")
+    if llm_source() is None:
+        return d.say("INFO", "llm", "no config (`openjail llm init`, then `openjail llm config push FILE`, to use one)")
     try:
         path, _raw, c = llm_config()
     except SystemExit as e:
@@ -2273,7 +2272,8 @@ the script, where `openjail llm init` reads the template). The model files (GGUF
 the target, into the directory you set as `models_dir`.
 
 ```
-./openjail llm init                  # ~/.config/openjail/llm.toml: set gpu, image (the tag above), models_dir, [models.*]
+./openjail llm init                  # ./llm.toml: set gpu, image (the tag above), models_dir, [models.*]
+./openjail llm config push llm.toml  # checked, into the volume openjail-llm-config
 ./openjail llm up
 ./openjail doctor                    # checks the GPU access, the devices llama-server sees, and the reachability
 ```
@@ -2491,7 +2491,7 @@ def cmd_uninstall(a):
         print(f"  {p}  {human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""))
     llm_models = None
     with contextlib.suppress(SystemExit, OSError, tomllib.TOMLDecodeError):
-        if llm_config_path().is_file():
+        if llm_source():
             llm_models = llm_config()[2]["models_dir"]
     print("\nleft in place (not openjail's to delete):")
     print(f"  this script and the directory it is in: {HERE}")
@@ -2563,20 +2563,113 @@ LLM_GATE_VERSION = 4  # the gate version (llm/gate/llm_gate.py GATE_VERSION) thi
 LLM_CONTAINER_KEYS = {"gpu", "models_dir", "image", "port", "bind", "control_port", "control", "env"}
 
 
+LLM_CONF_VOLUME = "openjail-llm-config"   # the config, for every user of this engine: `openjail llm config push`
+LLM_CONF_DIR = "/etc/openjail-llm/conf"
+LLM_CONF_WHERE = f"volume {LLM_CONF_VOLUME}"
+
+
 def llm_config_path():
+    """The config file: $OPENJAIL_LLM_CONFIG, else the pre-volume location (still read when there is no volume)."""
     p = os.environ.get("OPENJAIL_LLM_CONFIG")
     if p:
         return Path(p).expanduser().resolve()
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "openjail" / "llm.toml"
 
 
-def llm_config():
-    """[container] from the LLM config, validated and with defaults; the file's own path is returned too."""
-    path = llm_config_path()
-    if not path.is_file():
-        sys.exit(f"no LLM config at {path}: `openjail llm init` writes one (or set OPENJAIL_LLM_CONFIG)")
+def llm_volume_exists():
+    return not DRY and subprocess.run([engine(), "volume", "inspect", LLM_CONF_VOLUME], capture_output=True).returncode == 0
+
+
+_LLM_SOURCE = []
+
+
+def llm_source():
+    """Where the LLM config is read from: ("file", path) with $OPENJAIL_LLM_CONFIG; else ("volume", None) once pushed;
+    else the pre-volume file ~/.config/openjail/llm.toml (with a migration note); None without any."""
+    if _LLM_SOURCE:
+        return _LLM_SOURCE[0]
+    legacy = llm_config_path()
+    if os.environ.get("OPENJAIL_LLM_CONFIG"):
+        src = ("file", legacy) if legacy.is_file() else None
+    elif llm_volume_exists():
+        src = ("volume", None)
+        if legacy.is_file():
+            print(f"info: {legacy} is no longer read (the LLM config is in {LLM_CONF_WHERE}): remove it",
+                  file=sys.stderr)
+    elif legacy.is_file():
+        src = ("file", legacy)
+        print(f"info: LLM config read from {legacy}; to share it with the other users of {engine()}, move it into a "
+              f"volume: `openjail llm config push {legacy}` (models_dir must then be an absolute path)", file=sys.stderr)
+    else:
+        src = None
+    _LLM_SOURCE.append(src)
+    return src
+
+
+def llm_any_image():
+    """A local LLM image (any gate version) to read or write the config volume with."""
+    out = subprocess.run([engine(), "images", "--filter", "label=openjail.llm.gate", "--format",
+                          "{{.Repository}}:{{.Tag}}"], capture_output=True, text=True).stdout.split()
+    out = [i for i in out if "<none>" not in i]
+    if not out:
+        sys.exit("no openjail-llm image on this host: `openjail llm build` (or `openjail import`) first")
+    return out[0]
+
+
+def llm_volume_run(image, script, rw=False, stdin=None, user=None):
+    """A short-lived container with the config volume on /c: as root to write it (the volume's top directory belongs
+    to the container's root under both engines; no capability needed), as the user to read it."""
+    ids = container_ids()
+    cmd = [engine(), "run", "--rm", "-i", "--pull", "never", "--network", "none", "--read-only",
+           "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *userns_args(),
+           "--user", user or ("0:0" if rw else f"{ids[0]}:{ids[1]}"),
+           "-v", f"{LLM_CONF_VOLUME}:/c" + ("" if rw else ":ro"), "--entrypoint", "sh", image, "-c", script]
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+
+
+def llm_cache_copy():
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail" / "llm.toml"
+
+
+_LLM_TEXT = []
+
+
+def llm_config_text():
+    """(text, where) of the current config, or exit (read once per command: from the volume, it takes a container)."""
+    if not _LLM_TEXT:
+        _LLM_TEXT.append(_llm_config_text())
+    return _LLM_TEXT[0]
+
+
+def _llm_config_text():
+    src = llm_source()
+    if src is None:
+        sys.exit("no LLM config: `openjail llm init` writes a template, `openjail llm config push FILE` installs it")
+    if src[0] == "file":
+        return src[1].read_text(), str(src[1])
+    if llm_running() and llm_label("openjail.llm.conf") == "volume":
+        r = subprocess.run([engine(), "exec", LLM_NAME, "cat", f"{LLM_CONF_DIR}/llm.toml"], capture_output=True, text=True)
+    else:
+        r = llm_volume_run(llm_any_image(), "cat /c/llm.toml")
+    if r.returncode:
+        sys.exit(f"cannot read the config from {LLM_CONF_WHERE}: {r.stderr.strip()}")
+    with contextlib.suppress(OSError):  # for shell completion (model and instance names), which must not run containers
+        cache = llm_cache_copy()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(r.stdout)
+    return r.stdout, LLM_CONF_WHERE
+
+
+def llm_config(text=None, where=None, shared=None):
+    """[container] from the LLM config (the current one, or `text` from `where`), validated and with defaults; where it
+    comes from is returned too. A shared config (the volume's) needs an absolute models_dir."""
+    if text is None:
+        text, where = llm_config_text()
+    path = where
+    if shared is None:
+        shared = where == LLM_CONF_WHERE
     try:
-        raw = tomllib.loads(path.read_text())
+        raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         sys.exit(f"{path}: {e}")
     c = raw.get("container", {})
@@ -2585,9 +2678,13 @@ def llm_config():
     gpu = c.get("gpu", "amd")
     if gpu not in LLM_BACKEND:
         sys.exit(f"[container] gpu = {gpu!r}: one of {', '.join(LLM_BACKEND)}")
-    models = Path(str(c.get("models_dir", "~/models"))).expanduser()
+    models = str(c.get("models_dir", "~/models"))
+    if shared and not models.startswith("/"):
+        sys.exit(f"[container] models_dir = {models!r} in {path}: an absolute path (this config is shared by the "
+                 "users of the engine, and ~ or a relative path depends on who runs openjail)")
+    models = Path(models).expanduser()
     if not models.is_absolute():
-        models = path.parent / models
+        models = Path(path).parent / models
     ports = {}
     for k, dflt in (("port", LLM_DATA), ("control_port", LLM_CONTROL)):
         v = c.get(k, dflt)
@@ -2626,17 +2723,28 @@ def llm_config():
     return path, raw, {
         "gpu": gpu, "backend": LLM_BACKEND[gpu], "models_dir": models.resolve(),
         "image": c.get("image") or f"{LLM_IMAGE}:{LLM_BACKEND[gpu]}", "bind": bind, "control": control,
-        "env": {str(k): str(v) for k, v in env.items()}, "instances": instances, "explicit": bool(inst_raw), **ports}
+        "env": {str(k): str(v) for k, v in env.items()}, "instances": instances, "explicit": bool(inst_raw),
+        "conf": "volume" if shared else "dir", "where": str(path), **ports}
 
 
 def llm_fp(raw, c):
     """What `restart` applies: [container], [limits] and the models dir. Model tables are re-read by the gate at
     each load and by `openjail llm reload`, so editing them does not call for a restart."""
     key = {"container": raw.get("container"), "limits": raw.get("limits"), "models": str(c["models_dir"]), "mount": "dir"}
+    if c["conf"] == "volume":
+        key["mount"] = "volume"
     if c["explicit"]:  # the instances and their ports (the rest of [instances] follows `reload`)
         key["instances"] = c["instances"]
     key = json.dumps(key, sort_keys=True, default=str)
     return hashlib.sha1(key.encode()).hexdigest()[:10]
+
+
+def llm_conf_mount(c, path):
+    """-v and -e for the config inside a container: the volume, or the file's directory."""
+    if c["conf"] == "volume":
+        return ["-v", f"{LLM_CONF_VOLUME}:{LLM_CONF_DIR}:ro", "-e", f"OPENJAIL_LLM_CONFIG={LLM_CONF_DIR}/llm.toml"]
+    p = Path(path)
+    return ["-v", f"{llm_config_dir(p)}:{LLM_CONF_DIR}:ro", "-e", f"OPENJAIL_LLM_CONFIG={LLM_CONF_DIR}/{p.name}"]
 
 
 def llm_config_dir(path):
@@ -2707,7 +2815,8 @@ def llm_print(status, body):
 
 
 def cmd_llm_init(a):
-    path = llm_config_path()
+    """A config file to edit, from the template, sized for this host; `openjail llm config push` installs it."""
+    path = Path(a.file or "llm.toml").expanduser().resolve()
     if path.exists() and not a.force:
         sys.exit(f"{path} exists (--force to overwrite)")
     src = HERE / "llm" / "llm.example.toml"
@@ -2718,11 +2827,14 @@ def cmd_llm_init(a):
     text, note = llm_init_host(src.read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
-    path.chmod(0o600)
+    path.chmod(0o644)
     if note:
         print(note)
-    print(f"wrote {path}: set gpu, models_dir and [models.*], then `openjail llm build` and `openjail llm up`")
-
+    print(f"wrote {path}: set gpu, models_dir (an absolute path) and [models.*], then `openjail llm config push "
+          f"{a.file or 'llm.toml'}`, `openjail llm build` and `openjail llm up`")
+    src = llm_source()
+    if src and src[0] == "volume":
+        print(f"note: {LLM_CONF_WHERE} already holds a config (pushing replaces it; `openjail llm config pull` gets it)")
 
 def llm_cache_ram(limit_bytes):
     """A --cache-ram (MiB) for a container memory limit: half of what is left after 8 GiB for llama-server's own host
@@ -2756,7 +2868,7 @@ def llm_init_host(template):
 def cmd_llm_build(a):
     backend = a.backend
     if not backend:
-        backend = llm_config()[2]["backend"] if llm_config_path().is_file() else "rocm"
+        backend = llm_config()[2]["backend"] if llm_source() else "rocm"
     ref, commit = a.llama_ref or LLM_PIN[0], a.llama_commit
     if commit is None:
         commit = LLM_PIN[1] if ref == LLM_PIN[0] else ""
@@ -2787,13 +2899,13 @@ def cmd_llm_build(a):
            "--label", f"org.opencontainers.image.version={ref}", str(HERE / "llm"), check=True)
     docker("run", "--rm", "--pull", "never", "--entrypoint", "/opt/llama/llama-server", tags[0], "--version")
     print("tags: " + ", ".join(tags))
-    if llm_config_path().is_file() and not DRY:
+    if llm_source() and not DRY:
         try:
             current = llm_config()[2]["image"]
         except SystemExit:
             current = None
         if current and current not in tags:
-            print(f"note: {llm_config_path()} uses image {current}: to use this build, set image = \"{tags[1]}\" "
+            print(f"note: the LLM config ({llm_config()[2]['where']}) uses image {current}: to use this build, set image = \"{tags[1]}\" "
                   "in [container], then `openjail llm restart`")
 
 
@@ -2892,9 +3004,8 @@ def llm_run_args(path, c):
     gpu = {"amd": lambda: gpu_args("amd"), "nvidia": lambda: ["--gpus", "all"],
            "nvidia-cdi": lambda: ["--device", "nvidia.com/gpu=all"], "nvidia-host": nvidia_host_args,
            "none": lambda: []}[c["gpu"]]()
-    raw = tomllib.loads(path.read_text())
+    raw = tomllib.loads(llm_config_text()[0])
     limits = limit_args(raw.get("limits", {}), str(path))
-    conf_dir = llm_config_dir(path)
     ports = []
     for b in c["bind"]:
         addr = gateway_ip() if b == "docker0" else b
@@ -2912,15 +3023,14 @@ def llm_run_args(path, c):
         env["OPENJAIL_LLM_CONTROL_ON_DATA"] = "1"
     if c["gpu"] != "none":
         env["OPENJAIL_LLM_EXPECT_GPU"] = "1"  # the gate refuses to load on the CPU when llama-server sees no GPU
-    env["OPENJAIL_LLM_CONFIG"] = f"/etc/openjail-llm/conf/{path.name}"
     fp = llm_fp(raw, c)
     return ["run", "-d", "--init", "--pull", "never", "--name", LLM_NAME, "--restart", "unless-stopped", "--stop-timeout", "45",
             "--label", "openjail=1", "--label", "openjail.role=llm", "--label", "openjail.tool=llm",
-            "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}", "--label", "openjail.llm.conf=dir",
+            "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}", "--label", f"openjail.llm.conf={c['conf']}",
             "--user", f"{ids[0]}:{ids[1]}", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *userns_args(), *seccomp_args(),
             *log_args(), *limits, *gpu, *ports,
-            "-v", f"{c['models_dir']}:/models:ro", "-v", f"{conf_dir}:/etc/openjail-llm/conf:ro",
+            "-v", f"{c['models_dir']}:/models:ro", *llm_conf_mount(c, path),
             *env_args(f"{k}={v}" for k, v in env.items()), c["image"]]
 
 
@@ -2956,6 +3066,8 @@ def llm_probe(c):
 
 
 def cmd_llm_up(a):
+    if getattr(a, "config", None):
+        llm_config_push(a.config)
     path, _raw, c = llm_config()
     if llm_running():
         return print(f"{LLM_NAME} is already running (`openjail llm restart` applies config changes)")
@@ -3176,9 +3288,12 @@ def cmd_llm_reload(a):
     if not llm_running():
         return print(f"{LLM_NAME} is not running: `openjail llm up` reads the config")
     llm_gate_check()
-    if llm_label("openjail.llm.conf") != "dir":
+    if llm_label("openjail.llm.conf") not in ("dir", "volume"):
         sys.exit(f"{LLM_NAME} was started by an older openjail (config mounted as a file, which the gate cannot "
                  "re-read reliably): `openjail llm restart` once")
+    if llm_label("openjail.llm.conf") != c["conf"]:
+        sys.exit(f"{LLM_NAME} reads its config from " + ("the volume" if c["conf"] == "dir" else "a file")
+                 + f", this openjail from {path}: `openjail llm restart` once")
     params = {"apply": "0" if a.no_restart else "1"}
     if a.force:
         params["force"] = "1"
@@ -3215,23 +3330,107 @@ def cmd_llm_reload(a):
 def llm_gate_exec(c, args, capture=True):
     """Run the gate script with `args` against the current config: in the running container, else in a throwaway one
     from the configured image (same code and paths as the service)."""
-    path = llm_config_path()
-    running = llm_running()
+    path = c["where"]
+    running = llm_running() and llm_label("openjail.llm.conf") == c["conf"]
     llm_gate_check(None if running else c["image"])
     if running:
         cmd = [engine(), "exec", LLM_NAME, "python3", "/opt/openjail-llm/llm_gate.py", *args]
     else:
         cmd = [engine(), "run", "--rm", "--pull", "never", *userns_args(), "--entrypoint", "python3",
-               "-v", f"{llm_config_dir(path)}:/etc/openjail-llm/conf:ro",
-               "-e", f"OPENJAIL_LLM_CONFIG=/etc/openjail-llm/conf/{path.name}",
-               c["image"], "/opt/openjail-llm/llm_gate.py", *args]
+               *llm_conf_mount(c, path), c["image"], "/opt/openjail-llm/llm_gate.py", *args]
     return subprocess.run(cmd, capture_output=capture, text=True)
 
 
 def cmd_llm_config(a):
+    """check (default): each model's command line; pull [FILE]; push FILE; rollback (to the version before the last
+    push). The config lives in a volume so every user of the engine reads the same one."""
+    if a.action == "pull":
+        text, where = llm_config_text()
+        if not a.file:
+            return sys.stdout.write(text)
+        out = Path(a.file).expanduser()
+        if out.exists() and not a.force:
+            sys.exit(f"{out} exists (--force to overwrite)")
+        out.write_text(text)
+        return print(f"wrote {out} from {where}")
+    if a.action == "push":
+        return llm_config_push(a.file)
+    if a.action == "rollback":
+        return llm_config_rollback()
+    if a.file:
+        sys.exit("openjail llm config [check]: no FILE (pull FILE, push FILE)")
     _path, _raw, c = llm_config()
     r = llm_gate_exec(c, ["--check"] + (["--json"] if a.json else []), capture=False)
     sys.exit(r.returncode)
+
+
+PUSH_SCRIPT = """set -e; umask 022; trap 'rm -f /c/.llm.toml.new' EXIT
+cat > /c/.llm.toml.new
+OPENJAIL_LLM_CONFIG=/c/.llm.toml.new OPENJAIL_LLM_MODELS_DIR=/models python3 /opt/openjail-llm/llm_gate.py --check >/dev/null
+if [ -f /c/llm.toml ]; then
+  if cmp -s /c/llm.toml /c/.llm.toml.new; then echo unchanged; exit 0; fi
+  cp -p /c/llm.toml /c/llm.toml.prev
+fi
+mv /c/.llm.toml.new /c/llm.toml
+echo pushed"""
+
+ROLLBACK_SCRIPT = """set -e
+[ -f /c/llm.toml.prev ] || { echo "no previous version in the volume" >&2; exit 3; }
+mv /c/llm.toml /c/.llm.toml.t; mv /c/llm.toml.prev /c/llm.toml; mv /c/.llm.toml.t /c/llm.toml.prev
+echo rolled back"""
+
+
+def llm_config_push(file):
+    """Validate FILE ([container] here, the rest with the gate of its image) and make it the volume's config; the
+    previous one is kept for `rollback`."""
+    if not file:
+        sys.exit("openjail llm config push FILE")
+    if os.environ.get("OPENJAIL_LLM_CONFIG"):
+        sys.exit("OPENJAIL_LLM_CONFIG is set: openjail reads that file, not the volume (unset it to push)")
+    p = Path(file).expanduser()
+    if not p.is_file():
+        sys.exit(f"{p}: no such file")
+    text = p.read_text()
+    _w, _raw, c = llm_config(text, str(p), shared=True)
+    if subprocess.run([engine(), "image", "inspect", c["image"]], capture_output=True).returncode:
+        sys.exit(f"image {c['image']} not found (it checks the config): `openjail llm build` (or `openjail import`)")
+    llm_gate_check(c["image"])
+    if DRY:
+        return print(f"would push {p} to {LLM_CONF_WHERE}")
+    if not llm_volume_exists():
+        docker("volume", "create", "--label", "openjail=1", "--label", "openjail.role=llm-config", LLM_CONF_VOLUME,
+               capture_output=True, check=True)
+    r = llm_volume_run(c["image"], PUSH_SCRIPT, rw=True, stdin=text)
+    if r.returncode:
+        sys.exit(f"{p}: not pushed: {(r.stderr or r.stdout).strip()}")
+    state = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "pushed"
+    if state == "unchanged":
+        return print(f"{LLM_CONF_WHERE}: already this config")
+    print(f"pushed {p} to {LLM_CONF_WHERE} (previous version kept: `openjail llm config rollback`)")
+    llm_config_applied()
+
+
+def llm_config_rollback():
+    if not llm_volume_exists():
+        sys.exit(f"no {LLM_CONF_WHERE}: nothing to roll back")
+    r = llm_volume_run(llm_any_image(), ROLLBACK_SCRIPT, rw=True)
+    if r.returncode:
+        sys.exit(f"rollback: {(r.stderr or r.stdout).strip()}")
+    print(f"{LLM_CONF_WHERE}: back to the version before the last push (again `rollback` to undo)")
+    llm_config_applied()
+
+
+def llm_config_applied():
+    """After the volume changed: what the running container needs to pick it up."""
+    _LLM_SOURCE.clear()
+    _LLM_TEXT.clear()
+    if not llm_running():
+        return
+    if llm_label("openjail.llm.conf") != "volume":
+        return print(f"{LLM_NAME} still reads its old config file: `openjail llm restart` to use the volume")
+    path, raw, c = llm_config()
+    print("`openjail llm reload` applies it" + (" ([container]/[limits]/instance ports changed: `openjail llm restart`)"
+                                                if llm_label("openjail.fp") != llm_fp(raw, c) else ""))
 
 
 def cmd_llm_logs(a):
@@ -3461,8 +3660,9 @@ def add_llm_parser(s):
         sp.set_defaults(f=f, needs_project=False)
         return sp
 
-    add("init", cmd_llm_init, "write ~/.config/openjail/llm.toml from the template").add_argument(
-        "--force", action="store_true", help="overwrite an existing file")
+    ip = add("init", cmd_llm_init, "write a config to edit (./llm.toml) from the template, sized for this host")
+    ip.add_argument("file", nargs="?", help="where (default ./llm.toml)")
+    ip.add_argument("--force", action="store_true", help="overwrite an existing file")
     bp = add("build", cmd_llm_build, "build the image (llama.cpp from source at a pinned tag)")
     bp.add_argument("--backend", choices=["rocm", "cuda", "cpu"], help="default: from the config's gpu, else rocm")
     bp.add_argument("--llama-ref", help=f"llama.cpp tag (default {LLM_PIN[0]})")
@@ -3473,7 +3673,8 @@ def add_llm_parser(s):
     bp.add_argument("--cuda-archs", help='CUDA architectures (default "86-real;89-real;89-virtual")')
     bp.add_argument("--rocm-runtime", choices=["full", "trim"], default="full",
                     help="trim: only the ROCm libraries llama.cpp uses and the --gpu-targets kernels (tags end in -trim)")
-    add("up", cmd_llm_up, "start the container (models load on the first request)")
+    add("up", cmd_llm_up, "start the container (models load on the first request)").add_argument(
+        "--config", metavar="FILE", help="push FILE first (`openjail llm config push FILE`)")
     add("down", cmd_llm_down, "stop and remove the container (llama-server is stopped first)")
     add("restart", cmd_llm_restart, "down + up: applies [container]/[limits] changes (models: `reload`)")
     st = add("status", cmd_llm_status, "gate state, lease, loaded model (per instance)")
@@ -3499,8 +3700,13 @@ def add_llm_parser(s):
     rl = add("reload", cmd_llm_reload, "re-read the config; restart the loaded model if its settings changed")
     rl.add_argument("--no-restart", action="store_true", help="only re-read (the next load uses the new settings)")
     rl.add_argument("--force", action="store_true", help="restart even if requests are running (they are cut)")
-    add("config", cmd_llm_config, "check the config and print each model's llama-server command line").add_argument(
-        "--json", action="store_true")
+    cf = add("config", cmd_llm_config, "check the config (each model's llama-server command); pull, push, rollback")
+    cf.add_argument("action", nargs="?", default="check", choices=["check", "pull", "push", "rollback"],
+                    help=f"pull [FILE]: the config ({LLM_CONF_WHERE}) to FILE or stdout; push FILE: validate and "
+                         "install it, previous kept; rollback: back to the previous")
+    cf.add_argument("file", nargs="?")
+    cf.add_argument("--json", action="store_true", help="check: as JSON")
+    cf.add_argument("--force", action="store_true", help="pull: overwrite FILE")
     add("history", cmd_llm_history, "recent loads, stops, failures, pauses (with VRAM per GPU)").add_argument(
         "--instance", help="only this instance")
     bn = add("bench", cmd_llm_bench, "llama-bench on a model, GPUs freed meanwhile; temperatures/power sampled")
@@ -3603,9 +3809,18 @@ def complete_containers(prefix, **_):
         return []
 
 
+def llm_completion_text():
+    """The LLM config for completion, without starting a container: $OPENJAIL_LLM_CONFIG, else the copy the last
+    command saved from the volume, else the pre-volume file."""
+    p, cache = llm_config_path(), llm_cache_copy()
+    if os.environ.get("OPENJAIL_LLM_CONFIG") or not cache.is_file():
+        return p.read_text()
+    return cache.read_text()
+
+
 def complete_models(prefix, **_):
     try:
-        models = tomllib.loads(llm_config_path().read_text()).get("models", {})
+        models = tomllib.loads(llm_completion_text()).get("models", {})
         return [m for m in ["default", *models] if m.startswith(prefix)]
     except Exception:
         return []
@@ -3613,7 +3828,7 @@ def complete_models(prefix, **_):
 
 def complete_instances(prefix, **_):
     try:
-        return [i for i in tomllib.loads(llm_config_path().read_text()).get("instances", {}) if i.startswith(prefix)]
+        return [i for i in tomllib.loads(llm_completion_text()).get("instances", {}) if i.startswith(prefix)]
     except Exception:
         return []
 

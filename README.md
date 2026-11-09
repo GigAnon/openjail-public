@@ -78,6 +78,7 @@ openjail list [-a]
 openjail exec COMMAND...      # run a command in the running container (scripts, no TTY needed)
 openjail bash|stop [container]
 openjail llm init|build|up|down|restart|status|logs   # the host's inference container (llama-server + gate), see llm/README.md
+openjail llm config [pull|push FILE|rollback]          # its config, in a volume shared by the engine's users
 openjail llm pause|resume|unload|load                 # its gate: pause inference, free the GPUs, (re)load a model
 openjail llm config|reload|history                    # model command lines and warnings; apply config edits; lifecycle
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled

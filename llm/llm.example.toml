@@ -1,8 +1,10 @@
 # openjail-llm: one inference container per host (`openjail llm ...`).
-# Default location: ~/.config/openjail/llm.toml (or $OPENJAIL_LLM_CONFIG). `openjail llm init` writes this file.
-# Its directory is mounted read-only into the container (keep the file in a directory of its own). [container] and
-# [limits] are read by the openjail script (`openjail llm restart` applies them); [gate], [server] and [models.*] by the
-# gate inside the container, which re-reads them at each model load (`openjail llm reload` applies them at once).
+# `openjail llm init` writes this file (./llm.toml); `openjail llm config push FILE` installs it in the volume
+# openjail-llm-config, shared by every user of the engine and mounted read-only into the container (`config pull` gets
+# it back, `config rollback` returns to the previous version). With $OPENJAIL_LLM_CONFIG, that file is used instead
+# (its directory mounted). [container] and [limits] are read by the openjail script (`openjail llm restart` applies
+# them); [gate], [server], [models.*] and [instances.*] by the gate inside the container, which re-reads them at each
+# model load (`openjail llm reload` applies them at once).
 
 [container]
 # amd: ROCm image.
@@ -14,8 +16,9 @@
 # none: CPU image.
 # Pick GPUs with env CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (check the numbering first).
 gpu = "amd"
-# Host directory with the GGUF files, mounted read-only at /models.
-models_dir = "~/models"
+# Host directory with the GGUF files, mounted read-only at /models. An absolute path (the config is shared: ~ would
+# depend on who runs openjail); readable by whoever runs `openjail llm up` (the container runs as that user).
+models_dir = "/path/to/models"
 # Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
 # image = "openjail/llm:rocm"
 # Inference port (without [instances]), published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
