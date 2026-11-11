@@ -45,7 +45,7 @@ COPY --chmod=755 opencode /usr/local/bin/opencode
 # Baked plugins (offline-ready): `plugin add` into a throwaway HOME, keep its config entry and npm cache.
 # openjail copies /opt/openjail/seed into the project's home at start. Build with --plugin SPEC to change the set.
 # cockpit's "run subagents in the background" guidance is switched off by default (it misleads the agents).
-ARG PLUGINS="opencode-cockpit@0.11.0"
+ARG PLUGINS="opencode-cockpit@0.11.2"
 LABEL openjail.plugins="$PLUGINS"
 RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HOME/.config/opencode" \
     /opt/openjail/seed/.cache/opencode /opt/openjail/seed/.config; \
