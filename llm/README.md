@@ -5,7 +5,8 @@ free the GPUs on request. Jails reach it at `host.docker.internal:11435`, plain
 opencode on the host at `127.0.0.1:11435`.
 
 ```
-openjail llm init        # ~/.config/openjail/llm.toml from llm.example.toml: set gpu, models_dir, [models.*]
+openjail llm init        # ./llm.toml from llm.example.toml: set gpu, models_dir, [models.*]
+openjail llm config push llm.toml   # validated, into the volume openjail-llm-config (every user of the engine reads it)
 openjail llm build       # image from source: openjail/llm:<llama.cpp tag>-<backend><version> and :<backend>
 openjail llm up          # container openjail-llm (restart policy unless-stopped); the model loads on first use
 openjail llm status      # gate state, lease, loaded model
@@ -14,6 +15,13 @@ openjail llm resume --token me --load default
 openjail llm logs -f
 openjail llm down
 ```
+
+Config: `openjail llm config` (check: each model's command line), `config pull [FILE]`, `config push FILE` (checked by
+the image's gate first; the previous version is kept), `config rollback`; then `openjail llm reload` (or `restart` for
+`[container]`, `[limits]`, instance ports; `status` says which). Writes go through a short-lived container running as
+the container's root with no capabilities (the volume's top directory belongs to it under Docker and rootless Podman);
+the files are 0644. `$OPENJAIL_LLM_CONFIG=FILE` bypasses the volume. Before the volume: `~/.config/openjail/llm.toml`,
+still read (with a note) until the first push. Under rootless Podman the volume is per user, like the container.
 
 opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:11435/v1` in a jail; the model id is the
 `[models.<name>]` name.
@@ -45,8 +53,13 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
   asleep hangs or crashes it); `idle_unload` in `[gate]` does the same job from outside.
 - **`pause?unload=1`** pauses, waits for running requests (`drain_timeout`), then unloads: one operation, so nothing
   reloads the model in between. Busy at the deadline: 409, still paused, model kept; `force=1` cuts running requests.
+- **Instances** (`[instances.<name>]`): several llama-servers in the one container, each with its own data port,
+  lease, loaded model and statistics, a subset of the `[models.*]`, and its own `env` (GPU selection) and `args`.
+  `/gate/*` take `instance=`; pause, resume and unload without it act on every instance (leases all or nothing), load
+  finds the instance from the model. `openjail llm status/pause/resume/unload/load/history/bench` take `--instance`.
+  Without `[instances]`: one instance, as before. Details: [gate/API.md](gate/API.md#instances).
 - Differences from the previous gate: `/gate/resume-and-load` respects the lease (409 when another token holds it; a
-  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 2`, `backend`, `inflight`;
+  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 3`, `instances`, `inflight`;
   the default state is `running`; no Ollama-native `/api/*`.
 
 ## NVIDIA without the container toolkit
@@ -76,8 +89,7 @@ tell this apart from a gate that does not answer, and give the rule:
 ## Podman
 
 `openjail llm` follows openjail's engine choice (rootless Podman when it works, else Docker; `OPENJAIL_ENGINE`
-forces one). Under rootless Podman the container runs with `--userns=keep-id` (your `llm.toml` stays readable at mode
-600), `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
+forces one). Under rootless Podman the container runs with `--userns=keep-id`, `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
 and `gpu = "nvidia"` (Docker's runtime) is refused: use `nvidia-host` or `nvidia-cdi`. Podman jails reach the server
 through the host's docker0 address, so `bind = ["docker0"]` needs Docker installed alongside for now; a Podman-only
 host is an open item. The restart policy survives a reboot only with `systemctl --user enable
@@ -121,7 +133,7 @@ below the limit (e.g. 8192 there).
 ## Offline (air-gapped) hosts
 
 `openjail export --llm openjail/llm:cuda -o bundle.tar` adds the LLM image and `llm/` to the bundle; `openjail import`
-loads it and says so; `openjail llm init` then works from the extracted bundle. Model files are not in the bundle.
+loads it and says so; `openjail llm init` and `openjail llm config push` then work from the extracted bundle. Model files are not in the bundle.
 
 ## Performance notes (measurements: [BENCHMARKS.md](BENCHMARKS.md))
 
@@ -165,14 +177,15 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   load) and per GPU: VRAM, temperatures (edge, hotspot, memory), power and cap, clock, load, fan (AMD from sysfs;
   NVIDIA from nvidia-smi when mounted). `openjail llm history`: loads, stops, failures, pauses, with VRAM per GPU after
   each load and stop.
-- **`openjail llm bench [MODEL]`**: pauses the gate and unloads (refused if someone else holds a pause), runs
+- **`openjail llm bench [MODEL] [--instance NAME]`**: pauses every instance and unloads (refused if someone else
+  holds a pause), runs
   `llama-bench` in the container with the model's split, tensor split, KV type, devices and env (`-p`, `-n`, `-d`
-  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads the
-  model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
+  depths, `-r`, `--args '...'` for more), samples GPU temperatures, power and clocks every 2 s, resumes and reloads each
+  instance's model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
   saves results and provenance (image, args, env, samples) to `~/.local/share/openjail/llm-bench/`. llama-bench has no
   speculative decoding and no projector: MTP gains do not show there, compare like with like.
 
 ## Not done yet
 
-Several instances per host, the config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
+The config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
 "host"`.

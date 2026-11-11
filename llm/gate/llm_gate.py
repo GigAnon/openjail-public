@@ -60,8 +60,13 @@ Control plane (all parameters are query-string parameters unless noted):
     temperatures, power, clocks; NVIDIA: nvidia-smi); recent lifecycle events (loads, stops, failures,
     pauses, with VRAM per GPU after loads and stops).
 
+Instances: with [instances.<name>] tables, one llama-server per instance, each with its own data port (its `port`),
+pause lease and loaded model, from a subset of the [models.*] (`models`), with its own `env` and `args` (after the
+model's: the instance wins). /gate/* take instance=; pause/resume/unload without it apply to every instance. Without
+[instances], one implicit instance "default" on the data port: the api_version 2 gate. See API.md, Instances.
+
 Configuration: TOML file (OPENJAIL_LLM_CONFIG, default /etc/openjail-llm/llm.toml) with [gate],
-[server] and [models.<name>] tables; see llm.example.toml. Models have typed keys (ctx, parallel, kv,
+[server], [models.<name>] and [instances.<name>] tables; see llm.example.toml. Models have typed keys (ctx, parallel, kv,
 split, tensor_split, mtp, mmproj, env, extends...) turned into llama-server flags, plus raw args;
 `llm_gate.py --check` prints the resulting command lines and warnings, `--bench-args MODEL` the
 equivalent llama-bench arguments. Environment overrides:
@@ -107,10 +112,10 @@ from aiohttp import (
 )
 from aiohttp.abc import AbstractAccessLogger
 
-API_VERSION = 2
+API_VERSION = 3
 # What the openjail script can expect from this gate (config keys, endpoints): bumped with each such change and
 # stamped on the image (label openjail.llm.gate); `openjail llm up` refuses an image older than it needs.
-GATE_VERSION = 3
+GATE_VERSION = 4
 
 # The container's own cgroup (cgroup namespace): memory limit, peak and out-of-memory kills.
 CGROUP = Path(os.environ.get("OPENJAIL_LLM_CGROUP", "/sys/fs/cgroup"))
@@ -231,10 +236,30 @@ class ModelConfig:
     warnings: list = field(default_factory=list)
 
 
+INSTANCE_KEYS = {"models", "default", "port", "env", "args"}
+# Device-selection variables: two instances that select the same device (or none) share its VRAM.
+DEVICE_VARS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES")
+
+
+@dataclass
+class InstanceConfig:
+    """One llama-server process with its own data port, lease and models (a subset of [models.*])."""
+    name: str
+    models: list[str]
+    default_model: str
+    port: int                            # data port, inside the container (and published as is)
+    backend_port: int
+    env: dict = field(default_factory=dict)   # wins over the model's env
+    args: list[str] = field(default_factory=list)  # after the model's args (wins for repeated flags)
+
+
 @dataclass
 class Settings:
     models: dict[str, ModelConfig]
     default_model: str
+    instances: dict[str, InstanceConfig] = field(default_factory=dict)
+    explicit_instances: bool = False     # [instances.*] tables (else one implicit "default" instance)
+    warnings: list = field(default_factory=list)  # config-wide (instances sharing a device...)
     command: list[str] = field(default_factory=lambda: ["/opt/llama/llama-server"])
     server_args: list[str] = field(default_factory=list)
     default_state: str = "running"
@@ -264,7 +289,15 @@ class Settings:
     def data_path(self, f: str) -> str:
         return f if f.startswith("/") else str(Path(self.models_dir) / f)
 
-    def typed_args(self, m: ModelConfig) -> list[str]:
+    def instance(self, inst: Optional[InstanceConfig]) -> InstanceConfig:
+        return inst or next(iter(self.instances.values()))
+
+    def env_for(self, m: ModelConfig, inst: Optional[InstanceConfig] = None) -> dict:
+        """llama-server's extra environment: the model's, then the instance's (the container's [container] env is
+        the process environment underneath)."""
+        return {**m.env, **self.instance(inst).env}
+
+    def typed_args(self, m: ModelConfig, extra: tuple = ()) -> list[str]:
         out: list[str] = []
         if m.ctx is not None:
             out += ["--ctx-size", str(m.ctx * (m.parallel or 1))]
@@ -288,26 +321,55 @@ class Settings:
             out += ["--mmproj", self.data_path(m.mmproj)]
         if m.image_min_tokens is not None:
             out += ["--image-min-tokens", str(m.image_min_tokens)]
-        if not m.fit and not _has_flag(self.server_args + m.args, MODEL_KEYS["fit"]):
+        if not m.fit and not _has_flag(self.server_args + m.args + list(extra), MODEL_KEYS["fit"]):
             out += ["-fit", "off"]
         return out
 
-    def command_for(self, m: ModelConfig) -> list[str]:
+    def command_for(self, m: ModelConfig, inst: Optional[InstanceConfig] = None) -> list[str]:
+        inst = self.instance(inst)
         return [
             *self.command,
             "--model", self.model_path(m),
             "--host", "127.0.0.1",
-            "--port", str(self.backend_port),
+            "--port", str(inst.backend_port),
             "--alias", m.name,
             "--no-webui",
             *self.server_args,
-            *self.typed_args(m),
+            *self.typed_args(m, tuple(inst.args)),
             *m.args,
+            *inst.args,
         ]
 
-    def bench_args(self, m: ModelConfig) -> tuple[list[str], list[str]]:
+    def primary_models(self) -> list[str]:
+        return self.instance(None).models
+
+    def instances_of(self, model: str) -> list[str]:
+        return [i.name for i in self.instances.values() if model in i.models]
+
+    def resolve(self, model: Optional[str], instance: Optional[str]) -> tuple[InstanceConfig, str]:
+        """The instance and model a request names: the instance given, else the only one serving the model, else the
+        only instance. Raises ConfigError (an unknown name, or an ambiguous request)."""
+        if instance is not None and instance not in self.instances:
+            raise ConfigError(f"unknown instance {instance!r}; known: {', '.join(self.instances)}")
+        if model is not None and model != "default" and model not in self.models:
+            raise ConfigError(f"unknown model {model!r}; known: {', '.join(self.models)}")
+        if instance is None:
+            owners = self.instances_of(model) if model not in (None, "default") else list(self.instances)
+            if len(owners) != 1:
+                raise AmbiguousInstance(f"several instances serve {model!r}: name one (instance=, one of {', '.join(owners)})"
+                                  if model not in (None, "default") else
+                                  f"several instances: name one (instance=, one of {', '.join(owners)})")
+            instance = owners[0]
+        inst = self.instances[instance]
+        if model in (None, "default"):
+            model = inst.default_model
+        if model not in inst.models:
+            raise ConfigError(f"instance {instance!r} does not serve {model!r}; it serves {', '.join(inst.models)}")
+        return inst, model
+
+    def bench_args(self, m: ModelConfig, inst: Optional[InstanceConfig] = None) -> tuple[list[str], list[str]]:
         """llama-bench arguments equivalent to the model's llama-server setup, and what cannot be carried over."""
-        all_args = self.server_args + m.args
+        all_args = self.server_args + m.args + self.instance(inst).args
         out = ["-m", self.model_path(m)]
         skipped = []
         ngl = m.gpu_layers if m.gpu_layers is not None else _flag_value(all_args, MODEL_KEYS["gpu_layers"])
@@ -482,14 +544,7 @@ def parse_model(name: str, m: dict, server_args: list[str]) -> ModelConfig:
             raise ConfigError(f"{where}: fit is set, so -fit cannot be in args too")
         mc.fit = m["fit"]
     if "env" in m:
-        env = m["env"]
-        if not isinstance(env, dict) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool)
-                                                for v in env.values()):
-            raise ConfigError(f"{where} env: a table of strings")
-        for k in env:
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or k.startswith("OPENJAIL_LLM_") or k == "LD_PRELOAD":
-                raise ConfigError(f"{where} env: {k!r} is not allowed")
-        mc.env = {k: str(v) for k, v in env.items()}
+        mc.env = _env_table(m["env"], where)
     mc.warnings = model_warnings(mc, server_args)
     return mc
 
@@ -536,7 +591,7 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path}: {e}")
 
-    unknown = set(raw) - {"gate", "server", "models", "container", "limits"}
+    unknown = set(raw) - {"gate", "server", "models", "container", "limits", "instances"}
     if unknown:
         raise ConfigError(f"unknown table(s): {', '.join(sorted(unknown))}")
 
@@ -552,10 +607,15 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     for name in models_raw:
         models[name] = parse_model(name, resolve_extends(name, models_raw), server_args)
     defaults = [m.name for m in models.values() if m.default]
+    instances_raw = raw.get("instances")
+    if instances_raw is not None and (not isinstance(instances_raw, dict) or not instances_raw):
+        raise ConfigError("[instances]: one [instances.<name>] table per llama-server")
     if len(models) == 1:
         default_model = next(iter(models))
     elif len(defaults) == 1:
         default_model = defaults[0]
+    elif instances_raw:
+        default_model = ""  # set below: the first instance's default
     else:
         raise ConfigError("with several models, exactly one needs default = true")
 
@@ -604,11 +664,113 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     s.models_dir = env.get("OPENJAIL_LLM_MODELS_DIR", s.models_dir)
     s.control_on_data = _truthy(env.get("OPENJAIL_LLM_CONTROL_ON_DATA"))
     s.expect_gpu = _truthy(env.get("OPENJAIL_LLM_EXPECT_GPU"))
+    if instances_raw:
+        s.explicit_instances = True
+        s.instances = parse_instances(instances_raw, s)
+        if not s.default_model:
+            s.default_model = next(iter(s.instances.values())).default_model
+    else:
+        s.instances = {"default": InstanceConfig("default", list(models), default_model, s.data_port, s.backend_port)}
+    s.warnings = instance_warnings(s, env)
     return s
 
 
+def _env_table(env, where: str) -> dict:
+    if not isinstance(env, dict) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                                            for v in env.values()):
+        raise ConfigError(f"{where} env: a table of strings")
+    for k in env:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or k.startswith("OPENJAIL_LLM_") or k == "LD_PRELOAD":
+            raise ConfigError(f"{where} env: {k!r} is not allowed")
+    return {k: str(v) for k, v in env.items()}
+
+
+def parse_instances(raw: dict, s: Settings) -> dict[str, InstanceConfig]:
+    out: dict[str, InstanceConfig] = {}
+    ports: dict[int, str] = {}
+    n = len(raw)
+    for i, (name, t) in enumerate(raw.items()):
+        where = f"[instances.{name}]"
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            raise ConfigError(f"{where}: instance names use letters, digits and . _ -")
+        if not isinstance(t, dict):
+            raise ConfigError(f"{where}: a table")
+        unknown = set(t) - INSTANCE_KEYS
+        if unknown:
+            raise ConfigError(f"{where}: unknown key(s) {', '.join(sorted(unknown))}; known: "
+                              f"{', '.join(sorted(INSTANCE_KEYS))}")
+        names = _str_list(t.get("models", []), f"{where} models")
+        if not names:
+            raise ConfigError(f"{where} models: the [models.*] names this instance can load")
+        for m in names:
+            if m not in s.models:
+                raise ConfigError(f"{where} models: unknown model {m!r}; known: {', '.join(s.models)}")
+        if len(set(names)) != len(names):
+            raise ConfigError(f"{where} models: listed twice")
+        if "default" in t:
+            default = t["default"]
+            if default not in names:
+                raise ConfigError(f"{where} default: one of its models ({', '.join(names)})")
+        elif len(names) == 1:
+            default = names[0]
+        else:
+            flagged = [m for m in names if s.models[m].default]
+            if len(flagged) != 1:
+                raise ConfigError(f"{where}: several models, so default = \"<one of them>\" is needed")
+            default = flagged[0]
+        if "port" not in t:
+            raise ConfigError(f"{where}: port is required (its inference port, e.g. 11435)")
+        port = _int(t["port"], f"{where} port", 1)
+        if port > 65535:
+            raise ConfigError(f"{where} port: a port number")
+        if port in ports:
+            raise ConfigError(f"{where} port {port}: already used by [instances.{ports[port]}]")
+        if port == s.control_port:
+            raise ConfigError(f"{where} port {port}: that is the control port")
+        if s.backend_port <= port < s.backend_port + n:
+            raise ConfigError(f"{where} port {port}: reserved for llama-server ({s.backend_port}-{s.backend_port + n - 1})")
+        ports[port] = name
+        args = _str_list(t.get("args", []), f"{where} args")
+        check_args(args, f"{where} args")
+        for m in names:
+            mc = s.models[m]
+            for key, flags in MODEL_KEYS.items():
+                v = getattr(mc, key, None)
+                if not flags or v is None or (key == "fit" and not v):
+                    continue
+                clash = [a.split("=", 1)[0] for a in args if a.split("=", 1)[0] in flags]
+                if clash:
+                    raise ConfigError(f"{where}: model {m} sets {key}, so {clash[0]} cannot be in the instance's args")
+        env = _env_table(t["env"], where) if "env" in t else {}
+        out[name] = InstanceConfig(name, names, default, port, s.backend_port + i, env, args)
+    return out
+
+
+def instance_warnings(s: Settings, env) -> list[str]:
+    """Instances that will compete for the same GPU memory (same device, or no device selection at all)."""
+    if len(s.instances) < 2:
+        return []
+    w = []
+    picks: dict[str, list[str]] = {}
+    for inst in s.instances.values():
+        sel = next(((v, inst.env[v]) for v in DEVICE_VARS if v in inst.env), None)
+        if sel is None:
+            sel = next(((v, env[v]) for v in DEVICE_VARS if env.get(v)), None)
+        if sel is None:
+            w.append(f"instance {inst.name}: no device selection (env {DEVICE_VARS[0]} or {DEVICE_VARS[2]}...): "
+                     "it sees every GPU, shared with the other instances")
+            continue
+        for dev in sel[1].split(","):
+            picks.setdefault(f"{sel[0]}={dev.strip()}", []).append(inst.name)
+    for dev, names in picks.items():
+        if len(names) > 1:
+            w.append(f"instances {', '.join(names)} share {dev}: their models must fit in its VRAM together")
+    return w
+
+
 RELOADABLE = ("models", "default_model", "command", "server_args", "default_ttl", "idle_unload", "load_timeout",
-              "drain_timeout", "stop_timeout", "stall_log", "connect_timeout", "failure_backoff", "allowed")
+              "drain_timeout", "stop_timeout", "stall_log", "connect_timeout", "failure_backoff", "allowed",
+              "instances", "warnings")
 
 
 def refresh_settings(s: Settings) -> bool:
@@ -617,6 +779,9 @@ def refresh_settings(s: Settings) -> bool:
     if not s.config_path:
         return False
     new = load_settings(s.config_path, s.env_source)
+    layout = lambda x: [(i.name, i.port, i.backend_port) for i in x.instances.values()]  # noqa: E731
+    if layout(new) != layout(s):
+        raise ConfigError("the instances or their ports changed: those apply at start (`openjail llm restart`)")
     changed = False
     for attr in RELOADABLE:
         if getattr(new, attr) != getattr(s, attr):
@@ -792,8 +957,9 @@ class Backend:
     Loads run as their own task: a client that disconnects while waiting does not cancel the load
     (the next request would otherwise start it again). Every process operation holds _op_lock."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, name: Optional[str] = None):
         self.s = settings
+        self.name = name or next(iter(settings.instances))
         self.phase = "stopped"
         self.model: Optional[str] = None         # model of the current (or last failed) process
         self.preferred: Optional[str] = None     # last model loaded through /gate/load or resume
@@ -818,6 +984,19 @@ class Backend:
         self.props: Optional[dict] = None        # what llama-server reports after a load (/props)
         self.history: deque = deque(maxlen=50)   # lifecycle events, newest last
 
+    @property
+    def inst(self) -> InstanceConfig:
+        return self.s.instances[self.name]  # names and ports are fixed at start; the rest follows reloads
+
+    @property
+    def models(self) -> dict[str, ModelConfig]:
+        return {n: self.s.models[n] for n in self.inst.models}
+
+    @property
+    def tag(self) -> str:
+        """Log prefix: the instance name, when there are several."""
+        return f"[{self.name}] " if len(self.s.instances) > 1 else ""
+
     def event(self, kind: str, **fields) -> None:
         """Record a lifecycle event (with VRAM per GPU for loads and stops)."""
         e = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": kind, **fields}
@@ -837,12 +1016,15 @@ class Backend:
                 s = load_settings(s.config_path, s.env_source)
             except ConfigError:
                 return True
+        inst = s.instances.get(self.name)
         m = s.models.get(self.model or "")
-        return m is None or s.command_for(m) != self.cmd or m.env != self.cmd_env
+        if inst is None or m is None or m.name not in inst.models:
+            return True
+        return s.command_for(m, inst) != self.cmd or s.env_for(m, inst) != self.cmd_env
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.s.backend_port}"
+        return f"http://127.0.0.1:{self.inst.backend_port}"
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
@@ -880,8 +1062,8 @@ class Backend:
     async def ensure(self, name: Optional[str] = None, explicit: bool = False) -> str:
         """Make `name` (default: the loaded model, else the default model) the running model and
         return its name. Raises BackendError when it cannot be loaded."""
-        if name is not None and name not in self.s.models:
-            raise BackendError(400, "unknown_model", f"unknown model {name!r}; known: {', '.join(self.s.models)}")
+        if name is not None and name not in self.models:
+            raise BackendError(400, "unknown_model", f"unknown model {name!r}; known: {', '.join(self.models)}")
         if explicit and name is not None:
             self.preferred = name  # what a lazy load brings back after an unload or a crash
         while True:
@@ -895,11 +1077,11 @@ class Backend:
                     self.last_error = f"config error: {e}"
                     self.event("config_error", detail=str(e))
                     raise BackendError(500, "config_error", f"{self.s.config_path}: {e}")
-                if name is not None and name not in self.s.models:
-                    raise BackendError(400, "unknown_model", f"unknown model {name!r}; known: {', '.join(self.s.models)}")
-                if self.preferred not in self.s.models:
+                if name is not None and name not in self.models:
+                    raise BackendError(400, "unknown_model", f"unknown model {name!r}; known: {', '.join(self.models)}")
+                if self.preferred not in self.models:
                     self.preferred = None
-                target = name or self.preferred or self.s.default_model
+                target = name or self.preferred or self.inst.default_model
                 if (not explicit and self.phase == "failed" and self.failed_at is not None
                         and target == self.model
                         and time.monotonic() - self.failed_at < self.s.failure_backoff):
@@ -946,11 +1128,12 @@ class Backend:
             if self.alive():
                 await self._kill(f"switching to {target}")
             m = self.s.models[target]
-            cmd = self.s.command_for(m)
-            log.info("starting llama-server for %s: %s%s", target,
-                     "".join(f"{k}={v} " for k, v in m.env.items()), " ".join(cmd))
+            cmd = self.s.command_for(m, self.inst)
+            env = self.s.env_for(m, self.inst)
+            log.info("%sstarting llama-server for %s: %s%s", self.tag, target,
+                     "".join(f"{k}={v} " for k, v in env.items()), " ".join(cmd))
             for w in m.warnings:
-                log.warning("config, model %s: %s", target, w)
+                log.warning("%sconfig, model %s: %s", self.tag, target, w)
             self.event("load", model=target)
             self.phase = "starting"
             self.model = target
@@ -958,7 +1141,7 @@ class Backend:
             self.ready_at = None
             self._expected_exit = False
             try:
-                await self._check_devices()
+                await self._check_devices(env)
             except BackendError as e:
                 self._failed(e.message)
                 raise
@@ -970,12 +1153,12 @@ class Backend:
                 self.proc = await asyncio.create_subprocess_exec(
                     *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT, start_new_session=True,
-                    env={**os.environ, **m.env} if m.env else None)
+                    env={**os.environ, **env} if env else None)
             except OSError as e:
                 self._failed(f"cannot start {cmd[0]}: {e}")
                 raise BackendError(502, "backend_start_failed", self.last_error)
             self.loads += 1
-            self.cmd, self.cmd_env, self.props = cmd, dict(m.env), None
+            self.cmd, self.cmd_env, self.props = cmd, dict(env), None
             self._reader = asyncio.create_task(self._pump(self.proc))
             self._watch_task = asyncio.create_task(self._watch(self.proc))
             try:
@@ -992,7 +1175,7 @@ class Backend:
             self.phase = "ready"
             self.last_error = None
             self.props = await self._props()
-            log.info("model %s ready after %.1fs (pid %d)%s", target, self.load_seconds, self.proc.pid,
+            log.info("%smodel %s ready after %.1fs (pid %d)%s", self.tag, target, self.load_seconds, self.proc.pid,
                      "; " + describe_props(self.props) if self.props else "")
             self.event("ready", model=target, seconds=round(self.load_seconds, 1))
 
@@ -1040,7 +1223,7 @@ class Backend:
             return
         msg = oom_message(code, getattr(self, "_oom_before", None)) or (
             f"llama-server exited unexpectedly with code {code}" + await self._error_tail())
-        log.error("%s (model %s)", msg, self.model)
+        log.error("%s%s (model %s)", self.tag, msg, self.model)
         self._failed(msg)
         self.event("crashed", model=self.model, detail=msg)
 
@@ -1048,15 +1231,23 @@ class Backend:
         """Copy llama-server's output to the gate's stdout as it comes, keeping the last lines."""
         partial = b""
         out = sys.stdout.buffer
+        prefix = self.tag.encode()
         while True:
             chunk = await proc.stdout.read(65536)
             if not chunk:
                 break
-            out.write(chunk)
+            *lines, rest = (partial + chunk).split(b"\n")
+            if prefix:  # several instances: whole lines, each with its instance's name
+                out.write(b"".join(prefix + line + b"\n" for line in lines))
+            else:
+                out.write(chunk)
             out.flush()
-            *lines, partial = (partial + chunk).split(b"\n")
+            partial = rest
             self._out.extend(line.decode("utf-8", "replace").rstrip() for line in lines)
         if partial:
+            if prefix:
+                out.write(prefix + partial + b"\n")
+                out.flush()
             self._out.append(partial.decode("utf-8", "replace").rstrip())
 
     async def _error_tail(self) -> str:
@@ -1068,7 +1259,7 @@ class Backend:
         tail = list(dict.fromkeys(found))[-3:]  # last three distinct
         return (": " + " | ".join(l[:240] for l in tail)) if tail else " (see the container log)"
 
-    async def _check_devices(self) -> None:
+    async def _check_devices(self, env: Optional[dict] = None) -> None:
         """When the container was started for a GPU, refuse to load on the CPU: llama.cpp silently falls back to it
         when its GPU backend cannot load (missing libraries) or sees no device. Checked once, until it succeeds."""
         if not self.s.expect_gpu or self.devices:
@@ -1076,7 +1267,8 @@ class Backend:
         try:
             p = await asyncio.create_subprocess_exec(
                 *self.s.command, "--list-devices", stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, **env} if env else None)
             raw, _ = await asyncio.wait_for(p.communicate(), 120)
         except (OSError, asyncio.TimeoutError) as e:
             raise BackendError(502, "backend_start_failed", f"llama-server --list-devices failed: {e}")
@@ -1091,7 +1283,7 @@ class Backend:
                                "in the container `llama-server --list-devices`"
                                + ("; it said: " + " | ".join(hints) if hints else ""))
         self.devices = devices
-        log.info("devices seen by llama-server: %s", "; ".join(devices))
+        log.info("%sdevices seen by llama-server: %s", self.tag, "; ".join(devices))
 
     def _failed(self, msg: str) -> None:
         if self.phase != "failed" or self.last_error != msg:
@@ -1108,17 +1300,17 @@ class Backend:
             return
         self._expected_exit = True
         started = time.monotonic()
-        log.info("stopping llama-server pid %d (%s)", proc.pid, reason)
+        log.info("%sstopping llama-server pid %d (%s)", self.tag, proc.pid, reason)
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), self.s.stop_timeout)
         except asyncio.TimeoutError:
-            log.warning("llama-server pid %d still running after %.0fs: SIGKILL", proc.pid, self.s.stop_timeout)
+            log.warning("%sllama-server pid %d still running after %.0fs: SIGKILL", self.tag, proc.pid, self.s.stop_timeout)
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()
-        log.info("llama-server pid %d stopped in %.1fs (exit %s)", proc.pid, time.monotonic() - started,
+        log.info("%sllama-server pid %d stopped in %.1fs (exit %s)", self.tag, proc.pid, time.monotonic() - started,
                  proc.returncode)
         self.phase = "stopped"
         self.ready_at = None
@@ -1148,10 +1340,11 @@ def _retrieve(task: asyncio.Task) -> None:
 # ============================================================================
 
 class GateHTTPError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, code: Optional[str] = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code
 
 
 class ClientDisconnected(Exception):
@@ -1240,61 +1433,62 @@ def json_response(status: int, obj) -> web.Response:
                              headers={"Cache-Control": "no-store"})
 
 
-class Gate:
-    def __init__(self, settings: Settings):
-        self.s = settings
-        self.state = GateState(settings.default_state)
-        self.backend = Backend(settings)
-        self.session: Optional[ClientSession] = None
+class AmbiguousInstance(ConfigError):
+    """A control request that applies to one instance, without saying which, while there are several."""
+
+
+def aggregate(states) -> str:
+    states = set(states)
+    return states.pop() if len(states) == 1 else "mixed"
+
+
+def cache_ram_mib(s: Settings, inst: InstanceConfig) -> Optional[int]:
+    """The most host RAM llama-server's prompt cache may take in this instance (MiB, the largest of its models;
+    llama.cpp's default is 8192), or None when one of them is unlimited (-1)."""
+    most = 0
+    for name in inst.models:
+        v = _int_or_none(_flag_value(s.server_args + s.models[name].args + inst.args, ("-cram", "--cache-ram")))
+        v = 8192 if v is None else v
+        if v < 0:
+            return None
+        most = max(most, v)
+    return most
+
+
+def memory_warnings(s: Settings, limit: Optional[int]) -> list[str]:
+    if not limit:
+        return []
+    per = {i.name: cache_ram_mib(s, i) for i in s.instances.values()}
+    if any(v is None for v in per.values()):
+        return [f"--cache-ram -1 (unlimited) under a container memory limit of {gib(limit)}: the prompt cache can grow "
+                "until the container is OOM-killed"]
+    total = sum(per.values()) * 2**20
+    if total < limit * 0.75:
+        return []
+    what = ", ".join(f"{n} {v} MiB" for n, v in per.items()) if len(per) > 1 else f"{total // 2**20} MiB"
+    return [f"prompt caches (--cache-ram: {what}) can take {gib(total)} of host RAM, against a container limit of "
+            f"{gib(limit)}, on top of each llama-server's own memory: lower --cache-ram or raise [limits] memory"]
+
+
+class Instance:
+    """One llama-server behind its own data port: lease, process, in-flight accounting, statistics."""
+
+    def __init__(self, gate: "Gate", name: str):
+        self.gate = gate
+        self.s = gate.s
+        self.name = name
+        self.state = GateState(self.s.default_state)
+        self.backend = Backend(self.s, name)
         self.inflight = 0
         self._idle = asyncio.Event()
         self._idle.set()
         self.last_activity = time.monotonic()
-        self._request_ids = itertools.count(1)
-        self._idle_task: Optional[asyncio.Task] = None
         self.stats: deque = deque(maxlen=200)    # per-request statistics from llama-server's timings
         self.requests_total = 0
 
-    # -- lifecycle -----------------------------------------------------------
-
-    async def startup(self) -> None:
-        self.session = ClientSession(
-            connector=TCPConnector(limit=100, limit_per_host=100, keepalive_timeout=30),
-            timeout=ClientTimeout(total=None, connect=self.s.connect_timeout,
-                                  sock_connect=self.s.connect_timeout, sock_read=None),
-            auto_decompress=False,
-        )
-        await self.backend.startup()
-        self._idle_task = asyncio.create_task(self._idle_loop())
-
-    async def shutdown(self) -> None:
-        self.state.close()
-        if self._idle_task:
-            self._idle_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._idle_task
-        await self.backend.close()
-        if self.session is not None:
-            await self.session.close()
-            self.session = None
-
-    def apps(self) -> tuple[web.Application, web.Application]:
-        data = web.Application(client_max_size=self.s.max_body)
-        control = web.Application(client_max_size=1024 * 1024)
-        for app in (control, data) if self.s.control_on_data else (control,):
-            app.router.add_get("/gate/status", self.gate_status)
-            app.router.add_post("/gate/pause", self.gate_pause)
-            app.router.add_post("/gate/resume", self.gate_resume)
-            app.router.add_post("/gate/unload", self.gate_unload)
-            app.router.add_post("/gate/load", self.gate_load)
-            app.router.add_post("/gate/resume-and-load", self.gate_resume_and_load)
-            app.router.add_post("/gate/reload", self.gate_reload)
-        for app in (control, data):
-            app.router.add_get("/healthz", self.healthz)
-        data.router.add_route("*", "/{path:.*}", self.handle_data)
-        return data, control
-
-    # -- in-flight accounting ------------------------------------------------
+    @property
+    def cfg(self) -> InstanceConfig:
+        return self.s.instances[self.name]
 
     def _enter(self) -> None:
         self.inflight += 1
@@ -1319,20 +1513,146 @@ class Gate:
                 await asyncio.wait_for(self._idle.wait(), left)
         return True, await self.backend.stop(reason)
 
-    async def _idle_loop(self) -> None:
-        while True:
-            await asyncio.sleep(max(0.25, min(5.0, (self.s.idle_unload or 20) / 4)))
-            if (self.s.idle_unload > 0 and self.backend.ready() and self.inflight == 0
-                    and time.monotonic() - self.last_activity >= self.s.idle_unload):
-                log.info("no inference for %.0fs ([gate] idle_unload): unloading %s",
-                         time.monotonic() - self.last_activity, self.backend.model)
-                await self.backend.stop("idle")
-
-    # -- helpers -------------------------------------------------------------
-
     def lease_fields(self) -> dict:
         remaining = self.state.remaining()
         return {"holder": self.state.holder, "expires_in": None if remaining is None else round(remaining, 3)}
+
+    def mark(self, event: str, **fields) -> None:
+        self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": event, **fields})
+
+    def status(self) -> dict:
+        return {
+            "state": self.state.state,
+            **(self.lease_fields() if self.state.paused else {}),
+            "inflight": self.inflight,
+            "idle_for": round(time.monotonic() - self.last_activity, 1) if self.inflight == 0 else 0.0,
+            "port": self.cfg.port,
+            "models": list(self.cfg.models),
+            "default": self.cfg.default_model,
+            "env": self.cfg.env,
+            "backend": self.backend.status(),
+            "requests": {"total": self.requests_total, "last": self.stats[-1] if self.stats else None,
+                         "recent": summarize_stats(list(self.stats)[-50:])},
+            "history": list(self.backend.history)[-20:],
+            "upstream": self.backend.url,
+            "gate": f"http://{self.s.listen}:{self.cfg.port}",
+        }
+
+    def model_meta(self, m: ModelConfig) -> dict:
+        """What a client may want before choosing (and loading) a model: from the config, or once the model is loaded,
+        what llama-server reports (`source`)."""
+        args = self.s.server_args + m.args + self.cfg.args
+        ctx = m.ctx or _int_or_none(_flag_value(args, MODEL_KEYS["ctx"]))
+        slots = m.parallel or _int_or_none(_flag_value(args, MODEL_KEYS["parallel"]))
+        if ctx and not m.ctx and slots:
+            ctx //= slots  # --ctx-size in args is the whole pool
+        meta = {"default": m.name == self.cfg.default_model, "loaded": self.backend.ready(m.name),
+                "ctx": ctx, "slots": slots,
+                "vision": bool(m.mmproj or _has_flag(args, MODEL_KEYS["mmproj"])),
+                "mtp": bool(m.mtp or _flag_value(args, MODEL_KEYS["mtp"]) == "draft-mtp"),
+                "source": "config"}
+        p = self.backend.props if meta["loaded"] else None
+        if p:
+            meta.update(ctx=p.get("ctx_per_slot") or ctx, slots=p.get("slots") or slots,
+                        vision="vision" in (p.get("modalities") or []), source="loaded")
+        return meta
+
+    def models_list(self) -> list[dict]:
+        return [{"id": m.name, "object": "model", "created": 0, "owned_by": "openjail-llm", "meta": self.model_meta(m)}
+                for m in self.backend.models.values()]
+
+    def held_by_other(self, token: Optional[str]) -> bool:
+        return self.state.paused and self.state.holder != token
+
+
+class Gate:
+    def __init__(self, settings: Settings):
+        self.s = settings
+        self.instances: dict[str, Instance] = {n: Instance(self, n) for n in settings.instances}
+        self.session: Optional[ClientSession] = None
+        self._request_ids = itertools.count(1)
+        self._idle_task: Optional[asyncio.Task] = None
+
+    # A single instance (no [instances] tables) is the v2 gate: these name it.
+    @property
+    def primary(self) -> Instance:
+        return next(iter(self.instances.values()))
+
+    @property
+    def state(self) -> GateState:
+        return self.primary.state
+
+    @property
+    def backend(self) -> Backend:
+        return self.primary.backend
+
+    @property
+    def inflight(self) -> int:
+        return sum(i.inflight for i in self.instances.values())
+
+    @property
+    def single(self) -> bool:
+        return len(self.instances) == 1
+
+    # -- lifecycle -----------------------------------------------------------
+
+    async def startup(self) -> None:
+        self.session = ClientSession(
+            connector=TCPConnector(limit=100, limit_per_host=100, keepalive_timeout=30),
+            timeout=ClientTimeout(total=None, connect=self.s.connect_timeout,
+                                  sock_connect=self.s.connect_timeout, sock_read=None),
+            auto_decompress=False,
+        )
+        for i in self.instances.values():
+            await i.backend.startup()
+        self._idle_task = asyncio.create_task(self._idle_loop())
+
+    async def shutdown(self) -> None:
+        for i in self.instances.values():
+            i.state.close()
+        if self._idle_task:
+            self._idle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._idle_task
+        await asyncio.gather(*(i.backend.close() for i in self.instances.values()))
+        if self.session is not None:
+            await self.session.close()
+            self.session = None
+
+    def apps(self) -> tuple[dict[str, web.Application], web.Application]:
+        """One data application per instance (served on its port), and the control application."""
+        control = web.Application(client_max_size=1024 * 1024)
+        datas = {}
+        for inst in self.instances.values():
+            data = web.Application(client_max_size=self.s.max_body)
+            data.router.add_get("/healthz", self.healthz)
+            datas[inst.name] = data
+        for app in (control, *datas.values()) if self.s.control_on_data else (control,):
+            app.router.add_get("/gate/status", self.gate_status)
+            app.router.add_post("/gate/pause", self.gate_pause)
+            app.router.add_post("/gate/resume", self.gate_resume)
+            app.router.add_post("/gate/unload", self.gate_unload)
+            app.router.add_post("/gate/load", self.gate_load)
+            app.router.add_post("/gate/resume-and-load", self.gate_resume_and_load)
+            app.router.add_post("/gate/reload", self.gate_reload)
+        control.router.add_get("/healthz", self.healthz)
+        for inst in self.instances.values():
+            async def handle(request, inst=inst):
+                return await self.handle_data(inst, request)
+            datas[inst.name].router.add_route("*", "/{path:.*}", handle)
+        return datas, control
+
+    async def _idle_loop(self) -> None:
+        while True:
+            await asyncio.sleep(max(0.25, min(5.0, (self.s.idle_unload or 20) / 4)))
+            for i in list(self.instances.values()):
+                if (self.s.idle_unload > 0 and i.backend.ready() and i.inflight == 0
+                        and time.monotonic() - i.last_activity >= self.s.idle_unload):
+                    log.info("%sno inference for %.0fs ([gate] idle_unload): unloading %s", i.backend.tag,
+                             time.monotonic() - i.last_activity, i.backend.model)
+                    await i.backend.stop("idle")
+
+    # -- helpers -------------------------------------------------------------
 
     @staticmethod
     def parse_token(request: web.Request) -> Optional[str]:
@@ -1367,6 +1687,25 @@ class Gate:
             return False
         raise GateHTTPError(400, f"{name} must be 1 or 0")
 
+    def targets(self, request: web.Request) -> list[Instance]:
+        """The instances a pause, resume or unload applies to: instance=<name>, else all of them."""
+        name = request.query.get("instance")
+        if name is None or name == "":
+            return list(self.instances.values())
+        if name not in self.instances:
+            raise GateHTTPError(400, f"unknown instance {name!r}; known: {', '.join(self.instances)}")
+        return [self.instances[name]]
+
+    def resolve(self, request: web.Request, model: Optional[str]) -> tuple[Instance, str]:
+        """The instance and model a load names (instance=<name>, else the only instance serving the model)."""
+        try:
+            inst, model = self.s.resolve(model, request.query.get("instance") or None)
+        except AmbiguousInstance as e:
+            raise GateHTTPError(400, str(e), "instance_required")
+        except ConfigError as e:
+            raise GateHTTPError(400, str(e))
+        return self.instances[inst.name], model
+
     async def read_model(self, request: web.Request, required: bool) -> Optional[str]:
         body = await request.read()
         try:
@@ -1378,36 +1717,44 @@ class Gate:
             return None
         if not isinstance(model, str) or not model:
             raise GateHTTPError(400, "JSON body must contain a non-empty 'model'")
-        if model == "default":
-            return self.s.default_model
-        if model not in self.s.models:
-            raise GateHTTPError(400, f"unknown model {model!r}; known: {', '.join(self.s.models)}")
         return model
 
-    def held_by_other(self, token: Optional[str]) -> bool:
-        return self.state.paused and self.state.holder != token
+    @staticmethod
+    def error(e: GateHTTPError) -> web.Response:
+        return json_response(e.status, {"error": e.code or e.message, **({"message": e.message} if e.code else {})})
 
-    def held_response(self) -> web.Response:
-        return json_response(409, {"error": "gate_held_by_other", "state": "paused", **self.lease_fields()})
+    def scope(self, insts: list[Instance], fields) -> dict:
+        """Per-instance details of a response that covered several instances (or any, with [instances] tables)."""
+        if len(insts) == 1 and not self.s.explicit_instances:
+            return {}
+        return {"instances": {i.name: fields(i) for i in insts}}
 
-    def backend_error(self, e: BackendError) -> web.Response:
-        return json_response(e.status, {"error": e.code, "message": e.message, "state": self.state.state,
-                                        "backend": self.backend.status()})
+    @staticmethod
+    def held_response(blocked: list[Instance]) -> web.Response:
+        i = blocked[0]
+        return json_response(409, {"error": "gate_held_by_other", "state": "paused", **i.lease_fields(),
+                                   "instance": i.name})
 
-    async def load_response(self, name: Optional[str], previous: Optional[str] = None,
+    @staticmethod
+    def backend_error(inst: Instance, e: BackendError) -> web.Response:
+        return json_response(e.status, {"error": e.code, "message": e.message, "state": inst.state.state,
+                                        "instance": inst.name, "backend": inst.backend.status()})
+
+    async def load_response(self, inst: Instance, target: str, previous: Optional[str] = None,
                             drain_timeout: Optional[float] = None) -> web.Response:
-        target = name or self.s.default_model
-        if self.backend.alive() and self.backend.model != target:
-            stopped, _ = await self.drain_and_stop(drain_timeout or self.s.drain_timeout, False,
+        b = inst.backend
+        if b.alive() and b.model != target:
+            stopped, _ = await inst.drain_and_stop(drain_timeout or self.s.drain_timeout, False,
                                                    f"switching to {target}")
             if not stopped:
-                return json_response(409, {"error": "busy", "inflight": self.inflight, "state": self.state.state,
+                return json_response(409, {"error": "busy", "inflight": inst.inflight, "state": inst.state.state,
+                                           "instance": inst.name,
                                            "message": "requests still running; retry, or unload with force=1"})
         try:
-            loaded = await self.backend.ensure(target, explicit=True)
+            loaded = await b.ensure(target, explicit=True)
         except BackendError as e:
-            return self.backend_error(e)
-        body = {"state": self.state.state, "model": loaded, "backend": self.backend.status()}
+            return self.backend_error(inst, e)
+        body = {"state": inst.state.state, "model": loaded, "instance": inst.name, "backend": b.status()}
         if previous is not None:
             body["previous"] = previous
         return json_response(200, body)
@@ -1415,32 +1762,40 @@ class Gate:
     # -- control endpoints ---------------------------------------------------
 
     async def healthz(self, request: web.Request) -> web.Response:
-        return json_response(200, {"ok": True, "state": self.state.state, "phase": self.backend.phase})
+        insts = self.instances.values()
+        return json_response(200, {"ok": True, "state": aggregate(i.state.state for i in insts),
+                                   "phase": aggregate(i.backend.phase for i in insts),
+                                   **({} if self.single else {"phases": {i.name: i.backend.phase for i in insts}})})
 
     async def gate_status(self, request: web.Request) -> web.Response:
-        lease = self.lease_fields() if self.state.paused else {}
-        return json_response(200, {
+        insts = list(self.instances.values())
+        mem = await asyncio.to_thread(cgroup_memory)
+        body = {
             "api_version": API_VERSION,
-            "state": self.state.state,
-            **lease,
+            "state": aggregate(i.state.state for i in insts),
             "default_ttl": self.s.default_ttl,
             "inflight": self.inflight,
-            "idle_for": round(time.monotonic() - self.last_activity, 1) if self.inflight == 0 else 0.0,
             "idle_unload": self.s.idle_unload or None,
-            "backend": self.backend.status(),
-            "models": [{"id": m.name, "default": m.name == self.s.default_model, "warnings": m.warnings}
+            "instances": {i.name: i.status() for i in insts},
+            "models": [{"id": m.name, "default": any(m.name == i.cfg.default_model for i in insts),
+                        "instances": self.s.instances_of(m.name), "warnings": m.warnings}
                        for m in self.s.models.values()],
-            "requests": {"total": self.requests_total, "last": self.stats[-1] if self.stats else None,
-                         "recent": summarize_stats(list(self.stats)[-50:])},
+            "warnings": self.s.warnings + memory_warnings(self.s, mem.get("max")),
+            "memory": mem,
             "gpus": await asyncio.to_thread(gpu_readings),
-            "history": list(self.backend.history)[-20:],
             "control_on_data": self.s.control_on_data,
-            "upstream": self.backend.url,
-            "gate": f"http://{self.s.listen}:{self.s.data_port}",
             "paused_blocks_model_loading": True,
             "http": {"server": "aiohttp", "persistent_connections": True, "handler_cancellation": True},
             "apis": {"openai_compatible": "/v1/*", "anthropic": "/v1/messages"},
-        })
+        }
+        if self.single:  # api_version 2 fields, for clients written against one instance
+            one = body["instances"][insts[0].name]
+            body.update({k: one[k] for k in ("backend", "requests", "history", "upstream", "gate", "idle_for")})
+            body.update({k: one[k] for k in ("holder", "expires_in") if k in one})
+        elif all(i.state.paused for i in insts) and len({i.state.holder for i in insts}) == 1:
+            body.update(min((i.lease_fields() for i in insts),  # one lease holder on every instance
+                            key=lambda f: math.inf if f["expires_in"] is None else f["expires_in"]))
+        return json_response(200, body)
 
     async def gate_pause(self, request: web.Request) -> web.Response:
         try:
@@ -1449,195 +1804,216 @@ class Gate:
             unload = self.parse_flag(request, "unload")
             force = self.parse_flag(request, "force")
             drain = self.parse_seconds(request, "drain_timeout", self.s.drain_timeout)
+            insts = self.targets(request)
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
+            return self.error(e)
 
-        previous, owned = self.state.pause(token, ttl)
+        # all or nothing: a pause held by another token on any of the instances leaves them all as they are
+        blocked = [i for i in insts if i.held_by_other(token)]
+        owned = not blocked
+        previous = {}
         if not owned:
-            log.info("pause by %r ignored: already paused by %r", token, self.state.holder)
-        elif previous == "paused":
-            log.debug("pause lease renewed: holder=%r ttl=%s", token, ttl)
+            log.info("pause by %r ignored: %s already paused by %r", token, blocked[0].name, blocked[0].state.holder)
+            previous = {i.name: i.state.state for i in insts}
         else:
-            log.info("gate paused: holder=%r ttl=%s", token, ttl)
-            self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "paused", "holder": token})
-
-        body = {"state": "paused", "previous": previous, **self.lease_fields(), "owned": owned}
+            for i in insts:
+                previous[i.name], _ = i.state.pause(token, ttl)
+                if previous[i.name] == "paused":
+                    log.debug("%spause lease renewed: holder=%r ttl=%s", i.backend.tag, token, ttl)
+                else:
+                    log.info("%sgate paused: holder=%r ttl=%s", i.backend.tag, token, ttl)
+                    i.mark("paused", holder=token)
+        lease = (blocked or insts)[0]
+        body = {"state": aggregate(i.state.state for i in insts), "previous": aggregate(previous.values()),
+                **lease.lease_fields(), "owned": owned}
         if unload and owned:
-            stopped, model = await self.drain_and_stop(drain, force, f"pause by {token!r}")
-            if not stopped:
+            done = await asyncio.gather(*(i.drain_and_stop(drain, force, f"pause by {token!r}") for i in insts))
+            stopped = {i.name: r for i, r in zip(insts, done)}
+            busy = [i for i in insts if not stopped[i.name][0]]
+            body.update(self.scope(insts, lambda i: {"previous": previous[i.name], "unloaded": stopped[i.name][0],
+                                                     "model": stopped[i.name][1], "inflight": i.inflight}))
+            if busy:
                 log.info("pause by %r: %d request(s) still running after %.0fs; model kept", token,
-                         self.inflight, drain)
-                return json_response(409, {"error": "busy", "inflight": self.inflight, **body, "unloaded": False,
-                                           **self.lease_fields()})
-            body.update(self.lease_fields(), unloaded=True, model=model, state=self.state.state)
+                         sum(i.inflight for i in busy), drain)
+                return json_response(409, {"error": "busy", "inflight": sum(i.inflight for i in busy), **body,
+                                           "unloaded": False, **lease.lease_fields()})
+            models = [m for _ok, m in done if m]
+            body.update(lease.lease_fields(), unloaded=True, model=done[0][1] if len(insts) == 1 else None,
+                        unloaded_models=models, state=aggregate(i.state.state for i in insts))
+        else:
+            body.update(self.scope(insts, lambda i: {"previous": previous[i.name], "state": i.state.state,
+                                                     **i.lease_fields()}))
         return json_response(200, body)
+
+    def _resume(self, insts: list[Instance], token: Optional[str], how: str) -> str:
+        previous = {}
+        for i in insts:
+            holder = i.state.holder
+            previous[i.name] = i.state.resume()
+            if previous[i.name] == "paused":
+                log.info("%sgate resumed by %r%s (pause holder was %r)", i.backend.tag, token, how, holder)
+                i.mark("resumed", by=token)
+        return aggregate(previous.values())
 
     async def gate_resume(self, request: web.Request) -> web.Response:
         try:
             token = self.parse_token(request)
+            insts = self.targets(request)
             load = request.query.get("load")
-            if load is not None:
-                load = self.s.default_model if load in ("", "default") else load
-                if load not in self.s.models:
-                    raise GateHTTPError(400, f"unknown model {load!r}; known: {', '.join(self.s.models)}")
+            target = self.resolve(request, load or None) if load is not None else None
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
-
-        if token is not None and self.held_by_other(token):
-            log.info("resume by %r refused: pause held by %r", token, self.state.holder)
-            return self.held_response()
-        holder = self.state.holder
-        previous = self.state.resume()
-        if previous == "paused":
-            log.info("gate resumed by %r (pause holder was %r)", token, holder)
-            self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "resumed", "by": token})
-        if load is not None:
-            return await self.load_response(load, previous=previous)
+            return self.error(e)
+        blocked = [i for i in insts if i.held_by_other(token)] if token is not None else []
+        if blocked:
+            log.info("resume by %r refused: %s paused by %r", token, blocked[0].name, blocked[0].state.holder)
+            return self.held_response(blocked)
+        previous = self._resume(insts, token, "")
+        if target is not None:
+            return await self.load_response(*target, previous=previous)
         return json_response(200, {"state": "running", "previous": previous})
 
     async def gate_unload(self, request: web.Request) -> web.Response:
         try:
             force = self.parse_flag(request, "force")
             drain = self.parse_seconds(request, "drain_timeout", self.s.drain_timeout)
+            insts = self.targets(request)
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
-        stopped, model = await self.drain_and_stop(drain, force, "unload")
-        if not stopped:
-            return json_response(409, {"error": "busy", "inflight": self.inflight, "unloaded": False,
-                                       "state": self.state.state})
-        return json_response(200, {"unloaded": model is not None, "model": model, "state": self.state.state,
-                                   "unloaded_models": [model] if model else []})
+            return self.error(e)
+        done = await asyncio.gather(*(i.drain_and_stop(drain, force, "unload") for i in insts))
+        models = [m for _ok, m in done if m]
+        state = aggregate(i.state.state for i in insts)
+        per = self.scope(insts, lambda i: {"unloaded": done[insts.index(i)][0], "model": done[insts.index(i)][1]})
+        if not all(ok for ok, _m in done):
+            return json_response(409, {"error": "busy", "inflight": sum(i.inflight for i in insts), "unloaded": False,
+                                       "state": state, "unloaded_models": models, **per})
+        return json_response(200, {"unloaded": bool(models), "model": models[0] if models else None, "state": state,
+                                   "unloaded_models": models, **per})
 
     async def gate_load(self, request: web.Request) -> web.Response:
         try:
             token = self.parse_token(request)
-            model = await self.read_model(request, required=False)
+            inst, model = self.resolve(request, await self.read_model(request, required=False))
             drain = self.parse_seconds(request, "drain_timeout", self.s.drain_timeout)
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
-        if self.held_by_other(token):
-            return self.held_response()
-        return await self.load_response(model, drain_timeout=drain)
+            return self.error(e)
+        if inst.held_by_other(token):
+            return self.held_response([inst])
+        return await self.load_response(inst, model, drain_timeout=drain)
 
     async def gate_reload(self, request: web.Request) -> web.Response:
         """Re-read the config now. With apply=1, a loaded model whose command line (or env) changed is restarted
-        once idle (not while the gate is paused: it then restarts at its next load, which re-reads anyway)."""
+        once idle (not while its instance is paused: it then restarts at its next load, which re-reads anyway)."""
         try:
             apply = self.parse_flag(request, "apply")
             force = self.parse_flag(request, "force")
             drain = self.parse_seconds(request, "drain_timeout", self.s.drain_timeout)
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
+            return self.error(e)
         try:
             changed = refresh_settings(self.s)
         except ConfigError as e:
             return json_response(400, {"error": "config_error", "message": f"{self.s.config_path}: {e}"})
-        b = self.backend
-        loaded = b.model if b.alive() else None
-        stale = b.config_changed()
+        per = {}
+        for i in self.instances.values():
+            b = i.backend
+            loaded = b.model if b.alive() else None
+            per[i.name] = {"loaded": loaded, "loaded_config_changed": b.config_changed(), "restarted": False,
+                           "state": i.state.state}
+            i.mark("reloaded", changed=changed)
+            log.info("%sconfig re-read: %s; loaded model %s%s", b.tag, "changed" if changed else "unchanged", loaded,
+                     " is out of date" if per[i.name]["loaded_config_changed"] else "")
+        status = 200
         body = {"reloaded": True, "changed": changed, "models": list(self.s.models), "default": self.s.default_model,
                 "warnings": {m.name: m.warnings for m in self.s.models.values() if m.warnings},
-                "loaded": loaded, "loaded_config_changed": stale, "restarted": False, "state": self.state.state}
-        self.backend.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "reloaded",
-                                     "changed": changed})
-        log.info("config re-read: %s; loaded model %s%s", "changed" if changed else "unchanged", loaded,
-                 " is out of date" if stale else "")
-        if not (apply and stale):
-            return json_response(200, body)
-        if self.state.paused:
-            body["message"] = "gate paused: the model restarts with the new config at its next load"
-            return json_response(200, body)
-        stopped, _ = await self.drain_and_stop(drain, force, "config reload")
-        if not stopped:
-            return json_response(409, {**body, "error": "busy", "inflight": self.inflight,
-                                       "message": "requests still running; retry, or force=1"})
-        target = loaded if loaded in self.s.models else None
-        try:
-            body["model"] = await b.ensure(target, explicit=target is not None)
-        except BackendError as e:
-            return self.backend_error(e)
-        body.update(restarted=True, backend=b.status())
-        return json_response(200, body)
+                "config_warnings": self.s.warnings}
+        for i in self.instances.values():
+            r = per[i.name]
+            if not (apply and r["loaded_config_changed"]):
+                continue
+            if i.state.paused:
+                r["message"] = "paused: the model restarts with the new config at its next load"
+                continue
+            stopped, _ = await i.drain_and_stop(drain, force, "config reload")
+            if not stopped:
+                status = 409
+                r.update(error="busy", inflight=i.inflight, message="requests still running; retry, or force=1")
+                continue
+            target = r["loaded"] if r["loaded"] in i.cfg.models else None
+            try:
+                r["model"] = await i.backend.ensure(target, explicit=target is not None)
+            except BackendError as e:
+                status = max(status, e.status)
+                r.update(error=e.code, message=e.message)
+                continue
+            r.update(restarted=True, backend=i.backend.status())
+        if self.single:
+            body.update(per[self.primary.name])
+            if status == 409:
+                body["error"] = "busy"
+            elif status >= 400 and "error" in body:
+                body["backend"] = self.backend.status()
+        body.update(self.scope(list(self.instances.values()), lambda i: per[i.name]))
+        return json_response(status, body)
 
     async def gate_resume_and_load(self, request: web.Request) -> web.Response:
         try:
             token = self.parse_token(request)
-            model = await self.read_model(request, required=True)
+            inst, model = self.resolve(request, await self.read_model(request, required=True))
+            insts = self.targets(request)
         except GateHTTPError as e:
-            return json_response(e.status, {"error": e.message})
-        if self.held_by_other(token):
-            log.info("resume-and-load by %r refused: pause held by %r", token, self.state.holder)
-            return self.held_response()
-        holder = self.state.holder
-        previous = self.state.resume()
-        log.info("resume-and-load: model=%s (pause holder was %r)", model, holder)
-        return await self.load_response(model, previous=previous)
+            return self.error(e)
+        blocked = [i for i in insts if i.held_by_other(token)]
+        if blocked:
+            log.info("resume-and-load by %r refused: %s paused by %r", token, blocked[0].name, blocked[0].state.holder)
+            return self.held_response(blocked)
+        previous = self._resume(insts, token, f" (resume-and-load {model})")
+        return await self.load_response(inst, model, previous=previous)
 
     # -- data plane ----------------------------------------------------------
 
-    def model_meta(self, m: ModelConfig) -> dict:
-        """What a client may want before choosing (and loading) a model: from the config, or once the model is loaded,
-        what llama-server reports (`source`)."""
-        args = self.s.server_args + m.args
-        ctx = m.ctx or _int_or_none(_flag_value(args, MODEL_KEYS["ctx"]))
-        slots = m.parallel or _int_or_none(_flag_value(args, MODEL_KEYS["parallel"]))
-        if ctx and not m.ctx and slots:
-            ctx //= slots  # --ctx-size in args is the whole pool
-        meta = {"default": m.name == self.s.default_model, "loaded": self.backend.ready(m.name),
-                "ctx": ctx, "slots": slots,
-                "vision": bool(m.mmproj or _has_flag(args, MODEL_KEYS["mmproj"])),
-                "mtp": bool(m.mtp or _flag_value(args, MODEL_KEYS["mtp"]) == "draft-mtp"),
-                "source": "config"}
-        p = self.backend.props if meta["loaded"] else None
-        if p:
-            meta.update(ctx=p.get("ctx_per_slot") or ctx, slots=p.get("slots") or slots,
-                        vision="vision" in (p.get("modalities") or []), source="loaded")
-        return meta
-
     def models_list(self) -> list[dict]:
-        return [{"id": m.name, "object": "model", "created": 0, "owned_by": "openjail-llm", "meta": self.model_meta(m)}
-                for m in self.s.models.values()]
+        return self.primary.models_list()
 
-    async def handle_data(self, request: web.Request) -> web.StreamResponse:
+    async def handle_data(self, inst: Instance, request: web.Request) -> web.StreamResponse:
         path, method = request.path, request.method
         if method == "GET" and path in ("/v1/models", "/models"):
-            return json_response(200, {"object": "list", "data": self.models_list()})
+            return json_response(200, {"object": "list", "data": inst.models_list()})
         if method == "GET" and path.startswith("/v1/models/"):
-            for m in self.models_list():
+            for m in inst.models_list():
                 if m["id"] == path[len("/v1/models/"):]:
                     return json_response(200, m)
             return json_response(404, {"error": {"message": "model not found", "type": "not_found_error"}})
         if (method, path) not in self.s.allowed:
             return json_response(404, {"error": "not_allowed", "path": path,
                                        "message": "this endpoint is not exposed by the openjail-llm gate"})
-        if self.state.paused:
+        if inst.state.paused:
             return json_response(423, {"error": "llm_gate_paused",
                                        "message": "inference/model-loading requests are disabled",
-                                       "state": self.state.state})
+                                       "state": inst.state.state})
         try:
             body = await request.read()
         except web.HTTPRequestEntityTooLarge:
             return json_response(413, {"error": "Request body too large"})
-        self._enter()
+        inst._enter()
         try:
             try:
-                await self.backend.ensure()
+                await inst.backend.ensure()
             except BackendError as e:
-                return self.backend_error(e)
-            return await self.proxy_request(request, body)
+                return self.backend_error(inst, e)
+            return await self.proxy_request(inst, request, body)
         finally:
-            self._leave()
+            inst._leave()
 
-    async def proxy_request(self, request: web.Request, body: bytes) -> web.StreamResponse:
+    async def proxy_request(self, inst: Instance, request: web.Request, body: bytes) -> web.StreamResponse:
         if self.session is None:
             return json_response(503, {"error": "gate_not_ready"})
-        upstream_url = self.backend.url + request.path_qs
+        upstream_url = inst.backend.url + request.path_qs
         # Authorization is deliberately not forwarded: the gate is the boundary, llama-server has no keys.
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() in ("content-type", "accept", "user-agent")}
 
         request_id = next(self._request_ids)
-        tag = f"#{request_id} {request.method} {request.path}"
+        tag = f"{inst.backend.tag}#{request_id} {request.method} {request.path}"
         started = time.monotonic()
         headers_at = first_chunk_at = last_chunk_at = None
         max_gap = 0.0
@@ -1685,7 +2061,7 @@ class Gate:
                     bytes_out += len(chunk)
                     tail = (tail + chunk)[-65536:]
                     last_chunk_at = time.monotonic()
-                    self.last_activity = last_chunk_at
+                    inst.last_activity = last_chunk_at
                     if first_chunk_at is None:
                         first_chunk_at = last_chunk_at
                         log.info("%s first chunk forwarded after %.1fs (%d bytes)", tag, first_chunk_at - started,
@@ -1697,7 +2073,7 @@ class Gate:
                 total = time.monotonic() - started
                 log.info("%s done in %.1fs: status=%d bytes=%d longest gap=%.1fs", tag, total,
                          upstream.status, bytes_out, max_gap)
-                self.requests_total += 1
+                inst.requests_total += 1
                 timings = extract_timings(tail) if upstream.status == 200 else None
                 if timings:
                     streamed = "text/event-stream" in upstream.headers.get("Content-Type", "")
@@ -1706,8 +2082,8 @@ class Gate:
                         ttft = first_chunk_at - started
                     elif isinstance(timings.get("prompt_ms"), (int, float)):
                         ttft = timings["prompt_ms"] / 1000  # not streamed: prompt processing time
-                    st = request_stats(timings, ttft, total, self.backend.model)
-                    self.stats.append(st)
+                    st = request_stats(timings, ttft, total, inst.backend.model)
+                    inst.stats.append(st)
                     log.info("%s stats: %s", tag, describe_stats(st))
                 return response
 
@@ -1735,7 +2111,7 @@ class Gate:
         except (ClientConnectionError, asyncio.TimeoutError) as e:
             log.warning("%s upstream connection failure after %.1fs: %s", tag, time.monotonic() - started, e)
             return self.upstream_failure(request, response, 502, {"error": "backend_unreachable", "detail": str(e),
-                                                                   "backend": self.backend.status()})
+                                                                   "backend": inst.backend.status()})
 
         except Exception as e:  # noqa: BLE001 - last resort, logged with traceback
             log.exception("%s proxy error", tag)
@@ -1782,19 +2158,26 @@ class AccessLogger(AbstractAccessLogger):
 async def serve(settings: Settings) -> None:
     gate = Gate(settings)
     await gate.startup()
-    data_app, control_app = gate.apps()
+    data_apps, control_app = gate.apps()
     runners = []
+    single = len(settings.instances) == 1
+    listeners = [(app, settings.instances[name].port, "data" if single else f"data [{name}]")
+                 for name, app in data_apps.items()] + [(control_app, settings.control_port, "control")]
     try:
-        for app, port, what in ((data_app, settings.data_port, "data"), (control_app, settings.control_port, "control")):
+        for app, port, what in listeners:
             runner = web.AppRunner(app, handler_cancellation=True, access_log=log,
                                    access_log_class=AccessLogger)
             await runner.setup()
             await web.TCPSite(runner, settings.listen, port).start()
             runners.append(runner)
             log.info("%s listener: http://%s:%d", what, settings.listen, port)
-        log.info("models: %s (default %s); state: %s; control on data port: %s; idle unload: %s",
-                 ", ".join(settings.models), settings.default_model, gate.state.state, settings.control_on_data,
+        for inst in settings.instances.values():
+            log.info("%smodels: %s (default %s)%s", "" if single else f"[{inst.name}] ", ", ".join(inst.models),
+                     inst.default_model, "".join(f"; {k}={v}" for k, v in inst.env.items()))
+        log.info("state: %s; control on data port: %s; idle unload: %s", gate.state.state, settings.control_on_data,
                  f"{settings.idle_unload:g}s" if settings.idle_unload else "off")
+        for w in settings.warnings:
+            log.warning("config: %s", w)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1816,26 +2199,46 @@ def main() -> None:
     except ConfigError as e:
         sys.exit(f"openjail-llm: {e}")
     argv = sys.argv[1:]
+    def opt(flag):
+        i = argv.index(flag) if flag in argv else -1
+        return argv[i + 1] if 0 <= i < len(argv) - 1 and not argv[i + 1].startswith("-") else None
     if "--check" in argv:  # `openjail llm config`: the resolved command lines, without starting anything
+        single = not settings.explicit_instances
         if "--json" in argv:
-            print(json.dumps({"default": settings.default_model, "models": [
-                {"name": m.name, "command": settings.command_for(m), "env": m.env, "warnings": m.warnings}
-                for m in settings.models.values()]}))
+            print(json.dumps({"default": settings.default_model, "warnings": settings.warnings, "instances": [
+                {"name": i.name, "port": i.port, "default": i.default_model, "env": i.env, "models": [
+                    {"name": n, "command": settings.command_for(settings.models[n], i),
+                     "env": settings.env_for(settings.models[n], i), "warnings": settings.models[n].warnings}
+                    for n in i.models]} for i in settings.instances.values()],
+                # api 2 shape (one instance)
+                "models": [{"name": n, "command": settings.command_for(settings.models[n]),
+                            "env": settings.env_for(settings.models[n]), "warnings": settings.models[n].warnings}
+                           for n in settings.primary_models()] if single else None}))
             return
-        for m in settings.models.values():
-            print(f"[{m.name}]{' (default)' if m.name == settings.default_model else ''}")
-            print("  " + "".join(f"{k}={v} " for k, v in m.env.items()) + " ".join(settings.command_for(m)))
-            for w in m.warnings:
-                print(f"  warning: {w}")
+        for i in settings.instances.values():
+            pad = ""
+            if not single:
+                print(f"instance {i.name}: port {i.port}" + "".join(f", {k}={v}" for k, v in i.env.items()))
+                pad = "  "
+            for n in i.models:
+                m = settings.models[n]
+                print(f"{pad}[{n}]{' (default)' if n == i.default_model else ''}")
+                print(f"{pad}  " + "".join(f"{k}={v} " for k, v in settings.env_for(m, i).items())
+                      + " ".join(settings.command_for(m, i)))
+                for w in m.warnings:
+                    print(f"{pad}  warning: {w}")
+        for w in settings.warnings:
+            print(f"warning: {w}")
         return
     if "--bench-args" in argv:  # `openjail llm bench`: llama-bench arguments for a model
-        i = argv.index("--bench-args")
-        name = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else settings.default_model
-        if name not in settings.models:
-            sys.exit(f"openjail-llm: unknown model {name!r}; known: {', '.join(settings.models)}")
+        try:
+            inst, name = settings.resolve(opt("--bench-args"), opt("--instance"))
+        except ConfigError as e:
+            sys.exit(f"openjail-llm: {e}")
         m = settings.models[name]
-        args, skipped = settings.bench_args(m)
-        print(json.dumps({"model": name, "args": args, "env": m.env, "skipped": skipped}))
+        args, skipped = settings.bench_args(m, inst)
+        print(json.dumps({"model": name, "instance": inst.name, "args": args, "env": settings.env_for(m, inst),
+                          "skipped": skipped}))
         return
     asyncio.run(serve(settings))
 

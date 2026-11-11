@@ -1,8 +1,10 @@
 # openjail-llm: one inference container per host (`openjail llm ...`).
-# Default location: ~/.config/openjail/llm.toml (or $OPENJAIL_LLM_CONFIG). `openjail llm init` writes this file.
-# Its directory is mounted read-only into the container (keep the file in a directory of its own). [container] and
-# [limits] are read by the openjail script (`openjail llm restart` applies them); [gate], [server] and [models.*] by the
-# gate inside the container, which re-reads them at each model load (`openjail llm reload` applies them at once).
+# `openjail llm init` writes this file (./llm.toml); `openjail llm config push FILE` installs it in the volume
+# openjail-llm-config, shared by every user of the engine and mounted read-only into the container (`config pull` gets
+# it back, `config rollback` returns to the previous version). With $OPENJAIL_LLM_CONFIG, that file is used instead
+# (its directory mounted). [container] and [limits] are read by the openjail script (`openjail llm restart` applies
+# them); [gate], [server], [models.*] and [instances.*] by the gate inside the container, which re-reads them at each
+# model load (`openjail llm reload` applies them at once).
 
 [container]
 # amd: ROCm image.
@@ -14,11 +16,12 @@
 # none: CPU image.
 # Pick GPUs with env CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (check the numbering first).
 gpu = "amd"
-# Host directory with the GGUF files, mounted read-only at /models.
-models_dir = "~/models"
+# Host directory with the GGUF files, mounted read-only at /models. An absolute path (the config is shared: ~ would
+# depend on who runs openjail); readable by whoever runs `openjail llm up` (the container runs as that user).
+models_dir = "/path/to/models"
 # Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
 # image = "openjail/llm:rocm"
-# Inference port, published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
+# Inference port (without [instances]), published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
 # address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
 # the gate has no API keys yet.
 port = 11435
@@ -31,8 +34,9 @@ control = "host"
 # Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
 # env = { HIP_VISIBLE_DEVICES = "0,1" }
 
-# Same keys as a project's [limits] (memory, memory_swap, cpus, pids); unset keys default to 3/4 of
-# the host's RAM and CPUs and 4096 processes, "none" removes a limit.
+# Same keys as a project's [limits] (memory, memory_swap, cpus, pids, shm); unset keys default to 3/4 of
+# the host's RAM and CPUs, 4096 processes and a 1 GiB /dev/shm (NCCL needs it for CUDA tensor split), "none" removes
+# a limit (shm: back to the engine's 64 MiB).
 # llama-server's host memory counts against `memory`: the prompt cache (--cache-ram in a model's args, MiB), the
 # vision projector, its buffers, and the model file's page cache (reclaimable). A prompt cache close to the limit gets
 # llama-server killed by the out-of-memory killer when it saves a slot (e.g. a subagent returning to its parent);
@@ -63,9 +67,14 @@ failure_backoff = 30
 [server]
 # Arguments for every model. --model, --host, --port, --alias and --no-webui are set by the gate;
 # the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
-args = ["--flash-attn", "on", "--jinja"]
+# --cache-ram: host RAM for llama-server's prompt cache, in MiB (llama.cpp's default 8192; -1 unlimited, 0 off). It
+# keeps earlier prompts' state, so a session coming back to its slot (opencode: subagent -> parent) is not processed
+# again. It counts against [limits] memory: close to the limit, llama-server gets OOM-killed when it saves a slot.
+# With [instances], each one has its own cache: they add up. A 100K-token Qwen3.8-27B state with q8_0 KV is ~6 GB.
+# host: (`openjail llm init` writes this host's RAM and the value it suggests here)
+args = ["--flash-attn", "on", "--jinja", "--cache-ram", "8192"]
 
-# One table per model; with several, exactly one has default = true (the model loaded on demand).
+# One table per model; with several (and no [instances]), exactly one has default = true (the model loaded on demand).
 # `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.
 # Keys (all optional except file):
 #   file              GGUF file, relative to models_dir (or an absolute path inside the container, under /models)
@@ -106,3 +115,29 @@ template = "qwen3.8-froggeric.jinja"
 # mmproj = "mmproj-Qwen3.8-27B-Uncensored-F16.gguf"
 # image_min_tokens = 1024
 # env = { HIP_VISIBLE_DEVICES = "1,0" }
+
+# Instances: several llama-servers in this container, behind the same gate, each with its own inference port,
+# pause lease and loaded model (e.g. a big model on two GPUs and a small one on a third). Each lists the [models.*]
+# it may load (a model can be listed by several); without [instances], one instance serves every model on `port`.
+# Keys:
+#   models    model names (required)
+#   default   the one loaded on demand (optional with a single model, or when one listed model has default = true)
+#   port      its inference port, published as is (required; [container] port is then not used)
+#   env       environment for its llama-server, over the model's env: GPU selection belongs here
+#   args      llama-server flags for every model of this instance, after the model's (e.g. ["--cache-ram", "4096"]);
+#             not those a model key sets
+# `openjail llm pause/resume/unload` act on every instance unless given --instance; `load` finds the instance from the
+# model, or needs --instance when several serve it. Adding an instance or changing a port: `openjail llm restart`.
+# Instances that share a GPU (or select none) compete for its VRAM: the gate warns. Their prompt caches (--cache-ram,
+# llama.cpp's default 8192 MiB each) add up against [limits] memory.
+# [instances.main]
+# models = ["qwen38", "qwen38-fast"]
+# default = "qwen38"
+# port = 11435
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+#
+# [instances.small]
+# models = ["qwen3-4b"]
+# port = 11437
+# env = { HIP_VISIBLE_DEVICES = "2" }
+# args = ["--cache-ram", "2048"]
