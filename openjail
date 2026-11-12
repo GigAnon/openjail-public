@@ -3193,6 +3193,8 @@ def cmd_llm_status(a):
         def g(n):
             return f"{n / 2**30:.1f} GiB" if n is not None else "?"
         print(f"memory:   peak {g(mem['peak'])} of " + (f"limit {g(mem['max'])}" if mem["max"] else "no limit")
+              + (f"; swap {g(mem['swap'])} of {g(mem['swap_max'])}" if mem.get("swap_max") else "")
+              # swap: cold prompt-cache entries (--cache-ram) page out instead of the container being OOM-killed
               + (f"; {mem['oom_kill']} out-of-memory kill(s) since the container started: lower --cache-ram "
                  "(or ctx) in the model's args, or raise [limits] memory" if mem["oom_kill"] else ""))
     if not c["explicit"]:
@@ -3243,8 +3245,8 @@ def llm_status_instance(i, pad="", models=False):
 def llm_memory():
     """The LLM container's memory limit, peak and out-of-memory kills, from its own cgroup (v2, else v1). None if
     unreadable."""
-    sh = ("for f in memory.max memory.peak memory.events memory/memory.limit_in_bytes memory/memory.max_usage_in_bytes "
-          "memory/memory.oom_control; do [ -r /sys/fs/cgroup/$f ] && echo \"== $f\" && cat /sys/fs/cgroup/$f; done")
+    sh = ("for f in memory.max memory.peak memory.events memory.swap.max memory.swap.current memory/memory.limit_in_bytes "
+          "memory/memory.max_usage_in_bytes memory/memory.oom_control memory/memory.memsw.limit_in_bytes; do [ -r /sys/fs/cgroup/$f ] && echo \"== $f\" && cat /sys/fs/cgroup/$f; done")
     r = subprocess.run([engine(), "exec", LLM_NAME, "sh", "-c", sh], capture_output=True, text=True)
     if r.returncode not in (0, 1) or "== " not in r.stdout:
         return None
@@ -3260,8 +3262,12 @@ def llm_memory():
         v = next((files[n].strip() for n in names if n in files), "")
         return int(v) if v.isdigit() and int(v) < 1 << 62 else None
     m = re.search(r"^oom_kill (\d+)", files.get("memory.events", "") + files.get("memory.oom_control", ""), re.M)
-    return {"max": num("memory.max", "memory.limit_in_bytes"), "peak": num("memory.peak", "memory.max_usage_in_bytes"),
-            "oom_kill": int(m[1]) if m else None}
+    swap_max = num("memory.swap.max")
+    memsw, limit = num("memory.memsw.limit_in_bytes"), num("memory.max", "memory.limit_in_bytes")
+    if swap_max is None and memsw is not None and limit is not None:
+        swap_max = max(0, memsw - limit)  # cgroup v1 (current swap use not shown)
+    return {"max": limit, "peak": num("memory.peak", "memory.max_usage_in_bytes"),
+            "oom_kill": int(m[1]) if m else None, "swap_max": swap_max, "swap": num("memory.swap.current")}
 
 
 def cmd_llm_history(a):
