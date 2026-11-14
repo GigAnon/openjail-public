@@ -122,7 +122,7 @@ CGROUP = Path(os.environ.get("OPENJAIL_LLM_CGROUP", "/sys/fs/cgroup"))
 
 
 def cgroup_memory(root: Path = None) -> dict:
-    """{"max": bytes or None, "peak": bytes or None, "oom_kill": count or None} from cgroup v2, else v1."""
+    """{"max", "swap_max" (bytes or None), "peak", "oom_kill"} from cgroup v2, else v1."""
     root = root or CGROUP
 
     def read(*names):
@@ -136,7 +136,11 @@ def cgroup_memory(root: Path = None) -> dict:
     def num(v):
         return int(v) if v and v.isdigit() and int(v) < 1 << 62 else None
     out = {"max": num(read("memory.max", "memory/memory.limit_in_bytes")),
-           "peak": num(read("memory.peak", "memory/memory.max_usage_in_bytes")), "oom_kill": None}
+           "peak": num(read("memory.peak", "memory/memory.max_usage_in_bytes")), "oom_kill": None,
+           "swap_max": num(read("memory.swap.max"))}
+    v1 = num(read("memory/memory.memsw.limit_in_bytes"))
+    if out["swap_max"] is None and v1 is not None and out["max"] is not None:
+        out["swap_max"] = max(0, v1 - out["max"])
     ev = read("memory.events", "memory/memory.oom_control") or ""
     m = re.search(r"^oom_kill (\d+)", ev, re.M)
     if m:
@@ -1455,9 +1459,12 @@ def cache_ram_mib(s: Settings, inst: InstanceConfig) -> Optional[int]:
     return most
 
 
-def memory_warnings(s: Settings, limit: Optional[int]) -> list[str]:
+def memory_warnings(s: Settings, limit: Optional[int], swap: Optional[int] = None) -> list[str]:
+    """Prompt caches against the container's RAM limit plus the swap it may use (cold cache entries swap out)."""
     if not limit:
         return []
+    ram = limit
+    limit += swap or 0
     per = {i.name: cache_ram_mib(s, i) for i in s.instances.values()}
     if any(v is None for v in per.values()):
         return [f"--cache-ram -1 (unlimited) under a container memory limit of {gib(limit)}: the prompt cache can grow "
@@ -1467,7 +1474,8 @@ def memory_warnings(s: Settings, limit: Optional[int]) -> list[str]:
         return []
     what = ", ".join(f"{n} {v} MiB" for n, v in per.items()) if len(per) > 1 else f"{total // 2**20} MiB"
     return [f"prompt caches (--cache-ram: {what}) can take {gib(total)} of host RAM, against a container limit of "
-            f"{gib(limit)}, on top of each llama-server's own memory: lower --cache-ram or raise [limits] memory"]
+            f"{gib(ram)}" + (f" + {gib(swap)} of swap" if swap else "") + ", on top of each llama-server's own "
+            "memory: lower --cache-ram or raise [limits] memory (or memory_swap)"]
 
 
 class Instance:
@@ -1780,7 +1788,7 @@ class Gate:
             "models": [{"id": m.name, "default": any(m.name == i.cfg.default_model for i in insts),
                         "instances": self.s.instances_of(m.name), "warnings": m.warnings}
                        for m in self.s.models.values()],
-            "warnings": self.s.warnings + memory_warnings(self.s, mem.get("max")),
+            "warnings": self.s.warnings + memory_warnings(self.s, mem.get("max"), mem.get("swap_max")),
             "memory": mem,
             "gpus": await asyncio.to_thread(gpu_readings),
             "control_on_data": self.s.control_on_data,

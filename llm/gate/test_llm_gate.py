@@ -931,6 +931,8 @@ class InstanceConfigTests(unittest.TestCase):
         self.assertEqual(llm_gate.memory_warnings(s, 64 * 2**30), [])
         w = llm_gate.memory_warnings(s, 16 * 2**30)  # 4096 + 8192 (llama.cpp's default) MiB
         self.assertIn("big 4096 MiB, small 8192 MiB", w[0])
+        self.assertEqual(llm_gate.memory_warnings(s, 16 * 2**30, 32 * 2**30), [])  # cold entries can swap out
+        self.assertIn("+ 2.0 GiB of swap", llm_gate.memory_warnings(s, 12 * 2**30, 2 * 2**30)[0])
 
 
 class InstancesTests(GateCase):
@@ -1165,21 +1167,29 @@ class CgroupMemoryTests(unittest.TestCase):
 
     def test_reads_v2(self):
         self.v2(21)
-        self.assertEqual(llm_gate.cgroup_memory(), {"max": 23622320128, "peak": 23622787072, "oom_kill": 21})
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": 23622320128, "peak": 23622787072, "oom_kill": 21,
+                                                         "swap_max": None})
 
     def test_unlimited_and_missing(self):
         self.v2(0, limit="max")
         self.assertIsNone(llm_gate.cgroup_memory()["max"])
         for f in self.dir.iterdir():
             f.unlink()
-        self.assertEqual(llm_gate.cgroup_memory(), {"max": None, "peak": None, "oom_kill": None})
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": None, "peak": None, "oom_kill": None, "swap_max": None})
 
     def test_reads_v1(self):
         (self.dir / "memory").mkdir()
         (self.dir / "memory/memory.oom_control").write_text("oom_kill_disable 0\nunder_oom 0\noom_kill 3\n")
         (self.dir / "memory/memory.limit_in_bytes").write_text("8589934592\n")
         (self.dir / "memory/memory.max_usage_in_bytes").write_text("8589000000\n")
-        self.assertEqual(llm_gate.cgroup_memory(), {"max": 8589934592, "peak": 8589000000, "oom_kill": 3})
+        (self.dir / "memory/memory.memsw.limit_in_bytes").write_text("12884901888\n")
+        self.assertEqual(llm_gate.cgroup_memory(), {"max": 8589934592, "peak": 8589000000, "oom_kill": 3,
+                                                    "swap_max": 4294967296})
+
+    def test_swap_v2(self):
+        self.v2(0)
+        (self.dir / "memory.swap.max").write_text("51539607552\n")
+        self.assertEqual(llm_gate.cgroup_memory()["swap_max"], 51539607552)
 
     def test_message_only_for_a_new_kill_by_sigkill(self):
         self.v2(21)
