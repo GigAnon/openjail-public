@@ -1089,13 +1089,24 @@ def chamber_run_args():
     oc = chamber_cfg()
     if not oc or TOOL == "claude":
         return []
-    if not DRY:
-        with socket.socket(socket.AF_INET6 if ":" in oc["bind"] else socket.AF_INET) as so:
+    if not DRY:  # a container just stopped (reload) can hold its port for a moment (rootless port forwarders)
+        for attempt in range(20):
+            with socket.socket(socket.AF_INET6 if ":" in oc["bind"] else socket.AF_INET) as so:
+                so.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    so.bind((oc["bind"], oc["port"]))
+                    break
+                except OSError as e:
+                    err = e
+            time.sleep(0.5)
+        else:
             try:
-                so.bind((oc["bind"], oc["port"]))
-            except OSError as e:
-                sys.exit(f"OpenChamber port {oc['bind']}:{oc['port']} is not available ({e.strerror}): another jail's "
-                         "OpenChamber? set openchamber_port (or openchamber_bind) in openjail.toml")
+                who = subprocess.run(["ss", "-Hltnp", f"sport = :{oc['port']}"], capture_output=True, text=True).stdout
+            except OSError:
+                who = ""
+            who = ", ".join(sorted(set(re.findall(r'\(\("([^"]+)"', who)))) or "unknown (ss -ltnp shows it)"
+            sys.exit(f"OpenChamber port {oc['bind']}:{oc['port']} is not available ({err.strerror}; held by: {who}): "
+                     "set openchamber_port (or openchamber_bind) in openjail.toml")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
