@@ -1148,7 +1148,11 @@ def chamber_service_port(name):
 
 
 def chamber_url(oc):
-    host = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
+    """The address to open (and to pair a phone with): for a wildcard bind, this host's main address."""
+    host = oc["bind"]
+    if host in ("0.0.0.0", "::", ""):
+        host = primary_ip() or "127.0.0.1"
+    host = f"[{host}]" if ":" in host else host
     return f"http://{host}:{oc['port']}/"
 
 
