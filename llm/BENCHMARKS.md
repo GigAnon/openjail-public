@@ -77,7 +77,8 @@ was identical, so the curve was not in effect (not committed, or ignored by this
 
 ## Three RTX 6000 Ada (48 GB each, no NVLink)
 
-Driver 595.45, P2P available on all pairs (one pair on the same PCIe switch). Reference measured with another engine: Q8_0, one 262K context, layer split over three cards: 28.7 t/s generation, about 87% of the ~33 t/s memory-bandwidth
+Driver 595.45, P2P available on all pairs (one pair on the same PCIe switch). Reference measured with another
+engine: Q8_0, one 262K context, layer split over three cards: 28.7 t/s generation, about 87% of the ~33 t/s memory-bandwidth
 ceiling for layer split. Tensor split over the switch-sharing pair plus a separate instance on the third card is the
 planned layout.
 

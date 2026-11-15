@@ -72,7 +72,6 @@ openjail doctor                # check host, Docker, data dir, project config an
 openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
-openjail migrate [--remove]   # one-time, after upgrading: copy the old Docker volumes into ~/.local/share/openjail
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # load into the engine in use (+ re-tag the project image for this jail dir)
 openjail list [-a]
@@ -290,7 +289,7 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
   else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
   `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
   anything in it. Volumes live under `/var/lib/docker` and inherit its mount flags, so a `noexec` `/var` (seen on
-  hardened hosts) broke opencode. Upgrading from volumes: `openjail migrate` (see Commands).
+  hardened hosts) broke opencode.
 - Config root (see Jail dir for how it is chosen): each top-level entry is bind-mounted read-only into
   `~/.config/opencode/`; the rest of that dir stays writable. Symlinks are resolved on the host before mounting.
 - `--gpu amd`: `/dev/kfd`, `/dev/dri`, and `--group-add` for the numeric gids that own them (rootless Podman:

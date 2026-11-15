@@ -6,9 +6,7 @@ Anthropic-compatible) on a **data port** (one per instance), and lifecycle contr
 status) on the **control port**. This file is the contract for clients; `llm_gate.py`'s docstring is the
 maintainer's view, and the code is the reference when they differ.
 
-The lease semantics (`/gate/pause`, `/gate/resume`) are those of the previous gate, so a client of that
-gate keeps working for pausing. Inference goes through `/v1/*`; Ollama's `/api/*` does not exist here (see the
-migration table at the end).
+Inference goes through `/v1/*` (OpenAI- and Anthropic-compatible); pausing and model control through `/gate/*`.
 
 ## Where
 
@@ -242,8 +240,7 @@ again. There is no lease check, so to keep the GPUs free use `pause?unload=1` in
 
 Resume, then load, in one call; the same as `resume?load=`. Without `instance=` it resumes every instance and loads
 on the one serving the model. Refused with **409** when the pause is held by another
-token; a tokenless call only ends a tokenless pause. This is stricter than the previous gate, which resumed
-unconditionally.
+token; a tokenless call only ends a tokenless pause.
 
 ### `POST /gate/reload?apply=1&force=1&drain_timeout=`
 
@@ -304,17 +301,3 @@ at once if the model is already loaded.
 
 **Know what you are talking to:** `GET /gate/status` → `backend.props`: context per slot, number of slots, and
 whether `vision` is available.
-
-## From Ollama's API
-
-| Ollama (through the previous gate) | Here |
-|---|---|
-| `GET /api/ps` (what is loaded) | `GET /gate/status` → `backend.phase`, `backend.model` |
-| `POST /api/generate` with `keep_alive: 0` (unload) | `POST /gate/pause?unload=1&token=...` (or `/gate/unload` without the lease) |
-| loading by sending a request with `model` | `POST /gate/load` with `{"model": ...}`; the request's `model` field selects nothing |
-| `POST /api/chat` | `POST /v1/chat/completions` |
-| `messages[].images: [base64]` | content parts `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` |
-| `format: "json"` or a JSON schema | `response_format: {"type": "json_object"}` or `{"type": "json_schema", ...}` |
-| `options.num_ctx`, `num_predict`, `temperature` | `num_ctx` is set in the gate's config (`ctx`); `max_tokens`, `temperature` per request |
-| `GET /api/show` (model details) | `GET /v1/models` → `meta` (context, slots, vision); `GET /gate/status` → `backend.props` |
-| `/gate/resume-and-load` resuming anyone's pause | only your own pause, or a tokenless one |

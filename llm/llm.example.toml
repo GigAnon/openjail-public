@@ -41,8 +41,11 @@ control = "host"
 # vision projector, its buffers, and the model file's page cache (reclaimable). A prompt cache close to the limit gets
 # llama-server killed by the out-of-memory killer when it saves a slot (e.g. a subagent returning to its parent);
 # `openjail llm status` shows the peak, the limit and the kills.
+# memory_swap = memory + swap: with swap on the host, the prompt cache's cold entries page out to disk instead of the
+# container being killed (`openjail llm init` sets it to memory + --cache-ram).
 [limits]
 # memory = "24g"
+# memory_swap = "32g"
 
 [gate]
 # State when the container starts: running, or paused (nothing loads until a resume).

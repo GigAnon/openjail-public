@@ -31,8 +31,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 | Path | What |
 |---|---|
 | `Dockerfile` | `BACKEND=rocm` (default, ROCm 10.0 base, gfx1100), `cuda` (CUDA 12.8, sm_86 + sm_89; `--cuda-archs` for others), `cpu`. llama.cpp is cloned at a pinned tag and checked against its commit; built without web UI and without HTTPS client. Ships `llama-server` and `llama-bench`. |
-| `gate/llm_gate.py` | The gate (aiohttp). Port of the previous gate: same `/gate/*` lease contract, plus llama-server supervision. Doc at the top of the file. |
-| `gate/API.md` | The gate's API for clients: endpoints, lease rules, status fields, error codes, recipes, mapping from Ollama's API. |
+| `gate/llm_gate.py` | The gate (aiohttp): `/gate/*` lease contract and llama-server supervision. Doc at the top of the file. |
+| `gate/API.md` | The gate's API for clients: endpoints, lease rules, status fields, error codes, recipes. |
 | `gate/test_llm_gate.py` | Tests; `fake_llama_server.py` is the stand-in child process. `cd gate && python3 -m unittest test_llm_gate` |
 | `llm.example.toml` | Config template, every key commented. |
 | `BENCHMARKS.md` | Measurements per host (speeds, memory, context, vision, slots, thermals). |
@@ -58,9 +58,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
   `/gate/*` take `instance=`; pause, resume and unload without it act on every instance (leases all or nothing), load
   finds the instance from the model. `openjail llm status/pause/resume/unload/load/history/bench` take `--instance`.
   Without `[instances]`: one instance, as before. Details: [gate/API.md](gate/API.md#instances).
-- Differences from the previous gate: `/gate/resume-and-load` respects the lease (409 when another token holds it; a
-  tokenless resume-and-load only ends a tokenless pause); `/gate/status` has `api_version: 3`, `instances`, `inflight`;
-  the default state is `running`; no Ollama-native `/api/*`.
+- `/gate/resume-and-load` respects the lease (409 when another token holds it; a tokenless resume-and-load only ends a
+  tokenless pause); `/gate/status` has `api_version: 3`, `instances`, `inflight`; the default state is `running`.
 
 ## NVIDIA without the container toolkit
 

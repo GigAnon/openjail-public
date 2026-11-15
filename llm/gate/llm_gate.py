@@ -4,8 +4,7 @@ openjail-llm gate: lease-based pause/resume and model (un)loading in front of ll
 
 Client-facing API description: API.md next to this file (keep it in step with changes here).
 
-Ported from the previous gate (same /gate/* lease contract), with the backend changed: the gate owns
-one llama-server process and starts or stops it. Unloading a model means ending its process,
+The gate owns one llama-server process per instance and starts or stops it. Unloading a model means ending its process,
 the only release of VRAM that can be trusted under ROCm.
 
 Listeners (inside the container; `openjail llm up` decides what gets published):
@@ -28,13 +27,13 @@ Data plane:
 
     A request that arrives while no model is loaded loads the default model first ("lazy load"),
     within [gate] load_timeout. While paused, inference is refused with 423 before it reaches
-    llama-server, as in the previous gate.
+    llama-server.
 
 Control plane (all parameters are query-string parameters unless noted):
 
     GET  /gate/status
     POST /gate/pause?token=&ttl=&unload=1&force=1&drain_timeout=
-        Lease semantics unchanged from the previous gate. With unload=1 and an owned lease, the gate
+        With unload=1 and an owned lease, the gate
         then waits for in-flight requests to finish (drain_timeout, default [gate] drain_timeout)
         and stops llama-server: pause and unload are one operation, so nothing can reload the
         model in between. If requests are still running at the deadline: 409 "busy" (the gate
@@ -47,7 +46,7 @@ Control plane (all parameters are query-string parameters unless noted):
         Load (or switch to) a model; keeps the gate's state. Refused with 409 while someone
         else holds a pause.
     POST /gate/resume-and-load?token=   JSON body {"model": "<name>"}
-        Resume, then load. Unlike the previous gate, refused with 409 when the pause is held by
+        Resume, then load. Refused with 409 when the pause is held by
         another token (a tokenless call only resumes a tokenless pause).
     POST /gate/reload?apply=1&force=1&drain_timeout=
         Re-read the config file now (it is also re-read before each load). With apply=1, a loaded model
@@ -874,7 +873,7 @@ def gpu_readings() -> list[dict]:
 
 
 # ============================================================================
-# Gate state (pause leases): unchanged from the previous gate
+# Gate state (pause leases)
 # ============================================================================
 
 @dataclass
