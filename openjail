@@ -1157,14 +1157,14 @@ def cmd_chamber(a):
             return docker("exec", *(["-t"] if a.follow and sys.stdout.isatty() else []), name, "tail", "-n",
                           str(a.lines), *(["-f"] if a.follow else []), OC_LOG)
         up = chamber_running(name)
-        return print(f"OpenChamber {'running: ' + chamber_url(oc) if up else 'not running (openjail chamber)'}")
+        return print(f"OpenChamber {'running: ' + chamber_url(oc) + '  password: ' + oc['password'] if up else 'not running (openjail chamber)'}")
     name = start_server(a)
     if DRY:
         return print(f"would start OpenChamber in {name}: {chamber_url(oc)}")
     if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
         sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
     if chamber_running(name):
-        return print(f"OpenChamber running: {chamber_url(oc)}  (password: web_password)")
+        return print(f"OpenChamber running: {chamber_url(oc)}  password: {oc['password']}")
     pw, port = oc["password"], chamber_service_port(name)
     login = f'curl -s -o /dev/null -w "%{{http_code}}" -u "opencode:$P" http://127.0.0.1:{port}/api/info'
     if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() != "200":
@@ -1193,7 +1193,7 @@ def cmd_chamber(a):
            f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
         if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{OC_PORT}/health", capture_output=True).returncode == 0:
-            print(f"OpenChamber: {chamber_url(oc)}  (password: web_password)")
+            print(f"OpenChamber: {chamber_url(oc)}  password: {oc['password']}")
             return print(f"  phone app: pair from OpenChamber's settings (this host's address: {oc['bind']})"
                          if not oc["bind"].startswith("127.") else
                          "  (on this host only: openchamber_bind = \"<VPN address>\" for a phone, then openjail reload)")
