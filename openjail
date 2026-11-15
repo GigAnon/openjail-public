@@ -323,6 +323,7 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 #                                     # this host AppImage (needs web_password); published on openchamber_bind
 # openchamber_bind = "127.0.0.1"      # e.g. the host's VPN address, for the phone app ("home network" pairing)
 # openchamber_port = 3000             # host port; one per jail
+# openchamber_autostart = true        # start it with the container (serve, run, reload)
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 [env]
 PYTHONUNBUFFERED = "1"
@@ -898,6 +899,8 @@ def start_server(a):
         return name
     docker("exec", name, "sh", "-c", SEED + "true")
     docker("exec", name, "opencode", "service", "start", check=True)
+    if PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
+        chamber_start(name, chamber_cfg())  # serve, run, reload: with the new container
     return name
 
 
@@ -1176,6 +1179,10 @@ def cmd_chamber(a):
     name = start_server(a)
     if DRY:
         return print(f"would start OpenChamber in {name}: {chamber_url(oc)}")
+    chamber_start(name, oc)
+
+
+def chamber_start(name, oc):
     if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
         sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
     if chamber_running(name):

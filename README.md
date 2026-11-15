@@ -139,6 +139,7 @@ web_password = "choose-one"                     # required: opencode's service a
 openchamber = "~/Apps/OpenChamber-2.7.0-linux-x86_64.AppImage"
 openchamber_bind = "127.0.0.1"                  # default; the host's VPN address for the phone app
 openchamber_port = 3000                         # default; one per jail
+openchamber_autostart = true                    # start it with the container (serve, run, reload)
 ```
 
 Then `openjail reload` (the AppImage is mounted and the port published when the container is created) and
