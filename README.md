@@ -65,6 +65,7 @@ openjail reload              # stop + serve: applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
+openjail chamber [stop|status|logs]   # OpenChamber web UI (and its phone apps' server) inside the jail, see OpenChamber
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
@@ -127,6 +128,34 @@ container is recreated. The first call per project sets the service hostname to 
 the project's home, and restarts the service once (a running agent is interrupted). While it is set, any local process or
 container on the bridge can reach the service: the token or password is what protects it, and the agent can read it.
 Undo: `openjail exec opencode service set hostname 127.0.0.1`.
+
+## OpenChamber
+
+[OpenChamber](https://openchamber.dev) (a web UI for opencode, and the server its Android/iOS apps pair with) runs
+inside the jail from the host's AppImage, so it sees the same `/workspace` as opencode (git panel, diffs, files) and the
+image needs no Node:
+
+```toml
+web_password = "choose-one"                     # required: opencode's service and OpenChamber's UI log in with it
+openchamber = "~/Apps/OpenChamber-2.7.0-linux-x86_64.AppImage"
+openchamber_bind = "127.0.0.1"                  # default; the host's VPN address for the phone app
+openchamber_port = 3000                         # default; one per jail
+```
+
+Then `openjail reload` (the AppImage is mounted and the port published when the container is created) and
+`openjail chamber`: it prints the URL; log in with `web_password`. `openjail chamber stop|status|logs`.
+- The AppImage is extracted once per version into `~/.cache/openjail/openchamber/` (no FUSE needed) and mounted
+  read-only at `/opt/openchamber`; its Electron binary runs as Node (`ELECTRON_RUN_AS_NODE=1`). Tested with 2.7.0.
+- OpenChamber attaches to the jail's opencode service on the container's loopback (`OPENCODE_HOST`,
+  `OPENCODE_SKIP_START`, `OPENCODE_SERVER_PASSWORD`); the first start sets the service's password to `web_password`
+  (and restarts the service once: a running agent is interrupted).
+- `/workspace` is registered as its project. Update checks are off (they would suggest updates the jail cannot apply):
+  npm registry and OpenChamber's update API pointed at a closed local port, and the opencode update toast hidden. Its
+  relay ("Anywhere" pairing, a third-party service) is not hosted: phones pair on the network, so set
+  `openchamber_bind` to an address the phone reaches (OpenChamber requires its UI password there; plain HTTP: keep it
+  on a VPN or LAN you trust).
+- The agent can read OpenChamber's state (settings, paired-device tokens) and use it on the container's loopback: it
+  runs in the jail, with the jail's limits.
 
 ## Claude Code (experimental)
 
@@ -298,6 +327,7 @@ gpu = "amd"
 engine = "podman"                      # docker or podman (default: rootless Podman if it works, else Docker)
 path = ["/tools/bin"]                  # folders put in front of the image's PATH (inside the container)
 web_password = "choose-one"            # `openjail web`: fixed login instead of one-time links (the agent can read it)
+openchamber = "~/Apps/OpenChamber.AppImage"   # `openjail chamber` (see OpenChamber); openchamber_bind, openchamber_port
 config_dir = "~/.config/opencode"      # opencode config root (default: ./opencode/ if present, else this); relative = under config/
 [env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
