@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -318,6 +319,10 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 # config_dir = "~/.config/opencode"   # opencode config root; default: this jail's opencode/ folder if it exists
 #                                     # (next to config/ and workspace/), else ~/.config/opencode
 # web_password = "choose-one"         # `openjail web`: fixed login (user opencode) instead of one-time links
+# openchamber = "~/Apps/OpenChamber.AppImage"   # `openjail chamber`: OpenChamber's web UI, run inside the jail from
+#                                     # this host AppImage (needs web_password); published on openchamber_bind
+# openchamber_bind = "127.0.0.1"      # e.g. the host's VPN address, for the phone app ("home network" pairing)
+# openchamber_port = 3000             # host port; one per jail
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 [env]
 PYTHONUNBUFFERED = "1"
@@ -672,6 +677,9 @@ def fingerprint(a):
     the contents of its top-level files; directories are mounted live, so their contents are not hashed)."""
     toml = PRJ.jail / "config" / "openjail.toml" if PRJ.jail else None
     h = hashlib.sha1(f"{PRJ.workspace}\0{toml.read_text() if toml else ''}".encode())
+    oc = chamber_cfg(check=False)
+    if oc:  # a new AppImage is a new mount
+        h.update(chamber_key(oc["appimage"]).encode())
     for e, _ in config_entries(a):
         if e.name.startswith("."):  # installer manifests, .gitignore: not config
             continue
@@ -805,6 +813,7 @@ def run_args(a, role, detach=False):
     # validate everything that can fail before touching docker
     mounts = identity_mounts(*ids) + config_mounts(a) + extra_mounts()
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
+    mounts += chamber_run_args()
     limits = limit_args()
     security = userns_args() + seccomp_args()
     if not DRY:
@@ -1009,6 +1018,190 @@ def cmd_web(a):
     if not ip or not m:
         sys.exit(f"could not build the link (ip={ip or '?'}); pair said:\n{out}")
     print(re.sub(r"^http://[^/:]+", f"http://{ip}", m.group(0)) + "\n(single use, expires in 5 minutes)")
+
+
+# ---------------------------------------------------------------------------------------------------- openchamber
+# OpenChamber (a web UI for opencode, also the server its phone apps pair with) runs inside the jail from the host's
+# AppImage: extracted once on the host, mounted read-only, run by its Electron binary as Node (ELECTRON_RUN_AS_NODE).
+# Same paths as opencode (/workspace), no Node in the image, opencode's service reached on the container's loopback.
+OC_DIR = "/opt/openchamber"
+OC_PORT = 3000  # inside the container
+OC_CLI = f"{OC_DIR}/resources/app.asar/node_modules/@openchamber/web/bin/cli.js"
+OC_LOG = f"{HOME}/.local/state/openchamber.log"
+OC_PGREP = f"'[/]{OC_CLI[1:]} serve'"  # [/]: the pattern does not match the pgrep/pkill command line itself
+OC_SINK = "http://127.0.0.1:9"  # closed port: update checks fail at once, without leaving the container
+
+
+def chamber_cfg(check=True):
+    """None, or the AppImage, bind address, host port and password from openjail.toml."""
+    v = PRJ.cfg.get("openchamber")
+    if not v:
+        return None
+    app = Path(str(v)).expanduser()
+    if not app.is_absolute() and PRJ.jail:
+        app = PRJ.jail / "config" / app
+    pw = PRJ.cfg.get("web_password")
+    port = PRJ.cfg.get("openchamber_port", 3000)
+    if check:
+        if not app.is_file():
+            sys.exit(f"openchamber = {v!r} in openjail.toml: no such file ({app})")
+        if not pw:
+            sys.exit("openchamber needs web_password in openjail.toml: opencode's service and OpenChamber's UI "
+                     "both log in with it")
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            sys.exit(f"openchamber_port = {port!r}: a port number")
+    return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "password": pw}
+
+
+def chamber_key(app):
+    try:
+        st = app.stat()
+    except OSError:
+        return "missing"
+    return hashlib.sha1(f"{app.resolve()}\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:12]
+
+
+def chamber_extract(app):
+    """The AppImage's contents, extracted once per version (no FUSE: `--appimage-extract`)."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail" / "openchamber"
+    dest = base / chamber_key(app)
+    if (dest / "openchamber").is_file():
+        return dest
+    if not os.access(app, os.X_OK):
+        sys.exit(f"{app} is not executable: chmod +x it (openjail runs it once, to extract it)")
+    tmp = base / f".extract-{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    print(f"extracting {app.name} into {dest} (once per version)", file=sys.stderr)
+    r = subprocess.run([str(app.resolve()), "--appimage-extract"], cwd=tmp, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, text=True)
+    root = tmp / "squashfs-root"
+    if r.returncode or not (root / "openchamber").is_file() or not (root / "resources" / "app.asar").exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(f"{app}: extraction failed or not an OpenChamber AppImage ({(r.stderr or '').strip()[-300:]})")
+    root.rename(dest)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
+
+def chamber_run_args():
+    """The mount and the published port, for a new container."""
+    oc = chamber_cfg()
+    if not oc or TOOL == "claude":
+        return []
+    if not DRY:
+        with socket.socket(socket.AF_INET6 if ":" in oc["bind"] else socket.AF_INET) as so:
+            try:
+                so.bind((oc["bind"], oc["port"]))
+            except OSError as e:
+                sys.exit(f"OpenChamber port {oc['bind']}:{oc['port']} is not available ({e.strerror}): another jail's "
+                         "OpenChamber? set openchamber_port (or openchamber_bind) in openjail.toml")
+    src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
+    if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
+        print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
+              file=sys.stderr)
+    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{oc['bind']}:{oc['port']}:{OC_PORT}"]
+
+
+CHAMBER_SEED = r"""
+import json, os, time
+p = os.path.expanduser("~/.config/openchamber/settings.json")
+try:
+    s = json.load(open(p))
+except (OSError, ValueError):
+    s = {}
+s.setdefault("showOpenCodeUpdateNotifications", False)
+if not s.get("projects"):
+    s["projects"] = [{"id": "workspace", "path": "/workspace", "label": os.environ["OJ_NAME"],
+                      "addedAt": int(time.time() * 1000)}]
+    s.setdefault("activeProjectId", "workspace")
+    s.setdefault("lastDirectory", "/workspace")
+os.makedirs(os.path.dirname(p), exist_ok=True)
+json.dump(s, open(p + ".tmp", "w"), indent=2)
+os.replace(p + ".tmp", p)
+"""
+
+
+def chamber_sh(name, script, env=(), **kw):
+    return docker("exec", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c", script, **kw)
+
+
+def chamber_running(name):
+    return chamber_sh(name, f"pgrep -f {OC_PGREP} >/dev/null", capture_output=True).returncode == 0
+
+
+def chamber_service_port(name):
+    out = docker("exec", name, "opencode", "service", "status", capture_output=True, text=True)
+    text = out.stdout + out.stderr
+    return (re.search(r":(\d{4,5})\b", text) or [None, "49374"])[1]
+
+
+def chamber_url(oc):
+    host = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
+    return f"http://{host}:{oc['port']}/"
+
+
+def cmd_chamber(a):
+    """OpenChamber for this project's jail: start (default), stop, status, logs."""
+    if TOOL == "claude":
+        sys.exit("OpenChamber drives opencode, not Claude Code")
+    oc = chamber_cfg()
+    if not oc:
+        sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
+                 "then openjail reload")
+    if a.action in ("stop", "status", "logs"):
+        name = pick(None)
+        if a.action == "stop":
+            return chamber_sh(name, f"pkill -f {OC_PGREP} && echo stopped || echo 'not running'")
+        if a.action == "logs":
+            return docker("exec", *(["-t"] if a.follow and sys.stdout.isatty() else []), name, "tail", "-n",
+                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG)
+        up = chamber_running(name)
+        return print(f"OpenChamber {'running: ' + chamber_url(oc) + '  password: ' + oc['password'] if up else 'not running (openjail chamber)'}")
+    name = start_server(a)
+    if DRY:
+        return print(f"would start OpenChamber in {name}: {chamber_url(oc)}")
+    if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
+        sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
+    if chamber_running(name):
+        return print(f"OpenChamber running: {chamber_url(oc)}  password: {oc['password']}")
+    pw, port = oc["password"], chamber_service_port(name)
+    login = f'curl -s -o /dev/null -w "%{{http_code}}" -u "opencode:$P" http://127.0.0.1:{port}/api/info'
+    if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() != "200":
+        print("setting the opencode service's password to web_password and restarting it (a running agent is "
+              "interrupted)", file=sys.stderr)
+        docker("exec", name, "opencode", "service", "set", "password", pw, check=True, stdout=subprocess.DEVNULL)
+        docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
+        for _ in range(20):
+            if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() == "200":
+                break
+            time.sleep(0.5)
+        else:
+            sys.exit("the opencode service does not accept web_password: openjail logs")
+    chamber_sh(name, "exec python3 -c \"$S\"", [("S", CHAMBER_SEED), ("OJ_NAME", PRJ.name)], check=True)
+    env = [("ELECTRON_RUN_AS_NODE", "1"), ("OPENCHAMBER_DIST_DIR", f"{OC_DIR}/resources/web-dist"),
+           ("OPENCODE_HOST", f"http://127.0.0.1:{port}"), ("OPENCODE_SKIP_START", "true"),
+           ("OPENCODE_SERVER_PASSWORD", pw), ("OPENCHAMBER_UI_PASSWORD", pw),
+           # no update checks (npm registry for opencode, OpenChamber's own) and no relay host: nothing to update in
+           # a jail, and the relay is a third-party service; pairing on the network (openchamber_bind) stays
+           ("npm_config_registry", OC_SINK), ("OPENCHAMBER_UPDATE_API_URL", OC_SINK),
+           ("OPENCHAMBER_RELAY_HOST", "off"), ("OPENCHAMBER_RELAY_URL", "ws://127.0.0.1:9")]
+    if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
+        env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc).rstrip("/")))  # what a phone reaches, not the container IP
+    docker("exec", "-d", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c",
+           f"mkdir -p {HOME}/.local/state; exec {OC_DIR}/openchamber {OC_CLI} serve --foreground "
+           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", check=True, stdout=subprocess.DEVNULL)
+    for _ in range(60):
+        if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{OC_PORT}/health", capture_output=True).returncode == 0:
+            print(f"OpenChamber: {chamber_url(oc)}  password: {oc['password']}")
+            return print(f"  phone app: pair from OpenChamber's settings (this host's address: {oc['bind']})"
+                         if not oc["bind"].startswith("127.") else
+                         "  (on this host only: openchamber_bind = \"<VPN address>\" for a phone, then openjail reload)")
+        if not chamber_running(name):
+            break
+        time.sleep(0.5)
+    docker("exec", name, "tail", "-n", "20", OC_LOG)
+    sys.exit("OpenChamber did not come up (log above; openjail chamber logs)")
 
 
 # ---------------------------------------------------------------------------------------------------- doctor
@@ -2051,6 +2244,10 @@ def cmd_info(a):
     if ei and other_engine():
         run += project_running(other_engine())
     info["running"] = run
+    oc = chamber_cfg(check=False)
+    if oc:
+        info["openchamber"] = {"appimage": str(oc["appimage"]), "exists": oc["appimage"].is_file(),
+                               "url": chamber_url(oc), "password_set": bool(oc["password"])}
     if a.json:
         return print(json.dumps(info, indent=2))
     info_text(info, a)
@@ -2137,6 +2334,10 @@ def info_text(i, a):
         f = pj.get("facts") or {}
         print(f"           project config/Dockerfile -> {pj['tag']}: "
               + (f"built {f.get('created', '?')}{hs(f.get('size'))}" if pj["built"] else "not built, or out of date: built at the next start"))
+    oc = i.get("openchamber")
+    if oc:
+        print(f"openchamber {oc['appimage']}" + ("" if oc["exists"] else " (MISSING)") + f" -> {oc['url']}"
+              + ("" if oc["password_set"] else "   (needs web_password)") + "   `openjail chamber`")
     print()
     if not i["running"]:
         print("running    nothing for this project")
@@ -3767,6 +3968,11 @@ def build_parser():
     pp = add("plugin", cmd_plugin, "plugin add SPEC...: install into the container's cache, print the config entry")
     pp.add_argument("action", choices=["add"])
     pp.add_argument("specs", nargs="+", metavar="SPEC")
+    ch = add("chamber", cmd_chamber, "OpenChamber web UI inside the jail, from the host's AppImage (openchamber = in "
+             "openjail.toml)")
+    ch.add_argument("action", nargs="?", default="start", choices=["start", "stop", "status", "logs"])
+    ch.add_argument("-f", "--follow", action="store_true", help="logs: keep following")
+    ch.add_argument("-n", "--lines", type=int, default=100, help="logs: lines (default 100)")
     add("web", cmd_web, "browser UI: print a one-time login link on the container's IP (needs no port publishing)"
         ).add_argument("name", nargs="?")
     lp = add("logs", cmd_logs, "opencode service log (last lines; -f to follow)")
