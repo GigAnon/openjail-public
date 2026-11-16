@@ -262,6 +262,12 @@ def fetch(url):
         return r.read()
 
 
+# opencode version `openjail build` installs by default: the last 2.2.x. 2.3.0 runs subagents in the background and
+# later versions compact in the background by default: concurrent requests a single local GPU server serves badly.
+# `openjail build --version latest` (or X.Y.Z) overrides it.
+OPENCODE_PIN = "2.2.7"
+
+
 def latest_version():
     # same endpoint the official installer uses
     meta = json.loads(fetch("https://opencode.ai/update/api/latest/cli/npm"))
@@ -269,8 +275,8 @@ def latest_version():
 
 
 def cmd_build(a):
-    v = a.version or latest_version()
-    print(f"opencode {v}")
+    v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
+    print(f"opencode {v}" + (" (openjail's pinned version; --version latest for the newest)" if not a.version else ""))
     with tempfile.TemporaryDirectory() as ctx:
         ctx = Path(ctx)
         tgz = ctx / "opencode.tgz"
@@ -3941,7 +3947,7 @@ def build_parser():
         return sp
 
     bp = add("build", cmd_build, "fetch opencode, build the image", project=False)
-    bp.add_argument("--version", metavar="X.Y.Z", help="default: latest")
+    bp.add_argument("--version", metavar="X.Y.Z", help=f"opencode version, or latest (default: {OPENCODE_PIN}, pinned)")
     bp.add_argument("--plugin", action="append", metavar="SPEC",
                     help="plugin baked into the image (repeatable; replaces the Dockerfile default; --plugin '' = none)")
     bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")

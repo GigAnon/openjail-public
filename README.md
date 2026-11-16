@@ -10,7 +10,7 @@ first when it works, see Podman below) or Docker.
 
 ```
 git clone https://github.com/GigAnon/openjail && cd openjail
-./openjail build                                 # downloads the latest opencode, builds the image
+./openjail build                                 # downloads opencode (pinned: 2.2.7), builds the image
 ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
 cd ~/some/project && openjail run                # starts the container and opens the TUI here
 ```
@@ -52,7 +52,7 @@ to rebuild the image, which needs the network.
 ## Commands
 
 ```
-./openjail build [--version X.Y.Z] [--plugin SPEC]   # default latest; fetch opencode (x64 glibc), build openjail/opencode:<ver>
+./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned); fetch opencode (x64 glibc), build openjail/opencode:<ver>
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
