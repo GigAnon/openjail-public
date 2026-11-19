@@ -330,6 +330,8 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 # openchamber_bind = "127.0.0.1"      # e.g. the host's VPN address, for the phone app ("home network" pairing)
 # openchamber_port = 3000             # host port; one per jail
 # openchamber_autostart = true        # start it with the container (serve, run, reload)
+# ports = ["5173", "127.0.0.1:8080:80"]   # published from the container, at its creation (reload); 127.0.0.1 unless
+#                                     # an address is given ("ADDR:HOST_PORT:PORT"; [v6] for IPv6)
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 [env]
 PYTHONUNBUFFERED = "1"
@@ -820,7 +822,7 @@ def run_args(a, role, detach=False):
     # validate everything that can fail before touching docker
     mounts = identity_mounts(*ids) + config_mounts(a) + extra_mounts()
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
-    mounts += chamber_run_args()
+    mounts += chamber_run_args() + port_args()
     limits = limit_args()
     security = userns_args() + seccomp_args()
     if not DRY:
@@ -1093,29 +1095,65 @@ def chamber_extract(app):
     return dest
 
 
+def port_check(bind, port, what, fix):
+    """Exit unless bind:port can be published. A container just stopped (reload) can hold its port for a moment
+    (rootless port forwarders); connections in TIME_WAIT do not count (SO_REUSEADDR, as servers do)."""
+    if DRY:
+        return
+    for _ in range(20):
+        with socket.socket(socket.AF_INET6 if ":" in bind else socket.AF_INET) as so:
+            so.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                so.bind((bind, port))
+                return
+            except OSError as e:
+                err = e
+        time.sleep(0.5)
+    try:
+        who = subprocess.run(["ss", "-Hltnp", f"sport = :{port}"], capture_output=True, text=True).stdout
+    except OSError:
+        who = ""
+    who = ", ".join(sorted(set(re.findall(r'\(\("([^"]+)"', who)))) or "unknown (ss -ltnp shows it)"
+    sys.exit(f"{what} {bind}:{port} is not available ({err.strerror}; held by: {who}): {fix} in openjail.toml")
+
+
+def parse_ports(v):
+    """ports = [...] from openjail.toml -> [(bind, host_port, container_port)]. Entries: "PORT" (127.0.0.1, same
+    number), "HOST_PORT:PORT" (127.0.0.1), "ADDR:HOST_PORT:PORT" ([v6addr] for IPv6); a number is "PORT"."""
+    if v is None:
+        return []
+    if not isinstance(v, list):
+        sys.exit('ports in openjail.toml: a list, e.g. ports = ["8080", "127.0.0.1:5173:5173"]')
+    out = []
+    for e in v:
+        m = re.fullmatch(r"(?:(\[[0-9a-fA-F:.]+\]|\d+\.\d+\.\d+\.\d+):)?(?:(\d+):)?(\d+)", str(e).strip()) \
+            if not isinstance(e, bool) and isinstance(e, (str, int)) else None
+        nums = [int(x) for x in (m.group(2), m.group(3)) if x] if m else []
+        if not m or not all(0 < n < 65536 for n in nums):
+            sys.exit(f"ports in openjail.toml: {e!r}: \"PORT\", \"HOST_PORT:PORT\" or \"ADDR:HOST_PORT:PORT\"")
+        if m.group(1) and not m.group(2):
+            sys.exit(f"ports in openjail.toml: {e!r}: with an address, give the host port too (ADDR:HOST_PORT:PORT)")
+        out.append(((m.group(1) or "127.0.0.1").strip("[]"), int(m.group(2) or m.group(3)), int(m.group(3))))
+    return out
+
+
+def port_args():
+    """-p for each ports = [...] entry, for a new container (checked free first)."""
+    r = []
+    for bind, host, port in parse_ports(PRJ.cfg.get("ports")):
+        port_check(bind, host, "port", f"change or remove {host} in ports")
+        if not (bind.startswith("127.") or bind == "::1"):
+            print(f"note: container port {port} published on {bind}:{host} (beyond this host)", file=sys.stderr)
+        r += ["-p", f"{f'[{bind}]' if ':' in bind else bind}:{host}:{port}"]
+    return r
+
+
 def chamber_run_args():
     """The mount and the published port, for a new container."""
     oc = chamber_cfg()
     if not oc or TOOL == "claude":
         return []
-    if not DRY:  # a container just stopped (reload) can hold its port for a moment (rootless port forwarders)
-        for attempt in range(20):
-            with socket.socket(socket.AF_INET6 if ":" in oc["bind"] else socket.AF_INET) as so:
-                so.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    so.bind((oc["bind"], oc["port"]))
-                    break
-                except OSError as e:
-                    err = e
-            time.sleep(0.5)
-        else:
-            try:
-                who = subprocess.run(["ss", "-Hltnp", f"sport = :{oc['port']}"], capture_output=True, text=True).stdout
-            except OSError:
-                who = ""
-            who = ", ".join(sorted(set(re.findall(r'\(\("([^"]+)"', who)))) or "unknown (ss -ltnp shows it)"
-            sys.exit(f"OpenChamber port {oc['bind']}:{oc['port']} is not available ({err.strerror}; held by: {who}): "
-                     "set openchamber_port (or openchamber_bind) in openjail.toml")
+    port_check(oc["bind"], oc["port"], "OpenChamber port", "set openchamber_port (or openchamber_bind)")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
@@ -2272,6 +2310,7 @@ def cmd_info(a):
     if ei and other_engine():
         run += project_running(other_engine())
     info["running"] = run
+    info["ports"] = [f"{b}:{h} -> {p}" for b, h, p in parse_ports(PRJ.cfg.get("ports"))]
     oc = chamber_cfg(check=False)
     if oc:
         info["openchamber"] = {"appimage": str(oc["appimage"]), "exists": oc["appimage"].is_file(),
@@ -2362,6 +2401,8 @@ def info_text(i, a):
         f = pj.get("facts") or {}
         print(f"           project config/Dockerfile -> {pj['tag']}: "
               + (f"built {f.get('created', '?')}{hs(f.get('size'))}" if pj["built"] else "not built, or out of date: built at the next start"))
+    if i.get("ports"):
+        print("ports      " + ", ".join(i["ports"]) + "   (published at container creation)")
     oc = i.get("openchamber")
     if oc:
         print(f"openchamber {oc['appimage']}" + ("" if oc["exists"] else " (MISSING)") + f" -> {oc['url']}"

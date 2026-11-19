@@ -328,6 +328,8 @@ engine = "podman"                      # docker or podman (default: rootless Pod
 path = ["/tools/bin"]                  # folders put in front of the image's PATH (inside the container)
 web_password = "choose-one"            # `openjail web`: fixed login instead of one-time links (the agent can read it)
 openchamber = "~/Apps/OpenChamber.AppImage"   # `openjail chamber` (see OpenChamber); openchamber_bind, openchamber_port
+ports = ["5173", "127.0.0.1:8080:80"]  # published from the container (Docker and rootless Podman), at its creation:
+                                       # `openjail reload` applies a change; 127.0.0.1 unless "ADDR:HOST_PORT:PORT"
 config_dir = "~/.config/opencode"      # opencode config root (default: ./opencode/ if present, else this); relative = under config/
 [env]                                  # plain environment variables for the container
 HIP_VISIBLE_DEVICES = "1"              # HOME and USER are managed by openjail
