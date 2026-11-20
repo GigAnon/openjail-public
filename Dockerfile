@@ -1,12 +1,20 @@
 # Optional Pi (`openjail build --pi`). openjail puts a checksum-verified Node.js and pi/package*.json in the build
-# context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, and
-# only node (no npm) and the packages reach the image, under /opt/openjail/pi.
+# context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, then
+# `--pi-package` ones (extra-packages, exact versions; the image keeps the resulting package-lock.json). Only node (no
+# npm) and the packages reach the image, under /opt/openjail/pi.
 FROM debian:13-slim AS pi
 COPY pi/ /ctx/
 RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
     mkdir /node; tar -xzf /ctx/node.tar.gz -C /node --strip-components=1; \
     cd /opt/openjail/pi; cp /ctx/package.json /ctx/package-lock.json .; \
     PATH=/node/bin:$PATH npm ci --ignore-scripts --omit=dev --no-audit --no-fund; \
+    if [ -s /ctx/extra-packages ]; then \
+      PATH=/node/bin:$PATH npm install --ignore-scripts --omit=dev --no-audit --no-fund --save-exact $(cat /ctx/extra-packages); \
+      for p in $(sed 's/@[^@]*$//' /ctx/extra-packages); do /node/bin/node -e ' \
+        const fs = require("fs"), d = "node_modules/" + process.argv[1], j = require("./" + d + "/package.json"); \
+        const conv = ["extensions", "skills", "prompts", "themes"].some(x => fs.existsSync(d + "/" + x)); \
+        if (!j.pi && !conv) { console.error(process.argv[1] + ": not a Pi package (no \"pi\" manifest, no extensions/ skills/ prompts/ themes/)"); process.exit(1); }' "$p"; done; \
+    fi; \
     mkdir bin; cp /node/bin/node bin/; rm -rf /root/.npm
 
 FROM debian:13-slim

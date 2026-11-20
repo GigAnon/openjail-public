@@ -55,6 +55,7 @@ to rebuild the image, which needs the network.
 ./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned); fetch opencode (x64 glibc), build openjail/opencode:<ver>
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
+#   --pi-package NAME@X.Y.Z (repeatable, implies --pi) bakes one more Pi package
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
@@ -207,6 +208,12 @@ npm. Built-in MCP stays on; nothing is installed at run time.
   package, list it yourself (`{"source": "/opt/openjail/pi/node_modules/<name>", "extensions": []}`); openjail then
   leaves it alone. Settings changed inside Pi (`/settings`, `/model`) last until the container restarts: put the ones
   you keep in `pi/settings.json`.
+- **More packages:** `pi install`, or `npm:`/`git:` entries in `settings.json`, cannot work in a jail: the image has
+  no npm and nothing is installed at run time (Pi skips them; openjail warns at start and in `doctor`). Instead:
+  `openjail build --pi --pi-package NAME@X.Y.Z` (repeatable, exact npm versions) installs them in the build stage after
+  the locked set, checks each is a Pi package, records them in the image (`info`, export README) and they are then
+  listed in `settings.json` like the others; or put an extension's folder (with its `node_modules`, if it needs more
+  than Pi's own packages) in `pi/extensions/`.
 - **Extensions in the home:** `~/.pi/agent/extensions` stays writable (see above), but Pi would load anything placed
   there, so at each start openjail removes extensions that do not come from the config folder (an agent cannot plant
   one that outlives the container).

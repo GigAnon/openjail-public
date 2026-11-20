@@ -293,11 +293,29 @@ def pi_baked():
     return deps.pop("@earendil-works/pi-coding-agent"), sorted(deps)
 
 
-def pi_context(d):
-    """Build context for the pi stage: the pinned Node.js (checksum-verified) and pi/package*.json. Image labels."""
+PI_SPEC = re.compile(r"^((?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*)@(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)$")
+
+
+def pi_extra(specs):
+    """--pi-package specs: npm NAME@X.Y.Z only (exact, so a rebuild gives the same package). [(name, version)]."""
+    out = []
+    for spec in specs or []:
+        m = PI_SPEC.match(spec.removeprefix("npm:"))
+        if not m:
+            sys.exit(f"--pi-package {spec}: expected NAME@X.Y.Z (an npm package at an exact version)")
+        if m[1] == "@earendil-works/pi-coding-agent":
+            sys.exit("--pi-package: Pi itself is pinned in pi/package.json")
+        out.append((m[1], m[2]))
+    return out
+
+
+def pi_context(d, extra=()):
+    """Build context for the pi stage: the pinned Node.js (checksum-verified), pi/package*.json, and the extra packages
+    (--pi-package), installed after `npm ci` in the stage. Image labels."""
     d.mkdir()
     for f in ("package.json", "package-lock.json"):
         shutil.copy(HERE / "pi" / f, d / f)
+    (d / "extra-packages").write_text("".join(f"{n}@{v}\n" for n, v in extra))
     print(f"Node.js {NODE_PIN}")
     data = fetch(NODE_URL.format(v=NODE_PIN))
     got = hashlib.sha256(data).hexdigest()
@@ -305,9 +323,10 @@ def pi_context(d):
         sys.exit(f"Node.js {NODE_PIN}: SHA-256 {got}, expected {NODE_SHA256} (NODE_SHA256 in openjail)")
     (d / "node.tar.gz").write_bytes(data)
     v, pkgs = pi_baked()
-    print(f"Pi {v}; packages: {', '.join(pkgs)}")
+    pkgs = sorted({*pkgs, *(n for n, _ in extra)})
+    print(f"Pi {v}; packages: {', '.join(pkgs)}" + (f" (added: {', '.join(f'{n}@{x}' for n, x in extra)})" if extra else ""))
     return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
-            "openjail.pi.packages=" + " ".join(pkgs)]
+            "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra)]
 
 
 def cmd_build(a):
@@ -325,8 +344,8 @@ def cmd_build(a):
         tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
         claude = TOOL == "claude" or a.with_claude
-        pi = TOOL == "pi" or a.with_pi
-        pi_labels = pi_context(ctx / "pi") if pi else (ctx / "pi").mkdir() or []
+        pi = TOOL == "pi" or a.with_pi or bool(a.pi_package)
+        pi_labels = pi_context(ctx / "pi", pi_extra(a.pi_package)) if pi else (ctx / "pi").mkdir() or []
         # An explicit --image builds just that tag, leaving openjail/opencode:<ver> and :latest alone (to try a build
         # next to the image in use); the default tags both.
         tags = [a.image] if a.image != f"{IMAGE}:latest" else [f"{IMAGE}:{v}", f"{IMAGE}:latest"]
@@ -918,6 +937,21 @@ def drop_stubs(home, d, current):
             e.unlink()
 
 
+def pi_uninstallable(settings):
+    """`packages` entries Pi would have to download (npm:, git:, URLs): the image has no npm, nothing is installed at
+    run time, and Pi then skips them without a word in `pi -p`."""
+    out = []
+    for p in settings.get("packages") or []:
+        src = p if isinstance(p, str) else (p.get("source") or "") if isinstance(p, dict) else ""
+        if re.match(r"^(npm:|git:|git\+|https?://|ssh://|github\.com/)", src):
+            out.append(src)
+    return out
+
+
+PI_UNINSTALLABLE_FIX = ("bake it: `openjail build --pi --pi-package NAME@X.Y.Z`, or put the extension's folder (with "
+                        "its node_modules) in the pi config folder's extensions/")
+
+
 PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
 
 
@@ -938,6 +972,9 @@ def pi_settings(a, agent):
         sys.exit(f"{src}: not valid JSON ({e})")
     if not isinstance(settings, dict):
         sys.exit(f"{src}: expected a JSON object")
+    for spec in pi_uninstallable(settings):
+        print(f"warning: {src}: package {spec} will not load (nothing is installed in the jail); {PI_UNINSTALLABLE_FIX}",
+              file=sys.stderr)
     pkgs = settings.get("packages") or []
     named = {(p if isinstance(p, str) else p.get("source", "")).rstrip("/") for p in pkgs}
     settings["packages"] = [f"{PI_PREFIX}/{n}" for n in baked if f"{PI_PREFIX}/{n}" not in named] + pkgs
@@ -1581,6 +1618,16 @@ def doctor_project(d, a, docker_ok):
             d.say("WARN", "config root", f"none found ({src})",
                   "Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/" if TOOL == "pi" else
                   "opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/")
+    if TOOL == "pi" and root and (root / "settings.json").is_file():
+        f = root / "settings.json"
+        try:
+            st = json.loads(strip_jsonc(f.read_text()))
+        except ValueError as e:
+            d.say("FAIL", "pi settings", f"{f}: not valid JSON ({e})", "the next start refuses it")
+        else:
+            for spec in pi_uninstallable(st if isinstance(st, dict) else {}):
+                d.say("WARN", "pi package", f"{spec} in {f}: Pi would download it; nothing is installed in the jail, "
+                      "so it is skipped", PI_UNINSTALLABLE_FIX)
     if PRJ.jail:
         for n in ("opencode.json", "opencode.jsonc", "agents", "skills", "plugins"):
             if (PRJ.jail / "config" / n).exists():
@@ -2444,7 +2491,8 @@ def image_facts(img, eng=None):
             "plugins": None if plugins is None else (plugins.strip().split() or []),
             "claude_code": (lab.get("openjail.claude.version") or "unknown version (rebuild to record it)") if claude else None,
             "pi": lab.get("openjail.pi.version") if lab.get("openjail.pi") == "1" else None,
-            "pi_packages": (lab.get("openjail.pi.packages") or "").split() if lab.get("openjail.pi") == "1" else None}
+            "pi_packages": (lab.get("openjail.pi.packages") or "").split() if lab.get("openjail.pi") == "1" else None,
+            "pi_extra": (lab.get("openjail.pi.extra") or "").split() if lab.get("openjail.pi") == "1" else None}
 
 
 def project_running(eng=None):
@@ -2624,7 +2672,8 @@ def info_text(i, a):
               + ("unknown (built before openjail recorded them)" if b["plugins"] is None else (" ".join(b["plugins"]) or "none"))
               + f", Claude Code: {cl or 'no'}, Pi: {b['pi'] or 'no'}")
         if b["pi"]:
-            print(f"             Pi packages: {' '.join(b['pi_packages']) or 'none'}")
+            print(f"             Pi packages: {' '.join(b['pi_packages']) or 'none'}"
+                  + (f" (--pi-package: {' '.join(b['pi_extra'])})" if b.get("pi_extra") else ""))
         if i["project"]["tool"] == "claude" and not cl:
             print("             no Claude Code in this image: --claude needs `openjail build --claude`")
         if i["project"]["tool"] == "pi" and not b["pi"]:
@@ -2768,7 +2817,8 @@ def image_summary(tags):
     pi = ""
     if labels.get("openjail.pi") == "1":
         pi = (f"; Pi {labels.get('openjail.pi.version', '?')} (Node.js {labels.get('openjail.node.version', '?')}), "
-              f"Pi packages: {labels.get('openjail.pi.packages') or 'none'}")
+              f"Pi packages: {labels.get('openjail.pi.packages') or 'none'}"
+              + (f" (added with --pi-package: {labels['openjail.pi.extra']})" if labels.get("openjail.pi.extra") else ""))
     return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}{claude}{pi}"
 
 
@@ -4236,6 +4286,8 @@ def build_parser():
     bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")
     bp.add_argument("--claude-channel", default="stable", choices=["stable", "latest"])
     bp.add_argument("--claude-version", metavar="X.Y.Z", help="pin the claude-code package (default: newest in channel)")
+    bp.add_argument("--pi-package", action="append", metavar="NAME@X.Y.Z",
+                    help="also bake this Pi package (npm, exact version; repeatable; implies --pi)")
     bp.add_argument("--pi", dest="with_pi", action="store_true",
                     help=f"also install Pi and the extensions in pi/package.json (with Node.js {NODE_PIN})")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
