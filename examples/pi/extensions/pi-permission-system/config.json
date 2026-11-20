@@ -1,0 +1,9 @@
+{
+  "permission": {
+    "*": "allow",
+    "bash": {
+      "*": "allow",
+      "git push *": "ask"
+    }
+  }
+}

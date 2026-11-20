@@ -1,3 +1,14 @@
+# Optional Pi (`openjail build --pi`). openjail puts a checksum-verified Node.js and pi/package*.json in the build
+# context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, and
+# only node (no npm) and the packages reach the image, under /opt/openjail/pi.
+FROM debian:13-slim AS pi
+COPY pi/ /ctx/
+RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
+    mkdir /node; tar -xzf /ctx/node.tar.gz -C /node --strip-components=1; \
+    cd /opt/openjail/pi; cp /ctx/package.json /ctx/package-lock.json .; \
+    PATH=/node/bin:$PATH npm ci --ignore-scripts --omit=dev --no-audit --no-fund; \
+    mkdir bin; cp /node/bin/node bin/; rm -rf /root/.npm
+
 FROM debian:13-slim
 
 # xvfb/xauth: a virtual X display (xvfb-run). The lib* list: what an Electron app needs (Electron 44's ldd, plus
@@ -36,6 +47,15 @@ RUN set -e; [ -n "$CLAUDE" ] || exit 0; \
         > /etc/claude-code/managed-settings.json; \
     claude --version
 
+# Pi's packages are listed in the agent settings openjail writes at each start (subagents load only packages from
+# settings, not `pi -e` ones). PI_OFFLINE: no automatic network activity (model catalog refresh), PI_SKIP_VERSION_CHECK
+# and PI_TELEMETRY=0 below: no version check, no install telemetry; updates come from rebuilding the image.
+COPY --from=pi /opt/openjail/pi /opt/openjail/pi
+RUN set -e; [ -x /opt/openjail/pi/bin/node ] || { rmdir /opt/openjail/pi /opt/openjail 2>/dev/null; exit 0; }; \
+    ln -s /opt/openjail/pi/bin/node /usr/local/bin/node; \
+    ln -s /opt/openjail/pi/node_modules/.bin/pi /usr/local/bin/pi; \
+    node --version; pi --version
+
 # The image is user-agnostic: openjail runs it with --user <host uid:gid>.
 # /home/opencode is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
 RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
@@ -56,6 +76,6 @@ RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HO
       printf '{\n  "subagents": {\n    "guidance": false\n  }\n}\n' > /opt/openjail/seed/.config/opencode-cockpit/config.json;; esac; \
     chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
 
-ENV HOME=/home/opencode DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1
+ENV HOME=/home/opencode DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
 WORKDIR /workspace
 CMD ["bash"]

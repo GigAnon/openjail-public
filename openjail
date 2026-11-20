@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # PYTHON_ARGCOMPLETE_OK  (shell completion through argcomplete, when installed: `openjail completion`)
-"""openjail: run opencode v2 (or Claude Code, with --claude) in a hardened, per-project container."""
+"""openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a hardened, per-project container."""
 import argparse
 import base64
 import contextlib
@@ -37,9 +37,22 @@ DRY = False
 READONLY = False  # `info`: nothing created, written, built or started
 PRJ = None
 RESERVED_ENV = {"HOME", "USER"}
-TOOL = "opencode"  # or "claude" (--claude): which agent the container runs
+TOOL = "opencode"  # or "claude" (--claude), "pi" (--pi): which agent the container runs
+TOOL_HOMES = {"opencode": "home", "claude": "claude-home", "pi": "pi-home"}  # per-project home directory per tool
+TOOL_NAMES = {"opencode": "opencode", "claude": "Claude Code", "pi": "Pi"}
 # Host ~/.claude entries mounted read-only into the container; credentials, history and sessions stay in its home.
 CLAUDE_ENTRIES = ("settings.json", "CLAUDE.md", "agents", "skills", "commands", "output-styles")
+# Pi (--pi): the agent dir is ~/.pi/agent in the project's pi-home; these config entries are mounted read-only from
+# the pi config folder (<jail>/pi/, ~/.pi/agent...). settings.json is not among them: openjail writes it (see pi_settings).
+PI_ENTRIES = ("models.json", "mcp.json", "keybindings.json", "AGENTS.md", "AGENTS.override.md", "CLAUDE.md",
+              "SYSTEM.md", "APPEND_SYSTEM.md", "agents", "skills", "prompts", "themes", "extensions", "subagents.json")
+PI_AGENT = f"{HOME}/.pi/agent"
+PI_PREFIX = "/opt/openjail/pi/node_modules"  # baked packages, in the image (label openjail.pi.packages)
+# Node.js for `openjail build --pi` (Pi needs 22.19+, Debian 13 ships 20): the official build, checked against this
+# SHA-256 (nodejs.org's SHASUMS256.txt for the version). Only the node binary reaches the image.
+NODE_PIN = "24.22.3"
+NODE_SHA256 = "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
+NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
 OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export"}
 
 
@@ -274,6 +287,29 @@ def latest_version():
     return meta["version"].lstrip("v")
 
 
+def pi_baked():
+    """(pi version, baked package names) from the repo's pi/package.json: every dependency but pi itself."""
+    deps = json.loads((HERE / "pi" / "package.json").read_text())["dependencies"]
+    return deps.pop("@earendil-works/pi-coding-agent"), sorted(deps)
+
+
+def pi_context(d):
+    """Build context for the pi stage: the pinned Node.js (checksum-verified) and pi/package*.json. Image labels."""
+    d.mkdir()
+    for f in ("package.json", "package-lock.json"):
+        shutil.copy(HERE / "pi" / f, d / f)
+    print(f"Node.js {NODE_PIN}")
+    data = fetch(NODE_URL.format(v=NODE_PIN))
+    got = hashlib.sha256(data).hexdigest()
+    if got != NODE_SHA256:
+        sys.exit(f"Node.js {NODE_PIN}: SHA-256 {got}, expected {NODE_SHA256} (NODE_SHA256 in openjail)")
+    (d / "node.tar.gz").write_bytes(data)
+    v, pkgs = pi_baked()
+    print(f"Pi {v}; packages: {', '.join(pkgs)}")
+    return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
+            "openjail.pi.packages=" + " ".join(pkgs)]
+
+
 def cmd_build(a):
     v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
     print(f"opencode {v}" + (" (openjail's pinned version; --version latest for the newest)" if not a.version else ""))
@@ -289,6 +325,8 @@ def cmd_build(a):
         tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
         claude = TOOL == "claude" or a.with_claude
+        pi = TOOL == "pi" or a.with_pi
+        pi_labels = pi_context(ctx / "pi") if pi else (ctx / "pi").mkdir() or []
         # An explicit --image builds just that tag, leaving openjail/opencode:<ver> and :latest alone (to try a build
         # next to the image in use); the default tags both.
         tags = [a.image] if a.image != f"{IMAGE}:latest" else [f"{IMAGE}:{v}", f"{IMAGE}:latest"]
@@ -297,6 +335,7 @@ def cmd_build(a):
             docker("build", *(["--build-arg", "PLUGINS=" + " ".join(a.plugin)] if a.plugin is not None else []),
                    *(["--build-arg", "CLAUDE=1", "--build-arg", f"CLAUDE_CHANNEL={a.claude_channel}",
                       "--label", "openjail.claude=1"] if claude else []),
+                   *(x for l in pi_labels for x in ("--label", l)),
                    *(["--build-arg", f"CLAUDE_VERSION={a.claude_version}"] if claude and a.claude_version else []),
                    *(x for t in tags for x in ("-t", t)), *(x for l in labels for x in ("--label", l)),
                    "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
@@ -333,6 +372,7 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 # ports = ["5173", "127.0.0.1:8080:80"]   # published from the container, at its creation (reload); 127.0.0.1 unless
 #                                     # an address is given ("ADDR:HOST_PORT:PORT"; [v6] for IPv6)
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
+# pi_config_dir = "~/.pi/agent"       # --pi: Pi config; default: this jail's pi/ folder if it exists, else ~/.pi/agent
 [env]
 PYTHONUNBUFFERED = "1"
 OPENCODE_DISABLE_FREE_MODELS = "1"
@@ -434,11 +474,69 @@ def claude_root(a):
     return root
 
 
+def pi_root(a):
+    """Pi's config folder: --config-dir, $OPENJAIL_PI_CONFIG_DIR, the toml's pi_config_dir, else the jail's own pi/
+    folder (next to config/ and workspace/) if it exists, else the host's ~/.pi/agent if it exists."""
+    explicit = a.config_dir or os.environ.get("OPENJAIL_PI_CONFIG_DIR") or PRJ.cfg.get("pi_config_dir")
+    if not explicit and PRJ.jail and (PRJ.jail / "pi").is_dir():
+        return (PRJ.jail / "pi").resolve()
+    root = Path(explicit or "~/.pi/agent").expanduser()
+    if not root.is_absolute() and PRJ.jail:
+        root = PRJ.jail / "config" / root
+    root = root.resolve()
+    if not root.is_dir():
+        if explicit:
+            sys.exit(f"pi config dir not found: {root}")
+        return None
+    return root
+
+
+def pi_source(a):
+    if a.config_dir:
+        return "--config-dir"
+    if os.environ.get("OPENJAIL_PI_CONFIG_DIR"):
+        return "$OPENJAIL_PI_CONFIG_DIR"
+    if PRJ.cfg.get("pi_config_dir"):
+        return "pi_config_dir in openjail.toml"
+    if PRJ.jail and (PRJ.jail / "pi").is_dir():
+        return "the jail's pi/ folder"
+    return "default ~/.pi/agent"
+
+
+def is_pi_extension(p):
+    """An extension Pi would load from extensions/: a .ts/.js file, or a folder with an index or a package.json.
+    Any other folder holds an extension's own config (e.g. pi-permission-system/config.json)."""
+    if p.is_file():
+        return p.suffix in (".ts", ".js", ".mjs")
+    return any((p / n).exists() for n in ("index.ts", "index.js", "package.json"))
+
+
+def pi_entries(root):
+    """Pi's read-only mounts. Extensions are mounted one by one; an extension's config folder file by file, so the
+    extension can still write next to its config (pi-permission-system writes logs/ there)."""
+    out = [(root / n, f"{PI_AGENT}/{n}") for n in PI_ENTRIES if n != "extensions" and (root / n).exists()]
+    ext = root / "extensions"
+    for e in sorted(ext.iterdir()) if ext.is_dir() else []:
+        if e.name.startswith("."):
+            continue
+        if is_pi_extension(e) or not e.is_dir():
+            out.append((e, f"{PI_AGENT}/extensions/{e.name}"))
+            continue
+        for f in sorted(e.rglob("*")):
+            rel = f.relative_to(ext)
+            if f.is_file() and "logs" not in rel.parts[:-1] and not f.name.startswith("."):
+                out.append((f, f"{PI_AGENT}/extensions/{rel.as_posix()}"))
+    return out
+
+
 def config_entries(a):
     """(host path, container path) of each read-only config mount for the active tool."""
     if TOOL == "claude":
         root = claude_root(a)
         return [(root / n, f"{HOME}/.claude/{n}") for n in CLAUDE_ENTRIES if root and (root / n).exists()]
+    if TOOL == "pi":
+        root = pi_root(a)
+        return pi_entries(root) if root else []
     root = config_root(a)
     return [(e, f"{HOME}/.config/opencode/{e.name}") for e in sorted(root.iterdir())] if root else []
 
@@ -695,6 +793,9 @@ def fingerprint(a):
         h.update(e.name.encode())
         if e.is_file() and e.stat().st_size < 1_000_000:
             h.update(e.read_bytes())
+    root = pi_root(a) if TOOL == "pi" else None
+    if root and (root / "settings.json").is_file():  # not mounted: written into the home at each start
+        h.update((root / "settings.json").read_bytes())
     return h.hexdigest()[:10]
 
 
@@ -750,7 +851,7 @@ STATE_NAMES = {"home": "home", "claude-home": "claude-home", "tmp": "tmp"}  # di
 def state_dirs():
     """This project's home (one per tool) and /tmp (shared), created as the calling user."""
     base = data_dir() / PRJ.hash
-    home, tmp = base / ("claude-home" if TOOL == "claude" else "home"), base / "tmp"
+    home, tmp = base / TOOL_HOMES[TOOL], base / "tmp"
     if not DRY:
         for d in (home, tmp):
             d.mkdir(parents=True, exist_ok=True)
@@ -766,23 +867,98 @@ def prepare_home(a, home):
         return
     for d in (".local/share", ".local/state", ".cache"):
         (home / d).mkdir(parents=True, exist_ok=True)
-    cfg = home / (".claude" if TOOL == "claude" else ".config/opencode")
+    cfg = home / {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode")
     cfg.mkdir(parents=True, exist_ok=True)
     entries = config_entries(a)
-    current = {Path(dst).name for _, dst in entries}
+    current = {Path(dst).relative_to(HOME) for _, dst in entries}
+    managed = {"claude": CLAUDE_ENTRIES, "pi": PI_ENTRIES}.get(TOOL)
     for e in cfg.iterdir():
-        stale = e.name not in current and (TOOL != "claude" or e.name in CLAUDE_ENTRIES)
-        if stale and not e.is_symlink():
+        stale = e.relative_to(home) not in current and (not managed or e.name in managed)
+        if TOOL == "pi" and e.name == "extensions" and e.is_dir() and not e.is_symlink():
+            pi_clean_extensions(home, e, current)
+        elif stale and not e.is_symlink():
             if e.is_dir() and not any(e.iterdir()):
                 e.rmdir()
             elif e.is_file() and e.stat().st_size == 0:
                 e.unlink()
     for src, dst in entries:
         t = home / Path(dst).relative_to(HOME)
+        t.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             t.mkdir(exist_ok=True)
         elif not t.exists():
             t.touch()
+    if TOOL == "pi":
+        pi_settings(a, cfg)
+
+
+def pi_clean_extensions(home, ext, current):
+    """The home's ~/.pi/agent/extensions is mounted entry by entry (not read-only as a whole, so extensions can write
+    next to their config). Pi loads whatever extension sits there, so one not from the pi config folder (written by an
+    agent, or left from an earlier config) is removed before Pi starts again; config folders' own files stay."""
+    for e in sorted(ext.iterdir()):
+        if e.relative_to(home) in current:
+            continue
+        if e.is_symlink() or is_pi_extension(e):
+            print(f"note: removing {e.name} from this project's Pi home (extensions come from the pi config folder)",
+                  file=sys.stderr)
+            shutil.rmtree(e) if e.is_dir() and not e.is_symlink() else e.unlink()
+        elif e.is_dir():
+            drop_stubs(home, e, current)
+
+
+def drop_stubs(home, d, current):
+    """Empty files and folders under d left by earlier mounts that are no longer configured (depth first)."""
+    for e in sorted(d.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+        if e.is_symlink() or e.relative_to(home) in current:
+            continue
+        if e.is_dir() and not any(e.iterdir()) and not any(c.is_relative_to(e.relative_to(home)) for c in current):
+            e.rmdir()
+        elif e.is_file() and e.stat().st_size == 0:
+            e.unlink()
+
+
+PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
+
+
+def pi_settings(a, agent):
+    """Pi's settings.json in the project's home, written at each start. Pi's subagents only load packages listed in
+    settings (not `pi -e` ones), so the image's packages are added to `packages` unless already named there (a
+    {"source": ..., "extensions": [...]} entry of yours filters or turns one off). The source is the pi config folder's
+    settings.json (none: empty), so settings changed inside Pi (/settings, /model) last until the container restarts,
+    and a package or extension an agent adds there never outlives it. pi-permission-system asks for everything without
+    a config: if none is configured, the home gets one that allows everything (opencode's default), which per-agent
+    frontmatter (`permission:`) narrows."""
+    baked = image_labels(a.image).get("openjail.pi.packages", "").split()
+    root = pi_root(a)
+    src = root / "settings.json" if root else None
+    try:
+        settings = json.loads(strip_jsonc(src.read_text())) if src and src.is_file() else {}
+    except ValueError as e:
+        sys.exit(f"{src}: not valid JSON ({e})")
+    if not isinstance(settings, dict):
+        sys.exit(f"{src}: expected a JSON object")
+    pkgs = settings.get("packages") or []
+    named = {(p if isinstance(p, str) else p.get("source", "")).rstrip("/") for p in pkgs}
+    settings["packages"] = [f"{PI_PREFIX}/{n}" for n in baked if f"{PI_PREFIX}/{n}" not in named] + pkgs
+    out = agent / "settings.json"
+    if out.is_symlink() or out.is_dir():
+        sys.exit(f"{out}: expected a plain file")
+    out.write_text(json.dumps(settings, indent=2) + "\n")
+    perm = agent / "extensions" / "pi-permission-system" / "config.json"
+    mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
+    if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json
+        perm.parent.mkdir(parents=True, exist_ok=True)
+        if perm.is_symlink():
+            perm.unlink()
+        perm.write_text(json.dumps(PI_PERMISSIONS_DEFAULT, indent=2) + "\n")
+
+
+def image_labels(img):
+    if DRY:
+        return {"openjail.pi.packages": " ".join(pi_baked()[1])}
+    r = subprocess.run([engine(), "image", "inspect", "-f", "{{json .Config.Labels}}", img], capture_output=True, text=True)
+    return (json.loads(r.stdout or "null") or {}) if r.returncode == 0 else {}
 
 
 def other_engine_guard():
@@ -813,9 +989,9 @@ def check_image(img):
 
 
 def run_args(a, role, detach=False):
-    # Claude Code containers get their own name prefix and home: their mount stubs and state never meet the
-    # opencode ones (both kinds may run at once for the same project). /tmp is shared.
-    pre = "openjail-claude" if TOOL == "claude" else "openjail"
+    # Claude Code and Pi containers get their own name prefix and home: their mount stubs and state never meet the
+    # opencode ones (all kinds may run at once for the same project). /tmp is shared.
+    pre = {"claude": "openjail-claude", "pi": "openjail-pi"}.get(TOOL, "openjail")
     name = f"{pre}-{PRJ.name}-{secrets.token_hex(2)}"
     ids = container_ids()
     uid = f"{ids[0]}:{ids[1]}"
@@ -833,6 +1009,8 @@ def run_args(a, role, detach=False):
             [engine(), "image", "inspect", "-f", '{{index .Config.Labels "openjail.claude"}}', a.image],
             capture_output=True, text=True).stdout.strip() != "1":
         sys.exit(f"{a.image} has no Claude Code: rebuild with `openjail build --claude`")
+    if TOOL == "pi" and not DRY and image_labels(a.image).get("openjail.pi") != "1":
+        sys.exit(f"{a.image} has no Pi: rebuild with `openjail build --pi`")
     home, tmp = state_dirs()
     prepare_home(a, home)  # only safe while no container of this project and tool runs (callers check)
     # --pull never: a missing image is an error, never a download of whatever a registry has under that name
@@ -902,7 +1080,7 @@ def start_server(a):
     if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
-    if TOOL == "claude":  # no background service: each `join`/`run`/`claude` execs a new Claude Code session
+    if TOOL != "opencode":  # no background service: each `join`/`run`/`claude`/`pi` execs a new session
         print(name)
         return name
     docker("exec", name, "sh", "-c", SEED + "true")
@@ -914,6 +1092,11 @@ def start_server(a):
 
 def cmd_claude(a):
     """Claude Code in this project's container (started if needed); arguments after `claude` go to it."""
+    exec_opencode(start_server(a), a.rest)
+
+
+def cmd_pi(a):
+    """Pi in this project's container (started if needed); arguments after `pi` go to it."""
     exec_opencode(start_server(a), a.rest)
 
 
@@ -1151,7 +1334,7 @@ def port_args():
 def chamber_run_args():
     """The mount and the published port, for a new container."""
     oc = chamber_cfg()
-    if not oc or TOOL == "claude":
+    if not oc or TOOL != "opencode":
         return []
     port_check(oc["bind"], oc["port"], "OpenChamber port", "set openchamber_port (or openchamber_bind)")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
@@ -1205,8 +1388,8 @@ def chamber_url(oc):
 
 def cmd_chamber(a):
     """OpenChamber for this project's jail: start (default), stop, status, logs."""
-    if TOOL == "claude":
-        sys.exit("OpenChamber drives opencode, not Claude Code")
+    if TOOL != "opencode":
+        sys.exit(f"OpenChamber drives opencode, not {TOOL_NAMES[TOOL]}")
     oc = chamber_cfg()
     if not oc:
         sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
@@ -1362,6 +1545,14 @@ def doctor_exec(d, what, path, hint):
         d.say("WARN", what, f"{path} is on {kind}", "opencode's SQLite database can misbehave on network filesystems")
 
 
+def tool_root(a):
+    return {"opencode": config_root, "claude": claude_root, "pi": pi_root}[TOOL](a)
+
+
+def tool_source(a):
+    return {"opencode": config_source, "claude": lambda _: "claude_config_dir / ~/.claude", "pi": pi_source}[TOOL](a)
+
+
 def config_source(a):
     if a.config_dir:
         return "--config-dir"
@@ -1377,17 +1568,18 @@ def config_source(a):
 def doctor_project(d, a, docker_ok):
     print(f"\nproject: {PRJ.root} (" + ("jail dir" if PRJ.jail else "plain directory: no openjail.toml above it") + ")")
     try:
-        root = config_root(a) if TOOL == "opencode" else claude_root(a)
+        root = tool_root(a)
     except SystemExit as e:
         root = None
         d.say("FAIL", "config root", str(e))
     else:
-        src = config_source(a) if TOOL == "opencode" else "claude_config_dir / ~/.claude"
+        src = tool_source(a)
         if root:
             d.say("PASS", "config root", f"{root} ({src}); mounted read-only: "
-                  + (", ".join(Path(dst).name for _, dst in config_entries(a)) or "nothing"))
+                  + (", ".join(os.path.relpath(h, root) for h, _ in config_entries(a)) or "nothing"))
         else:
             d.say("WARN", "config root", f"none found ({src})",
+                  "Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/" if TOOL == "pi" else
                   "opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/")
     if PRJ.jail:
         for n in ("opencode.json", "opencode.jsonc", "agents", "skills", "plugins"):
@@ -1424,9 +1616,13 @@ def doctor_image(d, a):
     labels = json.loads(r.stdout or "null") or {}
     d.say("PASS", "image", f"{a.image}: opencode {labels.get('org.opencontainers.image.version', 'unknown')}; "
           f"baked plugins: {(labels.get('openjail.plugins') or '').strip() or 'none or unknown'}; "
-          f"Claude Code: {'yes' if labels.get('openjail.claude') == '1' else 'no'}")
+          f"Claude Code: {'yes' if labels.get('openjail.claude') == '1' else 'no'}; "
+          f"Pi: {labels.get('openjail.pi.version', 'yes') if labels.get('openjail.pi') == '1' else 'no'}")
     if TOOL == "claude" and labels.get("openjail.claude") != "1":
         d.say("FAIL", "image", "no Claude Code in it", "openjail build --claude")
+        return False
+    if TOOL == "pi" and labels.get("openjail.pi") != "1":
+        d.say("FAIL", "image", "no Pi in it", "openjail build --pi")
         return False
     return True
 
@@ -1639,6 +1835,32 @@ def doctor_providers(d, a, name, proxies):
               'set providers.ollama.settings.baseURL to "http://host.docker.internal:11434/v1"')
     if not any(u for _, u in urls):
         d.say("WARN", "providers", "none with a baseURL in the config", "see README / opencode v2 docs: providers")
+    probe_providers(d, name, urls, proxies)
+
+
+def doctor_pi_providers(d, a, name, proxies):
+    """Pi's endpoints: each provider's (and model's) baseUrl in the pi config folder's models.json."""
+    root = pi_root(a)
+    f = root / "models.json" if root else None
+    if not f or not f.is_file():
+        return d.say("WARN", "pi models", "no models.json in the pi config folder: Pi only has its built-in providers",
+                     "add one with your LLM server (see examples/pi/models.json)")
+    try:
+        providers = (json.loads(strip_jsonc(f.read_text())) or {}).get("providers") or {}
+    except (OSError, ValueError, AttributeError) as e:
+        return d.say("FAIL", "pi models", f"{f}: cannot parse ({e})")
+    urls = []
+    for pid, prov in providers.items():
+        prov = prov if isinstance(prov, dict) else {}
+        own = [m.get("baseUrl") for m in prov.get("models") or [] if isinstance(m, dict) and m.get("baseUrl")]
+        urls += [(pid, u) for u in dict.fromkeys(([prov["baseUrl"]] if prov.get("baseUrl") else []) + own)]
+    if not urls:
+        d.say("WARN", "providers", f"none with a baseUrl in {f}")
+    probe_providers(d, name, urls, proxies)
+
+
+def probe_providers(d, name, urls, proxies):
+    """Each provider URL from inside the container and from the host, with the likely cause when it fails."""
     gw, mine = gateway_ip(name), local_ips()
     for pid, url in urls:
         if not url:
@@ -1748,6 +1970,8 @@ def doctor_in(d, a, name):
         proxies = {}
     if TOOL == "opencode":
         doctor_providers(d, a, name, proxies)
+    elif TOOL == "pi":
+        doctor_pi_providers(d, a, name, proxies)
 
 
 def doctor_llm(d):
@@ -2218,7 +2442,9 @@ def image_facts(img, eng=None):
     return {"name": img, "id": (i.get("Id") or "").removeprefix("sha256:")[:12], "created": (i.get("Created") or "")[:10],
             "size": i.get("Size"), "opencode": lab.get("org.opencontainers.image.version"),
             "plugins": None if plugins is None else (plugins.strip().split() or []),
-            "claude_code": (lab.get("openjail.claude.version") or "unknown version (rebuild to record it)") if claude else None}
+            "claude_code": (lab.get("openjail.claude.version") or "unknown version (rebuild to record it)") if claude else None,
+            "pi": lab.get("openjail.pi.version") if lab.get("openjail.pi") == "1" else None,
+            "pi_packages": (lab.get("openjail.pi.packages") or "").split() if lab.get("openjail.pi") == "1" else None}
 
 
 def project_running(eng=None):
@@ -2252,19 +2478,20 @@ def cmd_info(a):
                       "rootless": rootless() if ei else None, "chosen_by": ENGINE_WHY or "default", "other": other_engine()}
 
     base = data_dir() / PRJ.hash
-    home = base / ("claude-home" if TOOL == "claude" else "home")
-    state = [("home", base / "home", HOME), ("claude-home", base / "claude-home", HOME), ("tmp", base / "tmp", "/tmp")]
+    home = base / TOOL_HOMES[TOOL]
+    state = [*((h, base / h, HOME) for h in TOOL_HOMES.values()), ("tmp", base / "tmp", "/tmp")]
+    users = {h: t for t, h in TOOL_HOMES.items()}
     info["state"] = {"dir": str(base), "exists": base.is_dir(), "dirs": [
-        {"name": n, "host": str(p), "container": c, "exists": p.is_dir(), "used_by": "claude" if n == "claude-home" else
-         ("opencode" if n == "home" else "both"), **({"size": dir_size(p) if p.is_dir() else None} if a.sizes else {})}
+        {"name": n, "host": str(p), "container": c, "exists": p.is_dir(), "used_by": users.get(n, "all"),
+         **({"size": dir_size(p) if p.is_dir() else None} if a.sizes else {})}
         for n, p, c in state]}
     if TOOL == "opencode":
         log = home / ".local/share/opencode/log/opencode.log"
         info["state"]["log"] = {"host": str(log), "exists": log.is_file()}
 
     try:
-        root = config_root(a) if TOOL == "opencode" else claude_root(a)
-        src = config_source(a) if TOOL == "opencode" else "claude_config_dir / ~/.claude"
+        root = tool_root(a)
+        src = tool_source(a)
         entries = [(str(e), d) for e, d in config_entries(a)]
         cerr = None
     except SystemExit as e:
@@ -2330,7 +2557,7 @@ def info_text(i, a):
             n /= 1024
     p, e = i["project"], i["engine"]
     print(f"project    {p['root']} " + (f"(jail dir; hash {p['hash']})   toml: {p['toml']}" if p["jail_dir"] else
-          f"(plain directory, no openjail.toml above it; hash {p['hash']})") + ("   tool: Claude Code" if p["tool"] == "claude" else ""))
+          f"(plain directory, no openjail.toml above it; hash {p['hash']})") + (f"   tool: {TOOL_NAMES[p['tool']]}" if p["tool"] != "opencode" else ""))
     print(f"workspace  {p['workspace']} -> /workspace" + (f"   (starts in {p['workdir']})" if p["workdir"] != "/workspace" else ""))
     print(f"engine     {e['name']} {e['version'] or '(not usable: openjail doctor)'}"
           + (", rootless" if e["rootless"] else ", rootful" if e["rootless"] is False else "")
@@ -2338,7 +2565,7 @@ def info_text(i, a):
     st = i["state"]
     print(f"\nstate      {st['dir']}" + ("" if st["exists"] else "   (not created yet: first start)"))
     for d in st["dirs"]:
-        notes = ([d["used_by"]] if d["used_by"] != "both" else []) + ([] if d["exists"] else ["not created yet"]) \
+        notes = ([d["used_by"]] if d["used_by"] != "all" else []) + ([] if d["exists"] else ["not created yet"]) \
             + ([hs(d["size"]).lstrip(", ")] if d.get("size") is not None else [])
         print(f"  {d['name']:12} -> {d['container']:16}{', '.join(notes)}")
     if "log" in st:
@@ -2348,11 +2575,17 @@ def info_text(i, a):
     if m["config_error"]:
         print(f"config     {m['config_error']}")
     elif m["config_root"]:
-        names = ", ".join(Path(x["host"]).name + ("/" if Path(x["host"]).is_dir() else "") for x in m["config_entries"])
+        names = ", ".join(os.path.relpath(x["host"], m["config_root"]) + ("/" if Path(x["host"]).is_dir() else "")
+                          for x in m["config_entries"])
         print(f"config     {m['config_root']} ({m['config_source']}), read-only: {names or 'nothing'}")
+        if i["project"]["tool"] == "pi":
+            print("           settings.json: written into the Pi home at each start, from "
+                  + ("the folder's settings.json" if (Path(m["config_root"]) / "settings.json").is_file() else "nothing (none in the folder)")
+                  + " plus the image's Pi packages")
     else:
-        print(f"config     none ({m['config_source']}): " + ("Claude Code runs with the image's managed settings only"
-              if i["project"]["tool"] == "claude" else "opencode runs with its defaults"))
+        print(f"config     none ({m['config_source']}): " + {
+            "claude": "Claude Code runs with the image's managed settings only",
+            "pi": "Pi runs with its defaults (and the image's packages)"}.get(i["project"]["tool"], "opencode runs with its defaults"))
     for x in m["extra"]:
         print(f"mount      {x['host']} -> {x['container']} ({'rw' if x['rw'] else 'ro'})" + ("" if x["exists"] else "  MISSING: start fails"))
     print(f"identity   {m['identity'][0]}, {Path(m['identity'][1]).name} (ro)")
@@ -2389,9 +2622,13 @@ def info_text(i, a):
         print(f"image      base {b['name']}  {b['id']}, {b['created']}{hs(b['size'])}")
         print(f"             opencode {b['opencode'] or 'unknown'}, plugins: "
               + ("unknown (built before openjail recorded them)" if b["plugins"] is None else (" ".join(b["plugins"]) or "none"))
-              + f", Claude Code: {cl or 'no'}")
+              + f", Claude Code: {cl or 'no'}, Pi: {b['pi'] or 'no'}")
+        if b["pi"]:
+            print(f"             Pi packages: {' '.join(b['pi_packages']) or 'none'}")
         if i["project"]["tool"] == "claude" and not cl:
             print("             no Claude Code in this image: --claude needs `openjail build --claude`")
+        if i["project"]["tool"] == "pi" and not b["pi"]:
+            print("             no Pi in this image: --pi needs `openjail build --pi`")
     pj = im["project"]
     if pj and not pj["dockerfile"]:
         print("           no project image (no config/Dockerfile): uses the base image")
@@ -2528,7 +2765,11 @@ def image_summary(tags):
     elif labels.get("openjail.claude") == "1":
         cv = subprocess.run([engine(), "run", "--rm", "--pull", "never", tag, "claude", "--version"], capture_output=True, text=True)
         claude = f"; Claude Code {cv.stdout.split()[0] if cv.returncode == 0 and cv.stdout.strip() else 'unknown version'}"
-    return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}{claude}"
+    pi = ""
+    if labels.get("openjail.pi") == "1":
+        pi = (f"; Pi {labels.get('openjail.pi.version', '?')} (Node.js {labels.get('openjail.node.version', '?')}), "
+              f"Pi packages: {labels.get('openjail.pi.packages') or 'none'}")
+    return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}{claude}{pi}"
 
 
 def cmd_export(a):
@@ -3979,6 +4220,7 @@ def build_parser():
     p.add_argument("--image", default=f"{IMAGE}:latest")
     p.add_argument("--claude", action="store_true",
                    help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
+    p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     s = p.add_subparsers(dest="cmd", required=True)
 
@@ -3994,9 +4236,12 @@ def build_parser():
     bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")
     bp.add_argument("--claude-channel", default="stable", choices=["stable", "latest"])
     bp.add_argument("--claude-version", metavar="X.Y.Z", help="pin the claude-code package (default: newest in channel)")
+    bp.add_argument("--pi", dest="with_pi", action="store_true",
+                    help=f"also install Pi and the extensions in pi/package.json (with Node.js {NODE_PIN})")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
     add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
     add("claude", cmd_claude, "run Claude Code here (implies --claude); options after it go to claude")
+    add("pi", cmd_pi, "run Pi here (implies --pi); options after it go to pi")
     add("serve", cmd_serve, "start this project's container and opencode service")
     add("join", cmd_join, "opencode TUI attached to the running container's service").add_argument("name", nargs="?")
     add("run", cmd_run, "serve + join")
@@ -4132,7 +4377,7 @@ def main():
         except Exception:  # not installed, or too old for this Python: no completion, and no traceback in the shell
             sys.exit(1)
     argv, rest = sys.argv[1:], []
-    words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "exec")]
+    words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "pi", "exec")]
     if words:  # everything after it belongs to opencode (or the command), --help included
         i = words[0]
         argv, rest = argv[: i + 1], argv[i + 1:]
@@ -4140,10 +4385,16 @@ def main():
     a.rest = rest
     DRY = a.dry_run
     global TOOL
+    if (a.claude or a.cmd == "claude") and (a.pi or a.cmd == "pi"):
+        sys.exit("--claude and --pi: choose one")
     if a.claude or a.cmd == "claude":
         TOOL = "claude"
         if a.cmd in OPENCODE_ONLY:
             sys.exit(f"`{a.cmd}` is opencode-only (not available with --claude)")
+    if a.pi or a.cmd == "pi":
+        TOOL = "pi"
+        if a.cmd in OPENCODE_ONLY - {"export"}:  # an export is the image: Pi's runs offline
+            sys.exit(f"`{a.cmd}` is opencode-only (not available with --pi)")
     if a.needs_project:
         start = Path(a.project).expanduser() if a.project else Path.cwd()
         if not start.is_dir():

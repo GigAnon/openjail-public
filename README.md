@@ -54,6 +54,7 @@ to rebuild the image, which needs the network.
 ```
 ./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned); fetch opencode (x64 glibc), build openjail/opencode:<ver>
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
+#   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
@@ -67,6 +68,7 @@ openjail plugin add SPEC...   # install a plugin in the container, print the ope
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
 openjail chamber [stop|status|logs]   # OpenChamber web UI (and its phone apps' server) inside the jail, see OpenChamber
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
+openjail pi [ARGS...]          # Pi instead of opencode (same image, built with --pi), see Pi
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
 openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
@@ -174,8 +176,55 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
 - To try it next to the image in use, build under another tag: `openjail --image openjail/opencode:claude-test build
   --claude` tags only that image (without `--image`, `build` replaces `openjail/opencode:latest`). Run with the same
   `--image` in a separate jail dir (`openjail init ~/claude-test`), so no state is shared with your projects.
-- opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`.
+- opencode-only commands (`opencode`, `web`, `logs`, `plugin`, `reload-opencode`, `export`) refuse `--claude`
+  (`--pi` refuses them too, except `export`).
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
+
+## Pi (experimental)
+
+[Pi](https://pi.dev) is a minimal agent harness that relies on extensions. `openjail build --pi` adds Pi and the
+extensions listed in `pi/package.json` to the image, with versions fixed by `pi/package-lock.json`: subagents
+([`@gotgenes/pi-subagents`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-subagents)), permissions
+([`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system),
+which has subagent support built in) and `/context`
+([`pi-context-inspector`](https://www.npmjs.com/package/pi-context-inspector)). Node.js (pinned, its SHA-256 checked) comes
+from nodejs.org; `npm ci --ignore-scripts` runs in a build stage, so the image gets only `node` and the packages, no
+npm. Built-in MCP stays on; nothing is installed at run time.
+
+`openjail --pi run` (or `openjail pi [ARGS]`) starts a sleeping container and runs `pi` in it; `serve`, `join`,
+`exec`, `bash`, `stop`, `reload`, `info`, `doctor` work the same. Pi containers have their own name prefix and home
+(`<hash>/pi-home`); `/tmp` is shared. Unlike Claude Code, Pi works offline: the image goes into `export` bundles.
+
+- **Config:** `--config-dir`, `$OPENJAIL_PI_CONFIG_DIR`, `pi_config_dir` in the toml, else the jail's `pi/` folder,
+  else the host's `~/.pi/agent`. Mounted read-only into `~/.pi/agent`: `models.json`, `mcp.json`, `keybindings.json`,
+  `AGENTS.md` (and `.override`), `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `subagents.json`, `agents/`, `skills/`,
+  `prompts/`, `themes/`, and each entry of `extensions/` on its own. An extension's config folder (e.g.
+  `extensions/pi-permission-system/`) is mounted file by file, so the extension can still write its logs there.
+  Credentials (`auth.json`) and sessions stay in the Pi home. Examples: `examples/pi/`.
+- **`settings.json` is written by openjail** into the Pi home at each container start: your `pi/settings.json` (or
+  nothing) plus the image's packages in `packages`. That is required: Pi's subagents only load packages listed there,
+  not `pi -e` ones, so without it subagents would run without the permission checks. To filter or turn off a baked
+  package, list it yourself (`{"source": "/opt/openjail/pi/node_modules/<name>", "extensions": []}`); openjail then
+  leaves it alone. Settings changed inside Pi (`/settings`, `/model`) last until the container restarts: put the ones
+  you keep in `pi/settings.json`.
+- **Extensions in the home:** `~/.pi/agent/extensions` stays writable (see above), but Pi would load anything placed
+  there, so at each start openjail removes extensions that do not come from the config folder (an agent cannot plant
+  one that outlives the container).
+- **Permissions:** without a config of yours, the permission extension would ask before every tool call; openjail then
+  puts one in the home that allows everything (as opencode does), rewritten at each start. Restrict per agent with
+  `permission:` frontmatter in `agents/<name>.md` (deny `edit`/`write`, bash patterns), or globally with your own
+  `pi/extensions/pi-permission-system/config.json` (mounted read-only). Bash patterns are a guardrail for well-meaning
+  models (a reviewer that "just fixes" something), not a security boundary: the container is.
+- **Subagents** run in the foreground unless a call or an agent file asks otherwise (`run_in_background`); `locked:
+  [run_in_background]` in an agent file holds its value against callers. Concurrency is the extension's (default 4,
+  `maxConcurrent` in `pi/subagents.json`); how many requests actually run at once is the LLM server's slot count.
+- **Network:** the image sets `PI_OFFLINE=1` (no automatic network activity such as model catalog refreshes),
+  `PI_SKIP_VERSION_CHECK=1` and `PI_TELEMETRY=0`; `PI_OFFLINE = "0"` in `[env]` turns the first back on. Rebuild the
+  image to update Pi. `openjail doctor --pi` probes each `baseUrl` in `models.json` from the container and the host.
+- Size: Pi, its packages and Node.js add about 430 MB (uncompressed) to the image.
+- Test: `tests/pi/run.sh` runs Pi in a throwaway jail against a scripted model (`tests/pi/fake_openai.py`): reviewer
+  agent denied `sed -i`, `bash -c`, and `edit`; parent allowed; your read-only permission config; planted extension
+  removed; settings rewritten.
 
 ## Where things are: `openjail info`
 
@@ -311,6 +360,7 @@ myproject/               # found by walking up from the current directory (or -C
 │   ├── openjail.toml
 │   └── Dockerfile       # optional; build context is config/
 ├── opencode/            # optional: this project's opencode config root (opencode.jsonc, agents/, skills/...)
+├── pi/                  # optional: this project's Pi config (models.json, settings.json, agents/...), see Pi
 └── workspace/           # mounted at /workspace (a plain directory)
 ```
 

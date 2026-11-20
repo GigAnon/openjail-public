@@ -1,0 +1,5 @@
+{
+  "defaultProvider": "openjail-llm",
+  "defaultModel": "qwen38",
+  "compaction": { "reserveTokens": 92000, "keepRecentTokens": 20000 }
+}
