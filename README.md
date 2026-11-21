@@ -185,12 +185,13 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
 
 [Pi](https://pi.dev) is a minimal agent harness that relies on extensions. `openjail build --pi` adds Pi and the
 extensions listed in `pi/package.json` to the image, with versions fixed by `pi/package-lock.json`: subagents
-([`@gotgenes/pi-subagents`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-subagents)), permissions
-([`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system),
-which has subagent support built in) and `/context`
-([`pi-context-inspector`](https://www.npmjs.com/package/pi-context-inspector)). Node.js (pinned, its SHA-256 checked) comes
-from nodejs.org; `npm ci --ignore-scripts` runs in a build stage, so the image gets only `node` and the packages, no
-npm. Built-in MCP stays on; nothing is installed at run time.
+([`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents), with nesting), permissions
+([`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system))
+and `/context` ([`pi-context-inspector`](https://www.npmjs.com/package/pi-context-inspector)). Node.js (pinned, its
+SHA-256 checked) comes from nodejs.org; `npm ci --ignore-scripts` runs in a build stage, so the image gets only `node`
+and the packages, no npm. `pi/patches/<scope>+<name>+<version>.patch` are openjail's changes to installed packages,
+applied in that stage (the build fails if the version no longer matches). Built-in MCP stays on; nothing is installed
+at run time.
 
 `openjail --pi run` (or `openjail pi [ARGS]`) starts a sleeping container and runs `pi` in it; `serve`, `join`,
 `exec`, `bash`, `stop`, `reload`, `info`, `doctor` work the same. Pi containers have their own name prefix and home
@@ -222,9 +223,16 @@ npm. Built-in MCP stays on; nothing is installed at run time.
   `permission:` frontmatter in `agents/<name>.md` (deny `edit`/`write`, bash patterns), or globally with your own
   `pi/extensions/pi-permission-system/config.json` (mounted read-only). Bash patterns are a guardrail for well-meaning
   models (a reviewer that "just fixes" something), not a security boundary: the container is.
-- **Subagents** run in the foreground unless a call or an agent file asks otherwise (`run_in_background`); `locked:
-  [run_in_background]` in an agent file holds its value against callers. Concurrency is the extension's (default 4,
-  `maxConcurrent` in `pi/subagents.json`); how many requests actually run at once is the LLM server's slot count.
+- **Subagents** (`Agent` tool, Claude Code style). Without a `pi/subagents.json`, openjail writes one into the Pi
+  home at each start: `backgroundByDefault: false` (a call that does not say runs in the foreground; the extension's
+  own default is background) and `workflowToolExposure: "skill"` (the workflow tool's ~4k-token script reference stays
+  in its skill until read). Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
+  requests actually run at once is the LLM server's slot count. Nesting: an agent file with `allowed_subagents:
+  reviewer, implementer` (or `all`) gets its own `Agent` tool for those types.
+- **Subagents and permissions:** openjail's patch to `@tintinweb/pi-subagents` makes it announce its child sessions
+  the way pi-permission-system expects (its subagent adapter convention), with the top-level session as the parent of
+  nested ones. So `permission:` frontmatter applies at any depth, and an `ask` in a subagent, nested or not, is
+  prompted in your session ("Permission Required (Subagent)") instead of being denied for lack of a UI.
 - **Network:** the image sets `PI_OFFLINE=1` (no automatic network activity such as model catalog refreshes),
   `PI_SKIP_VERSION_CHECK=1` and `PI_TELEMETRY=0`; `PI_OFFLINE = "0"` in `[env]` turns the first back on. Rebuild the
   image to update Pi. `openjail doctor --pi` probes each `baseUrl` in `models.json` from the container and the host.

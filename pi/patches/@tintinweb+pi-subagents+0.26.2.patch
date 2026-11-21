@@ -1,0 +1,65 @@
+openjail patch for @tintinweb/pi-subagents 0.26.2 (applied in the Pi build stage, `patch -p1` in the package folder;
+the build fails if the installed version differs, so a version bump means re-checking this).
+
+Implements the subagent adapter convention of @gotgenes/pi-permission-system (its docs/subagent-integration.md):
+- subagents:child:session-created { sessionId, parentSessionId } synchronously before bindExtensions(), so the
+  permission extension's instance in the child knows it is a child: `ask` rules are forwarded to a UI instead of
+  being denied for lack of one;
+- subagents:child:bound after bindExtensions() resolves (the unguarded-child alarm);
+- subagents:child:disposed when the child session is disposed.
+For nested children (allowed_subagents), parentSessionId is the top-level session, not the delegating subagent: asks
+must go to a session that serves them (has a UI), and a subagent has none. Without this patch, nested and direct
+subagents still get `permission:` deny rules, but every `ask` becomes a denial.
+
+--- a/src/agent-runner.ts
++++ b/src/agent-runner.ts
+@@ -804,6 +804,9 @@
+   return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
+ }
+ 
++/** Child session id -> the top-level session its permission asks go to (openjail patch, see runAgent). */
++const childRoots = new Map<string, string>();
++
+ export async function runAgent(
+   ctx: ExtensionContext,
+   type: SubagentType,
+@@ -1320,6 +1323,31 @@
+     options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
+   );
+ 
++  // Subagent adapter convention (@gotgenes/pi-permission-system, docs/subagent-integration.md): announce the child
++  // synchronously before binding, so the permission extension's instance in the child knows it is one (per-agent
++  // `permission:` frontmatter, `ask` forwarded to the parent's UI instead of denied); `bound` once its extensions are
++  // up; `disposed` when the session goes. Fire-and-forget broadcasts. (openjail patch)
++  // Asks are forwarded to the session announced as parent, which must serve them (have a UI): for a nested child that
++  // is the top-level session, not the delegating subagent.
++  const childSessionId = session.sessionId;
++  const directParent = (ctx.sessionManager as { getSessionId?: () => string } | undefined)?.getSessionId?.();
++  const parentSessionId = directParent === undefined ? undefined : (childRoots.get(directParent) ?? directParent);
++  if (parentSessionId !== undefined) childRoots.set(childSessionId, parentSessionId);
++  const announce = (channel: string, data: Record<string, unknown>) => {
++    try { options.pi.events.emit(channel, data); } catch { /* a broadcast never breaks a run */ }
++  };
++  announce("subagents:child:session-created", { sessionId: childSessionId, ...(parentSessionId ? { parentSessionId } : {}) });
++  const disposeSession = session.dispose.bind(session);
++  let announcedDisposed = false;
++  session.dispose = () => {
++    if (!announcedDisposed) {
++      announcedDisposed = true;
++      childRoots.delete(childSessionId);
++      announce("subagents:child:disposed", { sessionId: childSessionId });
++    }
++    return disposeSession();
++  };
++
+   // Bind extensions so that session_start fires and extensions can initialize
+   // (e.g. loading credentials, setting up state). Tool gating already happened
+   // at session construction via the `tools:` allowlist above — no separate
+@@ -1332,6 +1360,7 @@
+       });
+     },
+   });
++  announce("subagents:child:bound", { sessionId: childSessionId, ...(parentSessionId ? { parentSessionId } : {}) });
+ 
+   // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
+   // the ACTIVE set still needs managing: pi activates only its four default

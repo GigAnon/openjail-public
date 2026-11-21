@@ -315,6 +315,8 @@ def pi_context(d, extra=()):
     d.mkdir()
     for f in ("package.json", "package-lock.json"):
         shutil.copy(HERE / "pi" / f, d / f)
+    if (HERE / "pi" / "patches").is_dir():  # openjail's changes to installed packages, applied in the stage
+        shutil.copytree(HERE / "pi" / "patches", d / "patches")
     (d / "extra-packages").write_text("".join(f"{n}@{v}\n" for n, v in extra))
     print(f"Node.js {NODE_PIN}")
     data = fetch(NODE_URL.format(v=NODE_PIN))
@@ -953,6 +955,10 @@ PI_UNINSTALLABLE_FIX = ("bake it: `openjail build --pi --pi-package NAME@X.Y.Z`,
 
 
 PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
+# @tintinweb/pi-subagents' defaults when the pi config folder has no subagents.json: an Agent call that does not say
+# runs in the foreground (its default is background, Claude Code style), and the workflow tool's ~4k-token script
+# reference stays in its skill until the model reads it (local models pay for every tool-spec token).
+PI_SUBAGENTS_DEFAULT = {"backgroundByDefault": False, "workflowToolExposure": "skill"}
 
 
 def pi_settings(a, agent):
@@ -982,6 +988,11 @@ def pi_settings(a, agent):
     if out.is_symlink() or out.is_dir():
         sys.exit(f"{out}: expected a plain file")
     out.write_text(json.dumps(settings, indent=2) + "\n")
+    subs = agent / "subagents.json"
+    if "@tintinweb/pi-subagents" in baked and not (root and (root / "subagents.json").is_file()):
+        if subs.is_symlink() or subs.is_dir():
+            sys.exit(f"{subs}: expected a plain file")
+        subs.write_text(json.dumps(PI_SUBAGENTS_DEFAULT, indent=2) + "\n")  # rewritten each start
     perm = agent / "extensions" / "pi-permission-system" / "config.json"
     mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
     if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json
