@@ -73,6 +73,7 @@ cat > "$J/pi/agents/lead.md" <<'EOF'
 ---
 description: Leads a review by delegating to reviewers
 allowed_subagents: reviewer
+tools: read, grep, find, ls
 ---
 LEAD-MARKER You delegate reviews.
 EOF
@@ -111,6 +112,8 @@ offered reviewer bash && pass "bash offered to the reviewer (gated by permission
 [ -f "$J/workspace/b.txt" ] && pass "parent allowed by the default permission config" || fail "parent's bash blocked"
 offered parent Agent && pass "Agent tool offered to the parent" || fail "no Agent tool"
 offered lead Agent && pass "nested Agent tool offered to the lead (allowed_subagents)" || fail "no nested Agent tool for the lead"
+offered lead bash || offered lead edit || offered lead write && fail "lead offered bash/edit/write despite tools:" \
+    || pass "lead read-only (tools:) yet keeps Agent"
 offered reviewer Agent && fail "Agent tool offered to the reviewer" || pass "no Agent tool for the reviewer"
 grep -q '"last": "Agent completed.*LEAD: reviewer found a typo' "$T/rec.jsonl" \
     && pass "subagents ran in the foreground (result inline)" || fail "lead's result not returned inline"
