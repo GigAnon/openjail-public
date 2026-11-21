@@ -15,21 +15,24 @@ with @gotgenes/pi-permission-system. Found by driving OpenChamber 2.7.0 against 
   provide reason) becomes a native permission card (action shell for bash, the rule as "always"), on the running tool
   call; replies map to its labels. permission.asked / permission.replied event names (opencode 2.2), source.id.
 - Permission reply body { decision } (opencode 2.2) besides { reply }.
+- "Permission Required (Subagent)" (an ask forwarded from a subagent, nested or not) is a permission card too.
+- Pi subagent tools `Agent` (@tintinweb/pi-subagents) and `subagent` (@gotgenes/pi-subagents) shown as task cards.
 - navigate_tree (oh-my-pi only) answered "Unknown command" by pi 1.5: reviving a session at its current leaf works,
   revert and branch switching say they are unavailable.
 
 diff --git a/src/approvals.ts b/src/approvals.ts
-index 25ea156..543be99 100644
+index 25ea156..7ed7fff 100644
 --- a/src/approvals.ts
 +++ b/src/approvals.ts
-@@ -72,6 +72,35 @@ export function parsePermissionTitle(title: string): { permission: string; patte
+@@ -72,6 +72,36 @@ export function parsePermissionTitle(title: string): { permission: string; patte
    return { permission, patterns };
  }
  
 +/** @gotgenes/pi-permission-system's select: "Permission Required" then "key : value" lines (tool, rule, command,
 + * path...), options Yes / "Yes, allow ... for this session" / No / "No, provide reason". */
 +export function isPiPermissionSystemTitle(title: string): boolean {
-+  return /^Permission Required\s*$/m.test(title.split(/\r?\n/)[0] ?? "");
++  // "Permission Required (Subagent)": an ask forwarded from a subagent, nested or not
++  return /^Permission Required(\s*\(Subagent\))?\s*$/.test(title.split(/\r?\n/)[0] ?? "");
 +}
 +
 +export function parsePiPermissionSystemTitle(title: string): { permission: string; patterns: string[]; always: string[] } {
@@ -58,7 +61,7 @@ index 25ea156..543be99 100644
  export function toV2Permission(card: PermissionRequest): PermissionV2Request {
    return {
      id: card.id, sessionID: card.sessionID, action: card.permission,
-@@ -85,6 +114,8 @@ export class ApprovalBridge {
+@@ -85,6 +115,8 @@ export class ApprovalBridge {
    private pending = new Map<string, Pending>();
    private questionCalls = new Map<string, Map<string, QuestionInfo[]>>();
    private followups = new Map<string, Map<string, { value: string; kind: "permission" | "question" }>>();
@@ -67,7 +70,7 @@ index 25ea156..543be99 100644
    private emit: (directory: string, event: ApprovalEvent) => void;
  
    constructor(
-@@ -145,6 +176,11 @@ export class ApprovalBridge {
+@@ -145,6 +177,11 @@ export class ApprovalBridge {
  
    observe(context: Context, ev: Record<string, unknown>): void {
      const callID = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
@@ -79,7 +82,7 @@ index 25ea156..543be99 100644
      switch (ev.type) {
        case "tool_execution_start": {
          if (ev.toolName !== "ask_user_question" || callID === undefined) return;
-@@ -211,7 +247,18 @@ export class ApprovalBridge {
+@@ -211,7 +248,18 @@ export class ApprovalBridge {
      }
  
      let pending: Pending;
@@ -99,7 +102,7 @@ index 25ea156..543be99 100644
        const parsed = parsePermissionTitle(request.title);
        const card: PermissionRequest = {
          id: request.id, sessionID: context.sessionID, ...parsed,
-@@ -253,8 +300,7 @@ export class ApprovalBridge {
+@@ -253,8 +301,7 @@ export class ApprovalBridge {
      if (!p || p.kind !== "permission" || (sessionID !== undefined && p.context.sessionID !== sessionID)) return false;
      if (reply !== "once" && reply !== "always" && reply !== "reject") throw new ApprovalInputError("invalid permission reply");
      if (message !== undefined && typeof message !== "string") throw new ApprovalInputError("message must be a string");
@@ -313,6 +316,21 @@ index f532ecf..a30a866 100644
          // agent_end closes one run, not the session: OmO may still retry or
          // start a deferred continuation. Only agent_idle settles that work.
          this.setStatus(s, { type: "idle" });
+diff --git a/src/tool-map.ts b/src/tool-map.ts
+index 7bf67b0..3f7d46b 100644
+--- a/src/tool-map.ts
++++ b/src/tool-map.ts
+@@ -73,6 +73,10 @@ export const toolMappers: Record<string, ToolMapper> = {
+     return { tool: "task", input, title: typeof input.description === "string" ? input.description : "task" };
+   },
+ };
++// pi subagent extensions: @tintinweb/pi-subagents' `Agent` (Claude Code style) and @gotgenes/pi-subagents' `subagent`
++// take the same description / prompt / subagent_type arguments: OpenChamber's task card
++toolMappers.Agent = (args, result) => toolMappers.task!(args, result);
++toolMappers.subagent = (args, result) => toolMappers.task!(args, result);
+ 
+ /** Text blocks only; images and structured details are not tool output text. */
+ export function resultText(content: unknown): string {
 diff --git a/src/v2.ts b/src/v2.ts
 index fa6f37d..5f91b69 100644
 --- a/src/v2.ts
@@ -403,7 +421,7 @@ index 53a0573..455a3d6 100644
      rmSync(state, { recursive: true, force: true });
    }
 diff --git a/test/approval-lifecycle.test.ts b/test/approval-lifecycle.test.ts
-index 501ff86..41da168 100644
+index 501ff86..c59bb00 100644
 --- a/test/approval-lifecycle.test.ts
 +++ b/test/approval-lifecycle.test.ts
 @@ -3,7 +3,7 @@ import test from "node:test";
@@ -415,7 +433,7 @@ index 501ff86..41da168 100644
  import { PiRpcClient } from "../src/pi-rpc.js";
  import { AdapterServer } from "../src/server.js";
  import { V2EventTranslator } from "../src/v2.js";
-@@ -174,10 +174,28 @@ test("v2 SSE permission uses native action resources source and event type", ()
+@@ -174,10 +174,30 @@ test("v2 SSE permission uses native action resources source and event type", ()
    const event = h.events[0];
    assert.ok(event);
    const frame = new V2EventTranslator().translate("/tmp", event)[0];
@@ -433,6 +451,8 @@ index 501ff86..41da168 100644
 +  const piOptions = ["Yes", "Yes, allow bash \"git push *\" for this session", "No", "No, provide reason"];
 +  const title = "Permission Required\ntool    : bash\nrule    : git push *\ncommand : git push origin main";
 +  assert.equal(isPiPermissionSystemTitle(title), true);
++  assert.equal(isPiPermissionSystemTitle("Permission Required (Subagent)\nsubagent : reviewer · session x\ntool     : bash"), true);
++  assert.equal(isPiPermissionSystemTitle("Permission required: bash"), false);
 +  assert.deepEqual(parsePiPermissionSystemTitle(title), { permission: "shell", patterns: ["git push origin main"], always: ["git push *"] });
 +  assert.equal(permissionLabel(piOptions, "once"), "Yes");
 +  assert.equal(permissionLabel(piOptions, "always"), piOptions[1]);

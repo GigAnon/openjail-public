@@ -1,7 +1,8 @@
 # Optional Pi (`openjail build --pi`). openjail puts a checksum-verified Node.js and pi/package*.json in the build
 # context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, then
-# `--pi-package` ones (extra-packages, exact versions; the image keeps the resulting package-lock.json), and builds
-# openchamber-pi-connector (connector/, a pinned commit plus openjail's patches; no runtime dependencies:
+# `--pi-package` ones (extra-packages, exact versions; the image keeps the resulting package-lock.json), applies
+# openjail's patches to installed packages (pi/patches/<scope>+<name>+<version>.patch, refused on another version),
+# and builds openchamber-pi-connector (connector/, a pinned commit plus openjail's patches; no runtime dependencies:
 # only its dist/ is kept). Only node (no npm) and the packages reach the image, under /opt/openjail/pi.
 FROM debian:13-slim AS pi
 COPY pi/ /ctx/
@@ -16,12 +17,19 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
         const conv = ["extensions", "skills", "prompts", "themes"].some(x => fs.existsSync(d + "/" + x)); \
         if (!j.pi && !conv) { console.error(process.argv[1] + ": not a Pi package (no \"pi\" manifest, no extensions/ skills/ prompts/ themes/)"); process.exit(1); }' "$p"; done; \
     fi; \
+    if ls /ctx/patches/*.patch /ctx/connector/.openjail-patches/*.patch >/dev/null 2>&1; then \
+      apt-get update; apt-get install -y --no-install-recommends patch; \
+    fi; \
+    for f in /ctx/patches/*.patch; do \
+      [ -f "$f" ] || continue; \
+      b=$(basename "$f" .patch); v=${b##*+}; n=$(echo "${b%+*}" | tr + /); \
+      got=$(/node/bin/node -p "require('./node_modules/$n/package.json').version"); \
+      [ "$got" = "$v" ] || { echo "$b: installed $n is $got, the patch is for $v (pi/patches)"; exit 1; }; \
+      (cd "node_modules/$n" && patch -p1 --forward < "$f"); \
+    done; \
     if [ -d /ctx/connector ]; then \
       cd /ctx/connector; \
-      if [ -d .openjail-patches ]; then \
-        apt-get update; apt-get install -y --no-install-recommends patch; \
-        for f in .openjail-patches/*.patch; do patch -p1 --forward < "$f"; done; \
-      fi; \
+      for f in .openjail-patches/*.patch; do [ -f "$f" ] || continue; patch -p1 --forward < "$f"; done; \
       PATH=/node/bin:$PATH npm ci --ignore-scripts --no-audit --no-fund; PATH=/node/bin:$PATH npm run build; \
       mkdir /opt/openjail/pi/openchamber-pi; cp -r dist package.json LICENSE README.md /opt/openjail/pi/openchamber-pi/; \
       cd /opt/openjail/pi; \

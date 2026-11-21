@@ -15,5 +15,9 @@ writes Pi's settings at each start (adding the image's packages). See the Pi sec
 - `agents/reviewer.md`: read-only reviewer. `tools:` hides `edit`/`write`; `permission:` limits bash to read-only
   commands (a guardrail against "fixing a small mistake", not a security boundary).
 - `agents/implementer.md`: full tools, cannot push.
+- `agents/lead.md`: delegates to the implementer and the reviewer (`allowed_subagents`: nested subagents, depth 2 by
+  default). Their `permission:` rules still apply under it, and an `ask` reaches your session's UI.
+- No `subagents.json` here: openjail then uses foreground subagents by default and keeps the workflow tool's script
+  reference in its skill; add one to change that (`/agents` → Settings shows the keys).
 
 Not tested against a real model yet: the scripted tests (`tests/pi/run.sh`) cover loading and permissions only.

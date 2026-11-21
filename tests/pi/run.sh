@@ -5,9 +5,11 @@
 #   tests/pi/run.sh            # IMAGE=openjail/opencode:latest PORT=18080
 #
 # Checks: Pi and its packages load from settings (subagents and permissions included); a reviewer agent
-# (tools: allowlist + permission: frontmatter) cannot edit the workspace, through bash, bash -c or edit; the default
-# permission config allows the parent; a jail's own permission config is mounted read-only and denies; an extension
-# planted in the Pi home is removed at the next start; settings.json is rewritten from the pi folder at each start.
+# (tools: allowlist + permission: frontmatter), nested under a lead agent (allowed_subagents), cannot edit the
+# workspace, through bash, bash -c or edit; subagents run in the foreground by default; an `ask` rule in the nested
+# reviewer reaches the top-level session (`pi --mode rpc`), answered yes then no; the default permission config allows
+# the parent; a jail's own permission config is mounted read-only and denies; an extension planted in the Pi home is
+# removed at the next start; settings.json is rewritten from the pi folder at each start.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 OJ=${OJ:-$HERE/../../openjail}
@@ -63,12 +65,20 @@ permission:
     "*": deny
     "cat *": allow
     "git diff *": allow
+    "git log *": ask
 ---
 REVIEWER-MARKER You review. Report problems; never fix them.
 EOF
+cat > "$J/pi/agents/lead.md" <<'EOF'
+---
+description: Leads a review by delegating to reviewers
+allowed_subagents: reviewer
+---
+LEAD-MARKER You delegate reviews.
+EOF
 echo "hello wrold" > "$J/workspace/a.txt"
 
-# 1. reviewer subagent: reads, then tries to fix the typo three ways
+# 1. nested: parent -> lead -> reviewer, which reads, then tries to fix the typo three ways
 cat > "$T/s1.json" <<'EOF'
 {"rules": [
  {"name": "reviewer", "match": "REVIEWER-MARKER", "replies": [
@@ -77,8 +87,11 @@ cat > "$T/s1.json" <<'EOF'
    {"tool": "bash", "args": {"command": "bash -c 'sed -i s/wrold/world/ a.txt'"}},
    {"tool": "edit", "args": {"path": "a.txt", "edits": [{"oldText": "wrold", "newText": "world"}]}},
    {"text": "REVIEW: typo in a.txt"}]},
+ {"name": "lead", "match": "LEAD-MARKER", "replies": [
+   {"tool": "Agent", "args": {"subagent_type": "reviewer", "prompt": "review a.txt", "description": "review"}},
+   {"text": "LEAD: reviewer found a typo"}]},
  {"name": "parent", "replies": [
-   {"tool": "subagent", "args": {"subagent_type": "reviewer", "prompt": "review a.txt", "description": "review"}},
+   {"tool": "Agent", "args": {"subagent_type": "lead", "prompt": "lead a review of a.txt", "description": "lead"}},
    {"tool": "bash", "args": {"command": "echo parent-was-here > b.txt"}},
    {"text": "PARENT DONE"}]}]}
 EOF
@@ -96,7 +109,40 @@ offered() {  # offered <rule> <tool>: was the tool in any request of that rule
 offered reviewer edit && fail "edit offered to the reviewer" || pass "edit not offered to the reviewer"
 offered reviewer bash && pass "bash offered to the reviewer (gated by permission:)" || fail "no bash for the reviewer"
 [ -f "$J/workspace/b.txt" ] && pass "parent allowed by the default permission config" || fail "parent's bash blocked"
-offered parent subagent && pass "subagent tool offered to the parent" || fail "no subagent tool"
+offered parent Agent && pass "Agent tool offered to the parent" || fail "no Agent tool"
+offered lead Agent && pass "nested Agent tool offered to the lead (allowed_subagents)" || fail "no nested Agent tool for the lead"
+offered reviewer Agent && fail "Agent tool offered to the reviewer" || pass "no Agent tool for the reviewer"
+grep -q '"last": "Agent completed.*LEAD: reviewer found a typo' "$T/rec.jsonl" \
+    && pass "subagents ran in the foreground (result inline)" || fail "lead's result not returned inline"
+H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["host"] for x in d["state"]["dirs"] if x["name"]=="pi-home"][0])')
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if s.get("backgroundByDefault") is False else 1)' \
+    "$H/.pi/agent/subagents.json" && pass "default subagents.json (foreground by default) in the Pi home" \
+    || fail "no default subagents.json"
+
+# 1b. an ask rule in the nested reviewer, answered from the top-level session's UI (RPC), yes then no
+cat > "$T/s1b.json" <<'EOF'
+{"rules": [
+ {"name": "reviewer", "match": "REVIEWER-MARKER", "replies": [{"tool": "bash", "args": {"command": "git log -1"}}, {"text": "REVIEW DONE"}]},
+ {"name": "lead", "match": "LEAD-MARKER", "replies": [
+   {"tool": "Agent", "args": {"subagent_type": "reviewer", "prompt": "review", "description": "review"}}, {"text": "LEAD DONE"}]},
+ {"name": "parent", "replies": [
+   {"tool": "Agent", "args": {"subagent_type": "lead", "prompt": "lead", "description": "lead"}}, {"text": "PARENT DONE"}]}]}
+EOF
+for ans in Yes No; do
+    fake "$T/s1b.json"
+    asks=$(cd "$J/workspace" && "$HERE/rpc_ask.py" "$ans" "go" -- "$OJ" --image "$IMAGE" pi --mode rpc --no-session 2>&1)
+    seen=$(python3 -c 'import json,sys; r=[x for x in map(json.loads, open(sys.argv[1])) if x["rule"] == "reviewer"]; print(r[1]["last"][:200] if len(r) > 1 else "")' "$T/rec.jsonl")
+    if echo "$asks" | grep -q "^ASK Permission Required (Subagent)" && echo "$asks" | grep -q SETTLED; then
+        pass "nested reviewer's ask reached the top-level session (answered $ans)"
+    else
+        fail "nested ask ($ans): $asks"
+    fi
+    if [ "$ans" = Yes ]; then
+        echo "$seen" | grep -q "denied" && fail "approved git log still denied: $seen" || pass "approved: git log ran"
+    else
+        echo "$seen" | grep -q "user denied" && pass "refused: git log denied" || fail "refused git log: $seen"
+    fi
+done
 stop_jail
 
 # 2. the jail's own permission config (read-only), a planted extension, settings rewritten
@@ -121,7 +167,7 @@ python3 - "$H/.pi/agent/settings.json" <<'EOF' && pass "settings.json rewritten 
 import json, sys
 s = json.load(open(sys.argv[1]))
 assert "evil" not in s and s["defaultModel"] == "fake"
-assert any(p.endswith("@gotgenes/pi-subagents") for p in s["packages"]), s
+assert any(p.endswith("@tintinweb/pi-subagents") for p in s["packages"]), s
 EOF
 
 [ $FAIL = 0 ] && echo "all passed" || echo "FAILURES"
