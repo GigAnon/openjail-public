@@ -53,6 +53,13 @@ PI_PREFIX = "/opt/openjail/pi/node_modules"  # baked packages, in the image (lab
 NODE_PIN = "24.22.3"
 NODE_SHA256 = "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
 NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
+# openchamber-pi-connector (`openjail --pi chamber`): answers OpenChamber as an opencode server would, and runs Pi
+# sessions underneath (`pi --mode rpc`). Not on npm: a pinned commit, checked by the hash of its files (pi_tree_hash:
+# independent of how the tarball was compressed). OPENJAIL_PI_CONNECTOR_TARBALL: a local copy of that tarball.
+PI_CONNECTOR_REPO = "eliottness/openchamber-pi-connector"
+PI_CONNECTOR_COMMIT = "892a2b26f21c1d66cf0f42a5e38e85d0337f9b3e"
+PI_CONNECTOR_TREE = "d0cb0e7655193c4ae9ceae34e9849ff474f3af60f526489692a4ce9c14780c83"
+PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export"}
 
 
@@ -309,6 +316,41 @@ def pi_extra(specs):
     return out
 
 
+def pi_tree_hash(root):
+    """SHA-256 over a tree's files: relative path, executable bit and contents, in path order."""
+    h = hashlib.sha256()
+    for f in sorted(p for p in Path(root).rglob("*") if p.is_file() and not p.is_symlink()):
+        h.update(f"{f.relative_to(root).as_posix()}\0{int(os.access(f, os.X_OK))}\0{f.stat().st_size}\0".encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def pi_connector(d):
+    """The connector's source at the pinned commit, unpacked into d and checked."""
+    src = os.environ.get("OPENJAIL_PI_CONNECTOR_TARBALL")
+    data = Path(src).expanduser().read_bytes() if src else fetch(PI_CONNECTOR_URL.format(repo=PI_CONNECTOR_REPO, commit=PI_CONNECTOR_COMMIT))
+    with tempfile.TemporaryDirectory() as t:
+        with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+            for m in tf.getmembers():
+                if m.issym() or m.islnk() or m.name.startswith("/") or ".." in Path(m.name).parts:
+                    sys.exit(f"connector tarball: unexpected entry {m.name}")
+            tf.extractall(t)
+        tops = list(Path(t).iterdir())
+        if len(tops) != 1 or not tops[0].is_dir():
+            sys.exit("connector tarball: expected one top folder")
+        got = pi_tree_hash(tops[0])
+        if got != PI_CONNECTOR_TREE:
+            sys.exit(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]}: files hash {got}, expected "
+                     f"{PI_CONNECTOR_TREE} (PI_CONNECTOR_TREE in openjail)")
+        shutil.copytree(tops[0], d)
+    patches = sorted((HERE / "pi" / "connector-patches").glob("*.patch"))
+    if patches:  # openjail's changes (OpenChamber 2.7 / opencode 2.2), applied in the build stage
+        (d / ".openjail-patches").mkdir()
+        for f in patches:
+            shutil.copy(f, d / ".openjail-patches" / f.name)
+        print(f"  + {len(patches)} openjail patch(es): {', '.join(f.name for f in patches)}")
+
+
 def pi_context(d, extra=()):
     """Build context for the pi stage: the pinned Node.js (checksum-verified), pi/package*.json, and the extra packages
     (--pi-package), installed after `npm ci` in the stage. Image labels."""
@@ -322,11 +364,14 @@ def pi_context(d, extra=()):
     if got != NODE_SHA256:
         sys.exit(f"Node.js {NODE_PIN}: SHA-256 {got}, expected {NODE_SHA256} (NODE_SHA256 in openjail)")
     (d / "node.tar.gz").write_bytes(data)
+    print(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]} ({PI_CONNECTOR_REPO})")
+    pi_connector(d / "connector")
     v, pkgs = pi_baked()
     pkgs = sorted({*pkgs, *(n for n, _ in extra)})
     print(f"Pi {v}; packages: {', '.join(pkgs)}" + (f" (added: {', '.join(f'{n}@{x}' for n, x in extra)})" if extra else ""))
     return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
-            "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra)]
+            "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra),
+            f"openjail.pi.connector={PI_CONNECTOR_REPO}@{PI_CONNECTOR_COMMIT}"]
 
 
 def cmd_build(a):
@@ -1118,6 +1163,8 @@ def start_server(a):
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
     if TOOL != "opencode":  # no background service: each `join`/`run`/`claude`/`pi` execs a new session
+        if TOOL == "pi" and PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
+            chamber_start(name, chamber_cfg())
         print(name)
         return name
     docker("exec", name, "sh", "-c", SEED + "true")
@@ -1260,6 +1307,10 @@ OC_PORT = 3000  # inside the container
 OC_CLI = f"{OC_DIR}/resources/app.asar/node_modules/@openchamber/web/bin/cli.js"
 OC_LOG = f"{HOME}/.local/state/openchamber.log"
 OC_PGREP = f"'[/]{OC_CLI[1:]} serve'"  # [/]: the pattern does not match the pgrep/pkill command line itself
+OC_PI = "/opt/openjail/pi/openchamber-pi/dist/cli.js"  # the connector, in a --pi image
+OC_PI_PORT = 4096  # where it answers as the opencode service, on the container's loopback
+OC_PI_LOG = f"{HOME}/.local/state/openchamber-pi.log"
+OC_PI_PGREP = f"'[/]{OC_PI[1:]} serve'"
 OC_SINK = "http://127.0.0.1:9"  # closed port: update checks fail at once, without leaving the container
 
 
@@ -1371,7 +1422,7 @@ def port_args():
 def chamber_run_args():
     """The mount and the published port, for a new container."""
     oc = chamber_cfg()
-    if not oc or TOOL != "opencode":
+    if not oc or TOOL == "claude":
         return []
     port_check(oc["bind"], oc["port"], "OpenChamber port", "set openchamber_port (or openchamber_bind)")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
@@ -1425,8 +1476,8 @@ def chamber_url(oc):
 
 def cmd_chamber(a):
     """OpenChamber for this project's jail: start (default), stop, status, logs."""
-    if TOOL != "opencode":
-        sys.exit(f"OpenChamber drives opencode, not {TOOL_NAMES[TOOL]}")
+    if TOOL == "claude":
+        sys.exit("OpenChamber drives opencode (or Pi, through the connector), not Claude Code")
     oc = chamber_cfg()
     if not oc:
         sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
@@ -1434,10 +1485,12 @@ def cmd_chamber(a):
     if a.action in ("stop", "status", "logs"):
         name = pick(None)
         if a.action == "stop":
+            if TOOL == "pi":  # the connector too: its Pi sessions end with it
+                chamber_sh(name, f"pkill -f {OC_PI_PGREP}")
             return chamber_sh(name, f"pkill -f {OC_PGREP} && echo stopped || echo 'not running'")
         if a.action == "logs":
             return docker("exec", *(["-t"] if a.follow and sys.stdout.isatty() else []), name, "tail", "-n",
-                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG)
+                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG, *([OC_PI_LOG] if TOOL == "pi" else []))
         up = chamber_running(name)
         return print(f"OpenChamber {'running: ' + chamber_url(oc) + '  password: ' + oc['password'] if up else 'not running (openjail chamber)'}")
     name = start_server(a)
@@ -1451,7 +1504,37 @@ def chamber_start(name, oc):
         sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
     if chamber_running(name):
         return print(f"OpenChamber running: {chamber_url(oc)}  password: {oc['password']}")
-    pw, port = oc["password"], chamber_service_port(name)
+    if TOOL == "pi":
+        pw, port = oc["password"], connector_start(name)
+    else:
+        pw, port = oc["password"], chamber_service_port(name)
+        opencode_password(name, pw, port)
+    chamber_launch(name, oc, pw, port)
+
+
+def connector_start(name):
+    """openchamber-pi-connector on the container's loopback, where OpenChamber expects the opencode service; one
+    `pi --mode rpc` per session, with the image's Pi and the project's settings. Returns its port."""
+    if chamber_sh(name, f"test -f {OC_PI}", capture_output=True).returncode:
+        sys.exit("this image has no openchamber-pi-connector (built before it was added): openjail build --pi")
+    health = f"curl -sf -o /dev/null http://127.0.0.1:{OC_PI_PORT}/global/health"
+    if chamber_sh(name, health, capture_output=True).returncode == 0:
+        return OC_PI_PORT
+    # OpenChamber refuses an opencode older than it supports (2.7.0: 2.2.4+); the connector reports no version unless
+    # told, then OpenChamber assumes an old one: claim the opencode version openjail pins
+    docker("exec", "-d", "-w", "/workspace", "-e", f"OCPI_OPENCODE_COMPAT_VERSION={OPENCODE_PIN}", name, "sh", "-c",
+           f"mkdir -p {HOME}/.local/state; exec node {OC_PI} serve --hostname 127.0.0.1 --port {OC_PI_PORT} "
+           f"--directory /workspace >>{OC_PI_LOG} 2>&1", check=True, stdout=subprocess.DEVNULL)
+    for _ in range(40):
+        if chamber_sh(name, health, capture_output=True).returncode == 0:
+            return OC_PI_PORT
+        time.sleep(0.25)
+    docker("exec", name, "tail", "-n", "20", OC_PI_LOG)
+    sys.exit("openchamber-pi-connector did not come up (log above)")
+
+
+def opencode_password(name, pw, port):
+    """The opencode service must accept web_password (OpenChamber logs in with it)."""
     login = f'curl -s -o /dev/null -w "%{{http_code}}" -u "opencode:$P" http://127.0.0.1:{port}/api/info'
     if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() != "200":
         print("setting the opencode service's password to web_password and restarting it (a running agent is "
@@ -1464,6 +1547,9 @@ def chamber_start(name, oc):
             time.sleep(0.5)
         else:
             sys.exit("the opencode service does not accept web_password: openjail logs")
+
+
+def chamber_launch(name, oc, pw, port):
     chamber_sh(name, "exec python3 -c \"$S\"", [("S", CHAMBER_SEED), ("OJ_NAME", PRJ.name)], check=True)
     env = [("ELECTRON_RUN_AS_NODE", "1"), ("OPENCHAMBER_DIST_DIR", f"{OC_DIR}/resources/web-dist"),
            ("OPENCODE_HOST", f"http://127.0.0.1:{port}"), ("OPENCODE_SKIP_START", "true"),

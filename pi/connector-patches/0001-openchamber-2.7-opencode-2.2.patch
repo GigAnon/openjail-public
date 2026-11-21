@@ -1,0 +1,448 @@
+openjail's changes to openchamber-pi-connector 892a2b2 for OpenChamber 2.7.0 (opencode 2.2 API) and upstream Pi 1.5
+with @gotgenes/pi-permission-system. Found by driving OpenChamber 2.7.0 against it and against opencode 2.2.7
+(tests/pi/openchamber_check.py), 2026-11-21. Applied with `patch -p1` in the Pi build stage.
+
+- x-opencode-directory arrives percent-encoded ("%2Fworkspace"): decoded (commands, sessions failed on the raw path).
+- GET /api/config: a list of config documents (opencode 2.2), not one object: OpenChamber 2.7 could not open a workspace.
+- Startup probes answered empty instead of 404: /api/integration, /api/mcp, /api/shell, /api/websearch/provider,
+  /api/experimental/job.
+- session.create honours the client-chosen id (OpenChamber 2.7 drops a session created under another id): pi starts
+  with --session-id <it>, and ocIdFor maps such ids to themselves.
+- A prompt emits session.inbox.enqueued/delivered (OpenChamber 2.7 shows the user message from those); the echoed user
+  text part no longer opens an assistant text under the user message's id (which blanked the user's bubble).
+- agent_settled (pi 1.5) ends a run like OmO's agent_idle: sessions stayed busy, the next prompt queued forever.
+- pi-permission-system's prompt ("Permission Required", tool/rule/command lines; Yes / Yes, allow ... / No / No,
+  provide reason) becomes a native permission card (action shell for bash, the rule as "always"), on the running tool
+  call; replies map to its labels. permission.asked / permission.replied event names (opencode 2.2), source.id.
+- Permission reply body { decision } (opencode 2.2) besides { reply }.
+- navigate_tree (oh-my-pi only) answered "Unknown command" by pi 1.5: reviving a session at its current leaf works,
+  revert and branch switching say they are unavailable.
+
+diff --git a/src/approvals.ts b/src/approvals.ts
+index 25ea156..543be99 100644
+--- a/src/approvals.ts
++++ b/src/approvals.ts
+@@ -72,6 +72,35 @@ export function parsePermissionTitle(title: string): { permission: string; patte
+   return { permission, patterns };
+ }
+ 
++/** @gotgenes/pi-permission-system's select: "Permission Required" then "key : value" lines (tool, rule, command,
++ * path...), options Yes / "Yes, allow ... for this session" / No / "No, provide reason". */
++export function isPiPermissionSystemTitle(title: string): boolean {
++  return /^Permission Required\s*$/m.test(title.split(/\r?\n/)[0] ?? "");
++}
++
++export function parsePiPermissionSystemTitle(title: string): { permission: string; patterns: string[]; always: string[] } {
++  const fields: Record<string, string> = {};
++  for (const line of title.split(/\r?\n/).slice(1)) {
++    const m = line.match(/^\s*([A-Za-z_ ]+?)\s*:\s*(.*)$/);
++    if (m && m[1] !== undefined && m[2] !== undefined && fields[m[1].toLowerCase()] === undefined) fields[m[1].toLowerCase()] = m[2].trim();
++  }
++  const tool = fields.tool ?? fields.surface ?? "permission";
++  const permission = tool === "bash" ? "shell" : tool;  // opencode's name for it, which OpenChamber renders
++  const what = fields.command ?? fields.path ?? fields.target ?? fields.server ?? fields.skill ?? tool;
++  return { permission, patterns: [what], always: fields.rule ? [fields.rule] : [] };
++}
++
++/** The select label for a reply: the classic labels, or pi-permission-system's. */
++export function permissionLabel(options: string[], reply: PermissionReply, message?: string): string {
++  const classic = reply === "once" ? "Allow once" : reply === "always" ? "Allow always" : message ? "Deny with feedback" : "Deny";
++  if (options.includes(classic)) return classic;
++  const pick = reply === "once" ? options.find((o) => o === "Yes")
++    : reply === "always" ? options.find((o) => /^Yes, allow /.test(o))
++      : message ? options.find((o) => /^No, provide reason/.test(o)) ?? options.find((o) => o === "No")
++        : options.find((o) => o === "No");
++  return pick ?? classic;
++}
++
+ export function toV2Permission(card: PermissionRequest): PermissionV2Request {
+   return {
+     id: card.id, sessionID: card.sessionID, action: card.permission,
+@@ -85,6 +114,8 @@ export class ApprovalBridge {
+   private pending = new Map<string, Pending>();
+   private questionCalls = new Map<string, Map<string, QuestionInfo[]>>();
+   private followups = new Map<string, Map<string, { value: string; kind: "permission" | "question" }>>();
++  /** Tool calls started and not ended, per session: the one a permission prompt is about. */
++  private running = new Map<string, string[]>();
+   private emit: (directory: string, event: ApprovalEvent) => void;
+ 
+   constructor(
+@@ -145,6 +176,11 @@ export class ApprovalBridge {
+ 
+   observe(context: Context, ev: Record<string, unknown>): void {
+     const callID = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
++    if (callID !== undefined && (ev.type === "tool_execution_start" || ev.type === "tool_execution_end")) {
++      const list = (this.running.get(context.sessionID) ?? []).filter((id) => id !== callID);
++      if (ev.type === "tool_execution_start") list.push(callID);
++      this.running.set(context.sessionID, list);
++    }
+     switch (ev.type) {
+       case "tool_execution_start": {
+         if (ev.toolName !== "ask_user_question" || callID === undefined) return;
+@@ -211,7 +247,18 @@ export class ApprovalBridge {
+     }
+ 
+     let pending: Pending;
+-    if (request.method === "select" && request.title.startsWith("Permission required:")) {
++    if (request.method === "select" && isPiPermissionSystemTitle(request.title)) {
++      const parsed = parsePiPermissionSystemTitle(request.title);
++      const running = this.running.get(context.sessionID) ?? [];
++      const toolCall = callID ?? (running.length === 1 ? running[0] : undefined);
++      if (toolCall !== undefined) request.toolCallId = toolCall;
++      const card: PermissionRequest = {
++        id: request.id, sessionID: context.sessionID, permission: parsed.permission, patterns: parsed.patterns,
++        always: parsed.always, metadata: { title: request.title },
++        ...(toolCall !== undefined ? { tool: { messageID: context.messageID, callID: toolCall } } : {}),
++      };
++      pending = { kind: "permission", card, context, request };
++    } else if (request.method === "select" && request.title.startsWith("Permission required:")) {
+       const parsed = parsePermissionTitle(request.title);
+       const card: PermissionRequest = {
+         id: request.id, sessionID: context.sessionID, ...parsed,
+@@ -253,8 +300,7 @@ export class ApprovalBridge {
+     if (!p || p.kind !== "permission" || (sessionID !== undefined && p.context.sessionID !== sessionID)) return false;
+     if (reply !== "once" && reply !== "always" && reply !== "reject") throw new ApprovalInputError("invalid permission reply");
+     if (message !== undefined && typeof message !== "string") throw new ApprovalInputError("message must be a string");
+-    const label = reply === "once" ? "Allow once" : reply === "always" ? "Allow always"
+-      : message ? "Deny with feedback" : "Deny";
++    const label = permissionLabel(p.request.options, reply, message);
+     if (!p.request.options.includes(label)) throw new ApprovalInputError(`permission option unavailable: ${label}`);
+     if (message && reply === "reject" && p.request.toolCallId !== undefined) {
+       this.follow(p, message, "permission");
+diff --git a/src/server.ts b/src/server.ts
+index d82f2cc..d06cb78 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
+ import { debugLog, miscRoute } from "./misc-routes.js";
+ import { execFile } from "node:child_process";
+ import { homedir, tmpdir } from "node:os";
++import { join } from "node:path";
++import { piAgentDir } from "./agent-dir.js";
+ import { SessionManager, type ManagedSession } from "./sessions.js";
+ import { ApprovalInputError, toV2Permission } from "./approvals.js";
+ import type { TodoUpdated } from "./todo-bridge.js";
+@@ -142,6 +144,18 @@ export class AdapterServer {
+   // SSE
+   // ---------------------------------------------------------------
+ 
++  /** Frames for v2 (/api/event) clients only. */
++  private broadcastV2(frames: unknown[]): void {
++    const data = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`);
++    for (const [res, flavor] of this.sseClients) {
++      if (res.writableEnded || res.destroyed) {
++        this.sseClients.delete(res);
++        continue;
++      }
++      if (flavor === "v2") for (const d of data) res.write(d);
++    }
++  }
++
+   private broadcast(_directory: string, event: OCEvent | TodoUpdated): void {
+     const v1Frame = `data: ${JSON.stringify(event)}\n\n`;
+     const frames = event.type === "todo.updated"
+@@ -213,12 +227,17 @@ export class AdapterServer {
+     const url = new URL(req.url ?? "/", this.url);
+     const path = url.pathname.replace(/\/+$/, "") || "/";
+     const method = req.method ?? "GET";
+-    const directory =
++    const rawDirectory =
+       url.searchParams.get("directory") ??
+       url.searchParams.get("location[directory]") ??
+       url.searchParams.get("location") ??
+       req.headers["x-opencode-directory"] as string | undefined ??
+       this.options.defaultDirectory;
++    // OpenChamber 2.x sends x-opencode-directory percent-encoded ("%2Fworkspace")
++    let directory = rawDirectory;
++    if (/%[0-9A-Fa-f]{2}/.test(rawDirectory)) {
++      try { directory = decodeURIComponent(rawDirectory); } catch { directory = rawDirectory; }
++    }
+ 
+     // SSE stream (v2 clients subscribe at /api/event; v1 at /event)
+     if (method === "GET" && (path === "/event" || path === "/global/event")) {
+@@ -638,7 +657,27 @@ export class AdapterServer {
+       return;
+     }
+     if (path === "/api/config" && method === "GET") {
+-      this.json(res, 200, withLocation({ default_agent: getAgentName() }));
++      // opencode 2.2: the config is a list of documents, merged in order by the client (OpenChamber 2.7)
++      const cat = await this.catalog();
++      const model = defaultV2Model(cat) as { providerID?: string; modelID?: string; id?: string } | null | undefined;
++      this.json(res, 200, [{
++        type: "document",
++        path: join(piAgentDir(), "settings.json"),
++        info: {
++          default_agent: getAgentName(),
++          ...(model?.providerID ? { model: { providerID: model.providerID, model: model.modelID ?? model.id } } : {}),
++        },
++      }]);
++      return;
++    }
++    // opencode 2.2 surfaces OpenChamber 2.7 probes at startup: nothing of the kind in pi, so empty answers
++    if ((path === "/api/integration" || path === "/api/mcp" || path === "/api/shell" || path === "/api/websearch/provider")
++        && method === "GET") {
++      this.json(res, 200, withLocation([]));
++      return;
++    }
++    if (path === "/api/experimental/job" && method === "GET") {
++      this.json(res, 200, { data: [] });
+       return;
+     }
+     if (path === "/api/provider" && method === "GET") {
+@@ -755,12 +794,13 @@ export class AdapterServer {
+     }
+     if (path === "/api/session" && method === "POST") {
+       const body = (await this.body(req)) as {
++        id?: string;
+         title?: string;
+         parentID?: string;
+         location?: { directory?: string };
+       };
+       const dir = body.location?.directory ?? directory;
+-      const info = await this.sessions.create(dir, body.title, body.parentID);
++      const info = await this.sessions.create(dir, body.title, body.parentID, body.id);
+       this.json(res, 200, { data: this.v2Session(info) });
+       return;
+     }
+@@ -845,8 +885,10 @@ export class AdapterServer {
+       if (permissionMatch) {
+         const requestId = decodeURIComponent(permissionMatch[1]!);
+         if (permissionMatch[2] === "/reply" && method === "POST") {
+-          const body = (await this.body(req)) as { reply?: "once" | "always" | "reject"; message?: string };
+-          if (!body.reply || !this.sessions.replyPermission(sessionId, requestId, body.reply, body.message)) {
++          // opencode 2.2 (OpenChamber 2.7) sends { decision }, earlier ones { reply }
++          const body = (await this.body(req)) as { reply?: "once" | "always" | "reject"; decision?: "once" | "always" | "reject"; message?: string };
++          const decision = body.decision ?? body.reply;
++          if (!decision || !this.sessions.replyPermission(sessionId, requestId, decision, body.message)) {
+             this.json(res, 404, { name: "PermissionNotFoundError", data: { message: `permission not found: ${requestId}` } });
+             return;
+           }
+@@ -959,8 +1001,9 @@ export class AdapterServer {
+           const text = typeof body.text === "string" ? body.text : "";
+           const messageID = typeof body.id === "string" && body.id !== "" ? body.id : `msg_${randomUUID().replaceAll("-", "")}`;
+           const model = modelRefFromBody(body.model ?? (body.variant !== undefined ? managed.model : undefined), body.variant);
+-          this.promptAsync(managed, text, model, false, messageID);
+           const delivery = typeof body.delivery === "string" ? body.delivery : "steer";
++          this.broadcastV2(this.v2events.inbox(managed.info.directory, sessionId, messageID, text, delivery));
++          this.promptAsync(managed, text, model, false, messageID);
+           this.json(res, 200, {
+             data: {
+               id: messageID,
+diff --git a/src/session-store.ts b/src/session-store.ts
+index 9215c21..34c36f9 100644
+--- a/src/session-store.ts
++++ b/src/session-store.ts
+@@ -39,8 +39,13 @@ export function piSessionDir(cwd: string): string {
+   return join(piSessionsRoot(), `--${sanitized}--`);
+ }
+ 
++/** An OpenCode session id a client may choose (OpenChamber 2.x sends one with session.create). */
++export const CLIENT_SESSION_ID = /^ses_[A-Za-z0-9]{8,64}$/;
++
+ /** Deterministic OpenChamber session id for a pi session id. */
+ export function ocIdFor(piSessionId: string): string {
++  // a session created for a client-chosen id (OpenChamber 2.x) is a pi session with that very id
++  if (CLIENT_SESSION_ID.test(piSessionId)) return piSessionId;
+   return `ses_${createHash("md5").update(piSessionId).digest("hex")}`;
+ }
+ 
+diff --git a/src/session-tree.ts b/src/session-tree.ts
+index fa5d067..c090594 100644
+--- a/src/session-tree.ts
++++ b/src/session-tree.ts
+@@ -218,6 +218,19 @@ export async function unrevertConversation(s: ManagedSession, pi: PiRpcClient):
+ }
+ 
+ export async function navigate(pi: PiRpcClient, targetId: string | null, signal?: AbortSignal): Promise<string | null> {
++  try {
++    return await navigateTree(pi, targetId, signal);
++  } catch (error) {
++    // navigate_tree is oh-my-pi's; upstream pi (1.5) answers "Unknown command". A session it reopens sits at the file's
++    // leaf already, which is what revival asks for: accept that, refuse real moves (revert, branch switch).
++    if (!(error instanceof SessionTreeError) || !/Unknown command/.test(error.message)) throw error;
++    const tree = await getEntries(pi, signal);
++    if (tree.leafId === targetId) return tree.leafId;
++    throw new SessionTreeError("this pi has no navigate_tree (oh-my-pi only): revert and branch switching are unavailable");
++  }
++}
++
++async function navigateTree(pi: PiRpcClient, targetId: string | null, signal?: AbortSignal): Promise<string | null> {
+   // The protocol cannot address null. Selecting a root user resets its leaf.
+   if (targetId === null) {
+     const tree = await getEntries(pi, signal);
+diff --git a/src/sessions.ts b/src/sessions.ts
+index f532ecf..a30a866 100644
+--- a/src/sessions.ts
++++ b/src/sessions.ts
+@@ -19,7 +19,7 @@ import { SubagentBridge, taskParts, updateTaskParts, taskCompletions } from "./s
+ import { sessionDiff, touchedFiles } from "./session-diff.js";
+ import { announceSessionNotice, shellTitle, shellUserMessage } from "./session-commands.js";
+ import { debugLog } from "./misc-routes.js";
+-import { ocIdFor, piSessionDir, piSessionsRootMtime, scanAllPiSessions, scanPiSessions, SessionPersistenceError, SessionStore, type ScannedSession } from "./session-store.js";
++import { CLIENT_SESSION_ID, ocIdFor, piSessionDir, piSessionsRootMtime, scanAllPiSessions, scanPiSessions, SessionPersistenceError, SessionStore, type ScannedSession } from "./session-store.js";
+ import type {
+   OCAssistantMessage,
+   OCEvent,
+@@ -135,13 +135,17 @@ export class SessionManager {
+       (session, raw) => parsePiSessionText(session, getAgentName(), raw));
+   }
+ 
+-  async create(directory: string, title?: string, parentID?: string): Promise<OCSession> {
+-    return this.lifecycle.run(() => this.createLive(directory, title, parentID));
++  async create(directory: string, title?: string, parentID?: string, requestedId?: string): Promise<OCSession> {
++    return this.lifecycle.run(() => this.createLive(directory, title, parentID, requestedId));
+   }
+ 
+-  private async createLive(directory: string, title?: string, parentID?: string): Promise<OCSession> {
++  private async createLive(directory: string, title?: string, parentID?: string, requestedId?: string): Promise<OCSession> {
+     await this.lifecycle.makeRoom();
+-    const pi = new PiRpcClient({ cwd: directory, clock: this.lifecycle.clock });
++    // OpenChamber 2.x picks the session id itself and drops the session if the server answers with another one:
++    // start pi on a session with that id (ocIdFor maps it back to itself)
++    const wanted = requestedId !== undefined && CLIENT_SESSION_ID.test(requestedId) && this.get(requestedId) === undefined
++      ? requestedId : undefined;
++    const pi = new PiRpcClient({ cwd: directory, clock: this.lifecycle.clock, ...(wanted ? { args: ["--session-id", wanted] } : {}) });
+     const state = await pi.command<PiState>({ type: "get_state" }).catch(async (error: unknown) => {
+       await pi.dispose();
+       throw error;
+@@ -1097,6 +1101,7 @@ export class SessionManager {
+       }
+ 
+       case "agent_idle":
++      case "agent_settled": // pi 1.5's name for it
+         // agent_end closes one run, not the session: OmO may still retry or
+         // start a deferred continuation. Only agent_idle settles that work.
+         this.setStatus(s, { type: "idle" });
+diff --git a/src/v2.ts b/src/v2.ts
+index fa6f37d..5f91b69 100644
+--- a/src/v2.ts
++++ b/src/v2.ts
+@@ -420,14 +420,15 @@ export class V2EventTranslator {
+       }
+       case "permission.asked": {
+         const p = ev.properties;
+-        return [this.frame(directory, "permission.v2.asked", {
++        // opencode 2.2's event (OpenChamber 2.7): permission.asked, the tool call as source.id
++        return [this.frame(directory, "permission.asked", {
+           id: p.id, sessionID: p.sessionID, action: p.permission,
+           resources: p.patterns, save: p.always, metadata: p.metadata,
+-          ...(p.tool ? { source: { type: "tool", ...p.tool } } : {}),
++          ...(p.tool ? { source: { type: "tool", messageID: p.tool.messageID, id: p.tool.callID } } : {}),
+         })];
+       }
+       case "permission.replied":
+-        return [this.frame(directory, "permission.v2.replied", ev.properties)];
++        return [this.frame(directory, "permission.replied", ev.properties)];
+       case "question.asked":
+         return [this.frame(directory, "question.v2.asked", ev.properties)];
+       case "question.replied":
+@@ -453,8 +454,16 @@ export class V2EventTranslator {
+     return frames;
+   }
+ 
++  /** User message ids: their (echoed) parts are not assistant output. */
++  private userMessages = new Set<string>();
++
+   private onMessageUpdated(directory: string, info: OCMessageWithParts["info"]): V2Envelope[] {
+-    if (info.role === "user") return []; // the UI inserts user messages optimistically
++    if (info.role === "user") {
++      // shown from session.inbox.* (opencode 2.2) or inserted optimistically (older OpenChamber)
++      this.userMessages.add(info.id);
++      if (this.userMessages.size > 10000) this.userMessages.delete(this.userMessages.values().next().value!);
++      return [];
++    }
+     const st = this.state(info.sessionID);
+     const frames: V2Envelope[] = [];
+     const isNew = st.step === undefined || st.step.messageID !== info.id;
+@@ -512,6 +521,9 @@ export class V2EventTranslator {
+   }
+ 
+   private onPartUpdated(directory: string, part: OCPart, delta?: string): V2Envelope[] {
++    // the echo of a user's own text would otherwise open an assistant text under the user message's id, which
++    // OpenChamber 2.7 then renders in place of the user's bubble
++    if (part.type === "text" && !part.synthetic && this.userMessages.has(part.messageID)) return [];
+     return part.type === "tool"
+       ? this.onToolPart(directory, part)
+       : this.onTextPart(directory, part, delta);
+@@ -642,6 +654,17 @@ export class V2EventTranslator {
+     return st;
+   }
+ 
++  /** opencode 2.2: a prompt is an inbox item, enqueued then delivered; OpenChamber 2.7 shows the user message from
++   * these events (it no longer inserts it optimistically). */
++  inbox(directory: string, sessionID: string, inboxID: string, text: string, delivery: string): V2Envelope[] {
++    return [
++      this.frame(directory, "session.inbox.enqueued", {
++        inboxID, sessionID, item: { type: "user", payload: { text }, delivery },
++      }),
++      this.frame(directory, "session.inbox.delivered", { sessionID, inboxID }),
++    ];
++  }
++
+   private frame(directory: string, type: string, data: Record<string, unknown>): V2Envelope {
+     return { id: genId("evt"), created: Date.now(), type, location: { directory }, data };
+   }
+diff --git a/test/agent-name.test.ts b/test/agent-name.test.ts
+index 53a0573..455a3d6 100644
+--- a/test/agent-name.test.ts
++++ b/test/agent-name.test.ts
+@@ -108,10 +108,11 @@ test("config includes default_agent with resolved OmO name", () => {
+     });
+     // v1 /config returns { default_agent }
+     assert.deepEqual(result.v1Config, { default_agent: "OmO" });
+-    // v2 /api/config returns { location, data: { default_agent } }
+-    assert.ok(result.v2Config && typeof result.v2Config === "object" && "data" in result.v2Config);
+-    const v2Data = (result.v2Config as Record<string, unknown>).data;
+-    assert.deepEqual(v2Data, { default_agent: "OmO" });
++    // v2 /api/config (opencode 2.2): a list of config documents, merged in order by the client
++    assert.ok(Array.isArray(result.v2Config));
++    const doc = (result.v2Config as Array<Record<string, unknown>>)[0]!;
++    assert.equal(doc.type, "document");
++    assert.equal((doc.info as Record<string, unknown>).default_agent, "OmO");
+   } finally {
+     rmSync(state, { recursive: true, force: true });
+   }
+diff --git a/test/approval-lifecycle.test.ts b/test/approval-lifecycle.test.ts
+index 501ff86..41da168 100644
+--- a/test/approval-lifecycle.test.ts
++++ b/test/approval-lifecycle.test.ts
+@@ -3,7 +3,7 @@ import test from "node:test";
+ import { mkdtempSync, rmSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+-import { ApprovalBridge, extensionUiRequestFrom, parsePermissionTitle, type ApprovalEvent } from "../src/approvals.js";
++import { ApprovalBridge, extensionUiRequestFrom, isPiPermissionSystemTitle, parsePermissionTitle, parsePiPermissionSystemTitle, permissionLabel, type ApprovalEvent } from "../src/approvals.js";
+ import { PiRpcClient } from "../src/pi-rpc.js";
+ import { AdapterServer } from "../src/server.js";
+ import { V2EventTranslator } from "../src/v2.js";
+@@ -174,10 +174,28 @@ test("v2 SSE permission uses native action resources source and event type", ()
+   const event = h.events[0];
+   assert.ok(event);
+   const frame = new V2EventTranslator().translate("/tmp", event)[0];
+-  assert.equal(frame?.type, "permission.v2.asked");
++  // opencode 2.2 (OpenChamber 2.7): permission.asked, the tool call as source.id
++  assert.equal(frame?.type, "permission.asked");
+   assert.equal(frame?.data.action, "read");
+   assert.deepEqual(frame?.data.resources, ["/tmp/x"]);
+-  assert.deepEqual(frame?.data.source, { type: "tool", messageID: "msg_test", callID: "call" });
++  assert.deepEqual(frame?.data.source, { type: "tool", messageID: "msg_test", id: "call" });
++});
++
++test("pi-permission-system prompt becomes a shell permission with its rule, replies map to its labels", () => {
++  const h = harness();
++  const piOptions = ["Yes", "Yes, allow bash \"git push *\" for this session", "No", "No, provide reason"];
++  const title = "Permission Required\ntool    : bash\nrule    : git push *\ncommand : git push origin main";
++  assert.equal(isPiPermissionSystemTitle(title), true);
++  assert.deepEqual(parsePiPermissionSystemTitle(title), { permission: "shell", patterns: ["git push origin main"], always: ["git push *"] });
++  assert.equal(permissionLabel(piOptions, "once"), "Yes");
++  assert.equal(permissionLabel(piOptions, "always"), piOptions[1]);
++  assert.equal(permissionLabel(piOptions, "reject"), "No");
++  assert.equal(permissionLabel(piOptions, "reject", "not now"), "No, provide reason");
++  h.ask({ id: "pp", method: "select", title, options: piOptions, toolCallId: "call" });
++  const frame = new V2EventTranslator().translate("/tmp", h.events[0]!)[0];
++  assert.equal(frame?.type, "permission.asked");
++  assert.equal(frame?.data.action, "shell");
++  assert.deepEqual(frame?.data.save, ["git push *"]);
+ });
+ 
+ test("real RPC transport forwards blocking requests without auto-cancellation", { timeout: 20000 }, async (t) => {

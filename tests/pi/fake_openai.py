@@ -5,8 +5,9 @@ records every request. Standard library only.
     fake_openai.py --port 18080 --scenario s.json --record requests.jsonl
 
 Scenario: {"rules": [{"match": "TEXT", "replies": [REPLY, ...]}, ...]}. Each request goes to the first rule whose
-"match" occurs in its system prompt (a rule without "match" takes everything else) and takes that rule's next reply;
-a rule with no replies left answers "done.". A REPLY is {"text": "..."} or {"tool": NAME, "args": {...}}.
+"match" occurs in its system prompt, or whose "match_msg" occurs in any of its messages (a rule with neither takes
+everything else), and takes that rule's next reply; a rule with no replies left answers "done." (with "repeat": true,
+its last reply again). A REPLY is {"text": "..."} or {"tool": NAME, "args": {...}}.
 Recorded per request: the rule, the tools offered, the last message (role and text, truncated).
 """
 import argparse
@@ -34,10 +35,13 @@ def main():
         return " ".join(c.get("text", "") for c in content or [] if isinstance(c, dict))
 
     def pick(body):
-        system = " ".join(text_of(m.get("content")) for m in body.get("messages", []) if m.get("role") in ("system", "developer"))
+        msgs = body.get("messages", [])
+        system = " ".join(text_of(m.get("content")) for m in msgs if m.get("role") in ("system", "developer"))
+        every = " ".join(text_of(m.get("content")) for m in msgs)
         for i, r in enumerate(rules):
-            if "match" not in r or r["match"] in system:
-                return i, r
+            if "match" in r and r["match"] not in system or "match_msg" in r and r["match_msg"] not in every:
+                continue
+            return i, r
         return -1, {"replies": []}
 
     class H(BaseHTTPRequestHandler):
@@ -61,7 +65,10 @@ def main():
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             with lock:
                 i, rule = pick(body)
-                reply = rule["replies"].pop(0) if rule["replies"] else {"text": "done."}
+                if rule.get("repeat") and len(rule["replies"]) == 1:
+                    reply = rule["replies"][0]
+                else:
+                    reply = rule["replies"].pop(0) if rule["replies"] else {"text": "done."}
                 calls[0] += 1
                 n = calls[0]
                 last = (body.get("messages") or [{}])[-1]
