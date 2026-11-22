@@ -16,7 +16,7 @@ cd ~/some/project && openjail run                # starts the container and open
 ```
 
 opencode's config (providers, agents) comes read-only from the project's `opencode/` folder if it has one (see Jail
-dir), else from your `~/.config/opencode`. `openjail stop` ends the container. Then:
+dir), else from your `~/.config/opencode`. `openjail stop` ends the project's containers. Then:
 
 ```
 openjail doctor            # checks the host, the engine, the config and that the model providers answer
