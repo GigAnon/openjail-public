@@ -38,6 +38,7 @@ READONLY = False  # `info`: nothing created, written, built or started
 PRJ = None
 RESERVED_ENV = {"HOME", "USER"}
 TOOL = "opencode"  # or "claude" (--claude), "pi" (--pi): which agent the container runs
+TOOL_FLAG = False  # TOOL was chosen on the command line (--claude/--pi or the claude/pi subcommand)
 TOOL_HOMES = {"opencode": "home", "claude": "claude-home", "pi": "pi-home"}  # per-project home directory per tool
 TOOL_NAMES = {"opencode": "opencode", "claude": "Claude Code", "pi": "Pi"}
 # Host ~/.claude entries mounted read-only into the container; credentials, history and sessions stay in its home.
@@ -1131,14 +1132,32 @@ def exec_opencode(name, rest):
     go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, TOOL, *rest])
 
 
-def pick(name):
+def follow_running():
+    """No --claude/--pi given and nothing running for TOOL: if exactly one other agent's container runs for this
+    project, TOOL becomes that agent (bash, exec and chamber then reach the container that is there)."""
+    global TOOL
+    if TOOL_FLAG or DRY or project_containers():
+        return
+    others = running_tools()
+    if len(others) == 1:
+        TOOL = others[0]
+
+
+def pick(name, follow=False):
+    """The project's running container for TOOL. follow (commands that work with any agent: bash, exec, chamber's
+    stop/status/logs): with no --claude/--pi and nothing running for TOOL, take the one other agent that runs,
+    and make it TOOL."""
     if name:
         return name
     if DRY:
         return "<container>"
+    if follow:
+        follow_running()
     running = project_containers()
     if len(running) != 1:
-        sys.exit("name needed; running for this project: " + (", ".join(running) or "none"))
+        other = [t for t in running_tools() if t != TOOL]
+        hint = f" (also running: {', '.join(other)}; --{other[0]} for it)" if other and not TOOL_FLAG else ""
+        sys.exit(f"name needed; running for this project ({TOOL}): " + (", ".join(running) or "none") + hint)
     return running[0]
 
 
@@ -1506,6 +1525,7 @@ def chamber_url(oc):
 
 def cmd_chamber(a):
     """OpenChamber for this project's jail: start (default), stop, status, logs."""
+    follow_running()  # only Pi runs: its connector, not a second (opencode) container next to it
     if TOOL == "claude":
         sys.exit("OpenChamber drives opencode (or Pi, through the connector), not Claude Code")
     oc = chamber_cfg()
@@ -1513,7 +1533,7 @@ def cmd_chamber(a):
         sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
                  "then openjail reload")
     if a.action in ("stop", "status", "logs"):
-        name = pick(None)
+        name = pick(None, follow=True)
         if a.action == "stop":
             if TOOL == "pi":  # the connector too: its Pi sessions end with it
                 chamber_sh(name, f"pkill -f {OC_PI_PGREP}")
@@ -3055,14 +3075,14 @@ def cmd_import(a):
 def cmd_exec(a):
     if not a.rest:
         sys.exit("usage: openjail exec COMMAND [ARGS...]")
-    name = pick(None)
+    name = pick(None, follow=True)
     check_fingerprint(a, name)
     go(["exec", *(["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]), "-w", PRJ.workdir,
         name, *a.rest])
 
 
 def cmd_bash(a):
-    name = pick(a.name)
+    name = pick(a.name, follow=True)
     check_fingerprint(a, name)
     go(["exec", "-it", "-w", PRJ.workdir, name, "bash"])
 
@@ -4552,7 +4572,8 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
-    global TOOL
+    global TOOL, TOOL_FLAG
+    TOOL_FLAG = bool(a.claude or a.pi or a.cmd in ("claude", "pi"))
     if (a.claude or a.cmd == "claude") and (a.pi or a.cmd == "pi"):
         sys.exit("--claude and --pi: choose one")
     if a.claude or a.cmd == "claude":
