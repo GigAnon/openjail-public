@@ -4,7 +4,7 @@
 Python Playwright and Chrome/Chromium, and the jail's model pointed at tests/pi/fake_openai.py with the scenario below.
 
     python3 fake_openai.py --host 0.0.0.0 --port 18080 --scenario <(openchamber_check.py --scenario) --record rec.jsonl &
-    openchamber_check.py http://127.0.0.1:3300/ --password PW --out /tmp/oc   # screenshots and traffic: /tmp/oc*
+    openchamber_check.py http://127.0.0.1:3300/ --password PW --project JAILNAME --out /tmp/oc   # screenshots and traffic: /tmp/oc*
 
 Steps: log in; new session; "please look at a.txt" (a bash tool call, then text); "push it" (`git push` with
 `"git push *": "ask"` in the permission config: a permission card must appear), "Allow once", the turn must end.
@@ -28,6 +28,7 @@ SCENARIO = {"rules": [
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url", nargs="?")
+    ap.add_argument("--project", help="project to open first (the jail folder's name) when none is selected")
     ap.add_argument("--password", default="")
     ap.add_argument("--out", default="/tmp/openchamber-check")
     ap.add_argument("--browser", default="/usr/bin/google-chrome")
@@ -80,6 +81,9 @@ def main():
             pg.keyboard.press("Enter")
             pg.wait_for_timeout(wait)
 
+        if a.project and pg.get_by_text("Choose project").count():  # no project selected: the session would run in
+            pg.get_by_text(a.project, exact=True).first.click()          # OpenChamber's chats folder, not /workspace
+            pg.wait_for_timeout(1500)
         ns = pg.get_by_text("New session")
         if ns.count():
             ns.first.click()

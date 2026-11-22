@@ -237,13 +237,14 @@ at run time.
   `PI_SKIP_VERSION_CHECK=1` and `PI_TELEMETRY=0`; `PI_OFFLINE = "0"` in `[env]` turns the first back on. Rebuild the
   image to update Pi. `openjail doctor --pi` probes each `baseUrl` in `models.json` from the container and the host.
 - **OpenChamber** (experimental): `openjail --pi chamber` runs the same OpenChamber, attached to
-  [openchamber-pi-connector](https://github.com/eliottness/openchamber-pi-connector) instead of opencode's service: it
+  [openchamber-pi-connector](https://github.com/GigAnon/openchamber-pi-connector/tree/openjail) (our fork of
+  eliottness's, branch `openjail`) instead of opencode's service: it
   answers OpenChamber as opencode 2.2 would, on the container's loopback, and runs each session as `pi --mode rpc`
   (the image's Pi, packages and permissions). Same toml keys (`openchamber`, `web_password`, bind, port, autostart);
   `chamber logs` shows both logs. The connector is baked with `--pi` from a pinned commit (checked by the hash of its
-  files; `OPENJAIL_PI_CONNECTOR_TARBALL` points at a local copy of that tarball) plus openjail's patches in
-  `pi/connector-patches/` (OpenChamber 2.7 speaks opencode 2.2's API; Pi 1.5's events and pi-permission-system's
-  prompts). Checked with OpenChamber 2.7.0 and `tests/pi/openchamber_check.py`: workspace, chat, tool calls, a
+  files; `OPENJAIL_PI_CONNECTOR_TARBALL` points at a local copy of that tarball). The fork's commits on top of
+  eliottness's carry openjail's changes (OpenChamber 2.7 speaks opencode 2.2's API; Pi 1.5's events and
+  pi-permission-system's prompts). Checked with OpenChamber 2.7.0 and `tests/pi/openchamber_check.py`: workspace, chat, tool calls, a
   `pi-permission-system` "ask" shown as OpenChamber's own permission card and answered from it, also when it comes from
   a nested subagent two levels down; `Agent` calls shown as task cards. Not there: revert and branch switching (Pi's RPC has no tree navigation), todos, sharing.
 - Size: Pi, its packages and Node.js add about 430 MB (uncompressed) to the image.

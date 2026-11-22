@@ -17,7 +17,7 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
         const conv = ["extensions", "skills", "prompts", "themes"].some(x => fs.existsSync(d + "/" + x)); \
         if (!j.pi && !conv) { console.error(process.argv[1] + ": not a Pi package (no \"pi\" manifest, no extensions/ skills/ prompts/ themes/)"); process.exit(1); }' "$p"; done; \
     fi; \
-    if ls /ctx/patches/*.patch /ctx/connector/.openjail-patches/*.patch >/dev/null 2>&1; then \
+    if ls /ctx/patches/*.patch >/dev/null 2>&1; then \
       apt-get update; apt-get install -y --no-install-recommends patch; \
     fi; \
     for f in /ctx/patches/*.patch; do \
@@ -29,7 +29,6 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
     done; \
     if [ -d /ctx/connector ]; then \
       cd /ctx/connector; \
-      for f in .openjail-patches/*.patch; do [ -f "$f" ] || continue; patch -p1 --forward < "$f"; done; \
       PATH=/node/bin:$PATH npm ci --ignore-scripts --no-audit --no-fund; PATH=/node/bin:$PATH npm run build; \
       mkdir /opt/openjail/pi/openchamber-pi; cp -r dist package.json LICENSE README.md /opt/openjail/pi/openchamber-pi/; \
       cd /opt/openjail/pi; \

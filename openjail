@@ -56,9 +56,11 @@ NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
 # openchamber-pi-connector (`openjail --pi chamber`): answers OpenChamber as an opencode server would, and runs Pi
 # sessions underneath (`pi --mode rpc`). Not on npm: a pinned commit, checked by the hash of its files (pi_tree_hash:
 # independent of how the tarball was compressed). OPENJAIL_PI_CONNECTOR_TARBALL: a local copy of that tarball.
-PI_CONNECTOR_REPO = "eliottness/openchamber-pi-connector"
-PI_CONNECTOR_COMMIT = "892a2b26f21c1d66cf0f42a5e38e85d0337f9b3e"
-PI_CONNECTOR_TREE = "d0cb0e7655193c4ae9ceae34e9849ff474f3af60f526489692a4ce9c14780c83"
+# GigAnon's fork of eliottness's, branch `openjail`: eliottness's 892a2b2 plus openjail's changes (OpenChamber 2.7 /
+# opencode 2.2, upstream Pi 1.5, pi-permission-system), one commit each.
+PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
+PI_CONNECTOR_COMMIT = "f648c098102b05e024261712a59dd7a0bb97ea28"
+PI_CONNECTOR_TREE = "c1bfb8eeb62abde2c1ea891c31f97b245600b26d36b3dbb62a14048a2ff5bd6b"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export"}
 
@@ -343,12 +345,6 @@ def pi_connector(d):
             sys.exit(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]}: files hash {got}, expected "
                      f"{PI_CONNECTOR_TREE} (PI_CONNECTOR_TREE in openjail)")
         shutil.copytree(tops[0], d)
-    patches = sorted((HERE / "pi" / "connector-patches").glob("*.patch"))
-    if patches:  # openjail's changes (OpenChamber 2.7 / opencode 2.2), applied in the build stage
-        (d / ".openjail-patches").mkdir()
-        for f in patches:
-            shutil.copy(f, d / ".openjail-patches" / f.name)
-        print(f"  + {len(patches)} openjail patch(es): {', '.join(f.name for f in patches)}")
 
 
 def pi_context(d, extra=()):
