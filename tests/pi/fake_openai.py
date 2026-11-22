@@ -7,7 +7,9 @@ records every request. Standard library only.
 Scenario: {"rules": [{"match": "TEXT", "replies": [REPLY, ...]}, ...]}. Each request goes to the first rule whose
 "match" occurs in its system prompt, or whose "match_msg" occurs in any of its messages (a rule with neither takes
 everything else), and takes that rule's next reply; a rule with no replies left answers "done." (with "repeat": true,
-its last reply again). A REPLY is {"text": "..."} or {"tool": NAME, "args": {...}}.
+its last reply again). A REPLY is {"text": "..."} or {"tool": NAME, "args": {...}}; either may add
+"reasoning": ["piece", ...], streamed first as reasoning_content deltas (llama-server's field), "delay" seconds apart;
+"text" may be a list of pieces, streamed the same way.
 Recorded per request: the rule, the tools offered, the last message (role and text, truncated).
 """
 import argparse
@@ -98,7 +100,18 @@ def main():
                 self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
 
             chunk = {**base, "object": "chat.completion.chunk"}
-            ev({**chunk, "choices": [{"index": 0, "delta": msg, "finish_reason": None}]})
+            for piece in reply.get("reasoning", []):
+                ev({**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": piece},
+                                          "finish_reason": None}]})
+                self.wfile.flush()
+                time.sleep(reply.get("delay", 0.5))
+            if isinstance(msg.get("content"), list):  # "text": [pieces]: streamed "delay" seconds apart
+                for piece in msg["content"]:
+                    ev({**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": piece}, "finish_reason": None}]})
+                    self.wfile.flush()
+                    time.sleep(reply.get("delay", 0.5))
+            else:
+                ev({**chunk, "choices": [{"index": 0, "delta": msg, "finish_reason": None}]})
             ev({**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
             ev({**chunk, "choices": [], "usage": usage})
             self.wfile.write(b"data: [DONE]\n\n")
