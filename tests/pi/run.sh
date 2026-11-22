@@ -172,6 +172,14 @@ s = json.load(open(sys.argv[1]))
 assert "evil" not in s and s["defaultModel"] == "fake"
 assert any(p.endswith("@tintinweb/pi-subagents") for p in s["packages"]), s
 EOF
+echo '{}' > "$J/pi/config.json"; touch "$J/pi/.tool-state"
+w=$(cd "$J/workspace" && "$OJ" --pi doctor 2>&1)
+if echo "$w" | grep -q "pi/config.json: Pi does not read it" && ! echo "$w" | grep -q ".tool-state"; then
+    pass "doctor flags a stray pi/config.json (not dotfiles)"
+else
+    fail "stray file check: $(echo "$w" | grep 'pi config')"
+fi
+rm -f "$J/pi/config.json" "$J/pi/.tool-state"
 
 [ $FAIL = 0 ] && echo "all passed" || echo "FAILURES"
 exit $FAIL

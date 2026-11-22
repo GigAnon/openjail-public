@@ -593,6 +593,27 @@ def pi_entries(root):
     return out
 
 
+def pi_stray(root):
+    """(path relative to the pi config root, hint) for each entry Pi never reads: not one of PI_ENTRIES nor
+    settings.json (read by openjail), and loose files in extensions/ that are not extensions. Dotfiles are skipped
+    (other tools keep state there, e.g. an installer)."""
+    out = []
+    for e in sorted(root.iterdir()):
+        if e.name.startswith(".") or e.name in PI_ENTRIES or e.name == "settings.json":
+            continue
+        hint = "not mounted: Pi never sees it"
+        if e.name == "config.json":
+            hint = "pi-permission-system's config goes in extensions/pi-permission-system/config.json"
+        out.append((e.name, hint))
+    ext = root / "extensions"
+    for e in sorted(ext.iterdir()) if ext.is_dir() else []:
+        if e.is_file() and not e.name.startswith(".") and not is_pi_extension(e):
+            hint = ("an extension's config goes in a folder named after it, "
+                    "e.g. extensions/pi-permission-system/config.json")
+            out.append((f"extensions/{e.name}", hint))
+    return out
+
+
 def config_entries(a):
     """(host path, container path) of each read-only config mount for the active tool."""
     if TOOL == "claude":
@@ -1015,6 +1036,8 @@ def pi_settings(a, agent):
     frontmatter (`permission:`) narrows."""
     baked = image_labels(a.image).get("openjail.pi.packages", "").split()
     root = pi_root(a)
+    for rel, hint in pi_stray(root) if root else []:
+        print(f"warning: {root / rel}: Pi does not read it ({hint})", file=sys.stderr)
     src = root / "settings.json" if root else None
     try:
         settings = json.loads(strip_jsonc(src.read_text())) if src and src.is_file() else {}
@@ -1778,6 +1801,8 @@ def doctor_project(d, a, docker_ok):
             d.say("WARN", "config root", f"none found ({src})",
                   "Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/" if TOOL == "pi" else
                   "opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/")
+    for rel, hint in pi_stray(root) if TOOL == "pi" and root else []:
+        d.say("WARN", "pi config", f"{root / rel}: Pi does not read it", hint)
     if TOOL == "pi" and root and (root / "settings.json").is_file():
         f = root / "settings.json"
         try:
