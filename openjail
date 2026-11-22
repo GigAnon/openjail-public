@@ -868,8 +868,9 @@ def check_fingerprint(a, name):
     fp = subprocess.run([engine(), "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
                         capture_output=True, text=True).stdout.strip()
     if fp != fingerprint(a):
+        flag = {"claude": "--claude ", "pi": "--pi "}.get(TOOL, "")
         print(f"warning: {name} was started with a different workspace/config; "
-              "`openjail reload` to apply the current one", file=sys.stderr)
+              f"`openjail {flag}reload` to apply the current one", file=sys.stderr)
 
 
 def labelled(label, all_=False, eng=None):
@@ -1209,10 +1210,25 @@ def cmd_stop(a):
     docker("stop", pick(a.name), check=True)
 
 
+def running_tools():
+    """The agents this project has a running container for (opencode first, then in TOOL_NAMES order)."""
+    if DRY:
+        return []
+    found = {lab.get("openjail.tool") or "opencode" for _, lab, _ in labelled(f"openjail.project={PRJ.hash}")}
+    return [t for t in TOOL_NAMES if t in found]
+
+
 def cmd_reload(a):
-    for name in project_containers():
-        docker("stop", name, check=True)
-    start_server(a)
+    """Restart with the current config. --claude/--pi: that agent's container only; neither: every running container
+    of the project, each with its own agent (none running: start the default one)."""
+    global TOOL
+    tools = [TOOL] if a.claude or a.pi else running_tools() or [TOOL]
+    image = a.image
+    for t in tools:
+        TOOL, a.image = t, image  # run_args replaces a.image by the project image: start each from the base one
+        for name in project_containers():
+            docker("stop", name, check=True)
+        start_server(a)
 
 
 def cmd_restart(a):

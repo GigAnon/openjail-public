@@ -63,7 +63,7 @@ openjail [opts] opencode [opencode args]
 openjail serve               # detached container + opencode background service (no-op if running)
 openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
-openjail reload              # stop + serve: applies config changes
+openjail reload              # stop + serve every running container of the project (--pi/--claude: that one only): applies config changes
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
