@@ -1066,6 +1066,7 @@ def pi_settings(a, agent):
     pkgs = settings.get("packages") or []
     named = {(p if isinstance(p, str) else p.get("source", "")).rstrip("/") for p in pkgs}
     settings["packages"] = [f"{PI_PREFIX}/{n}" for n in baked if f"{PI_PREFIX}/{n}" not in named] + pkgs
+    settings.setdefault("enableInstallTelemetry", False)  # PI_TELEMETRY=0 (image env) decides; [env] can change it
     out = agent / "settings.json"
     if out.is_symlink() or out.is_dir():
         sys.exit(f"{out}: expected a plain file")

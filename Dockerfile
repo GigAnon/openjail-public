@@ -69,7 +69,7 @@ RUN set -e; [ -n "$CLAUDE" ] || exit 0; \
     apt-get update; apt-get install -y --no-install-recommends "claude-code${CLAUDE_VERSION:+=$CLAUDE_VERSION}"; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /etc/claude-code; \
-    printf '{\n  "disableRemoteControl": true,\n  "env": { "DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1" }\n}\n' \
+    printf '{\n  "disableRemoteControl": true,\n  "env": { "DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1" }\n}\n' \
         > /etc/claude-code/managed-settings.json; \
     claude --version
 
@@ -109,6 +109,12 @@ RUN set -e; command -v opencode >/dev/null || exit 0; export HOME=/tmp/seedhome;
       printf '{\n  "subagents": {\n    "guidance": false\n  }\n}\n' > /opt/openjail/seed/.config/opencode-cockpit/config.json;; esac; \
     chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
 
-ENV HOME=/home/openjail DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
+# No telemetry, no update checks, by default (a user's [env] can still override): Claude Code's nonessential traffic
+# (telemetry, error reports, feedback, release notes; also in its managed settings), Pi's install telemetry and
+# version check, opencode's update check, and DO_NOT_TRACK for the CLIs that honour it (agents run npm & co.).
+# opencode has no analytics; its model catalog fetch stays (cloud providers need it). OpenChamber has none either;
+# openjail points its update checks at a dead end when it starts it.
+ENV HOME=/home/openjail DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 OPENCODE_DISABLE_AUTOUPDATE=1 DO_NOT_TRACK=1
 WORKDIR /workspace
 CMD ["bash"]
