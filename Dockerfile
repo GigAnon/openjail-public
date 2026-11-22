@@ -80,20 +80,26 @@ COPY --from=pi /opt/openjail/pi /opt/openjail/pi
 RUN set -e; [ -x /opt/openjail/pi/bin/node ] || { rmdir /opt/openjail/pi /opt/openjail 2>/dev/null; exit 0; }; \
     ln -s /opt/openjail/pi/bin/node /usr/local/bin/node; \
     ln -s /opt/openjail/pi/node_modules/.bin/pi /usr/local/bin/pi; \
+    printf '%s\n' '#!/bin/sh' '# OpenChamber checks for an opencode binary at start, even when it only connects to a server' \
+      '# (here openjail'"'"'s Pi connector). It gets this one: the version the connector reports, nothing else.' \
+      'case "$1" in --version|-v) echo "${OPENJAIL_OPENCODE_COMPAT:-0.0.0}" ;;' \
+      '  *) echo "no opencode here: OpenChamber reaches Pi through openjail'"'"'s connector" >&2; exit 1 ;; esac' \
+      > /opt/openjail/pi/bin/opencode-stub; chmod 755 /opt/openjail/pi/bin/opencode-stub; \
     node --version; pi --version
 
 # The image is user-agnostic: openjail runs it with --user <host uid:gid>.
 # /home/opencode is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
 RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
 
-COPY --chmod=755 opencode /usr/local/bin/opencode
+# opencode, or nothing for a Pi-only image (`openjail --pi build`).
+COPY --chmod=755 bin/ /usr/local/bin/
 
 # Baked plugins (offline-ready): `plugin add` into a throwaway HOME, keep its config entry and npm cache.
 # openjail copies /opt/openjail/seed into the project's home at start. Build with --plugin SPEC to change the set.
 # cockpit's "run subagents in the background" guidance is switched off by default (it misleads the agents).
 ARG PLUGINS="opencode-cockpit@0.11.2"
 LABEL openjail.plugins="$PLUGINS"
-RUN set -e; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HOME/.config/opencode" \
+RUN set -e; command -v opencode >/dev/null || exit 0; export HOME=/tmp/seedhome; mkdir -p "$HOME/.cache/opencode/npm" "$HOME/.config/opencode" \
     /opt/openjail/seed/.cache/opencode /opt/openjail/seed/.config; \
     for p in $PLUGINS; do opencode plugin add "$p"; done; \
     cp -a "$HOME/.cache/opencode/npm" /opt/openjail/seed/.cache/opencode/; \

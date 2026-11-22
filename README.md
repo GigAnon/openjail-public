@@ -56,6 +56,7 @@ to rebuild the image, which needs the network.
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
 #   --pi-package NAME@X.Y.Z (repeatable, implies --pi) bakes one more Pi package
+#   openjail --pi build: Pi only, no opencode (openjail/opencode:pi-<Pi version>; opencode commands refuse it)
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
@@ -183,7 +184,9 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
 
 ## Pi (experimental)
 
-[Pi](https://pi.dev) is a minimal agent harness that relies on extensions. `openjail build --pi` adds Pi and the
+[Pi](https://pi.dev) is a minimal agent harness that relies on extensions. `openjail build --pi` adds Pi to the
+opencode image; `openjail --pi build` makes a Pi-only image, without opencode and its plugins (1.33 GB instead of
+1.71 GB; opencode commands then refuse to start, `openjail --pi ...` is the way in). Both add Pi and the
 extensions listed in `pi/package.json` to the image, with versions fixed by `pi/package-lock.json`: subagents
 ([`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents), with nesting), permissions
 ([`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system))
@@ -247,7 +250,8 @@ at run time.
   pi-permission-system's prompts). Checked with OpenChamber 2.7.0 and `tests/pi/openchamber_check.py`: workspace, chat, tool calls, a
   `pi-permission-system` "ask" shown as OpenChamber's own permission card and answered from it, also when it comes from
   a nested subagent two levels down; `Agent` calls shown as task cards. Not there: revert and branch switching (Pi's RPC has no tree navigation), todos, sharing.
-- Size: Pi, its packages and Node.js add about 430 MB (uncompressed) to the image.
+- Size: Pi, its packages and Node.js add about 430 MB (uncompressed) to the image; a Pi-only image (`openjail --pi
+  build`) leaves out opencode's binary and plugin seed instead.
 - Test: `tests/pi/run.sh` runs Pi in a throwaway jail against a scripted model (`tests/pi/fake_openai.py`): reviewer
   agent denied `sed -i`, `bash -c`, and `edit`; parent allowed; your read-only permission config; planted extension
   removed; settings rewritten.
