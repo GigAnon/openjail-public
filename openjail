@@ -4,6 +4,7 @@
 import argparse
 import base64
 import contextlib
+import difflib
 import glob
 import gzip
 import hashlib
@@ -1143,6 +1144,27 @@ def follow_running():
         TOOL = others[0]
 
 
+GIT_IDENTITY = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+
+
+def git_identity_problems(env):
+    """What is wrong with the git identity in [env]: a name one letter away from GIT_AUTHOR_*/GIT_COMMITTER_*
+    (never read), or some of the four set but not all (git falls back to the home's config, which each agent's home
+    has its own of, and fails without one)."""
+    out = []
+    for k in env:
+        if k not in GIT_IDENTITY:
+            near = difflib.get_close_matches(k, GIT_IDENTITY, n=1, cutoff=0.9)
+            if near:
+                out.append(f"{k} is not read by git: {near[0]}?")
+    have = [k for k in GIT_IDENTITY if k in env]
+    if have and len(have) < 4:
+        out.append("missing " + ", ".join(k for k in GIT_IDENTITY if k not in env) +
+                   ": set all four, or git falls back to the agent's home (Pi, opencode and Claude Code each have "
+                   "their own) and fails where it has none")
+    return out
+
+
 def pick(name, follow=False):
     """The project's running container for TOOL. follow (commands that work with any agent: bash, exec, chamber's
     stop/status/logs): with no --claude/--pi and nothing running for TOOL, take the one other agent that runs,
@@ -1184,6 +1206,8 @@ def start_server(a):
         print(f"already running: {running[0]}")
         check_fingerprint(a, running[0])
         return running[0]
+    for msg in git_identity_problems(PRJ.cfg.get("env", {})):
+        print(f"warning: openjail.toml [env]: {msg}", file=sys.stderr)
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
     if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
@@ -1773,6 +1797,8 @@ def doctor_project(d, a, docker_ok):
     if env.get("GIT_AUTHOR_NAME") == "Your Name" or env.get("GIT_AUTHOR_EMAIL") == "you@example.com":
         d.say("WARN", "git identity", "still the template's placeholder",
               "set GIT_AUTHOR_*/GIT_COMMITTER_* in openjail.toml (or git config on the host before openjail init)")
+    for msg in git_identity_problems(env):
+        d.say("WARN", "git identity", f"openjail.toml [env]: {msg}")
     gpu = a.gpu or PRJ.cfg.get("gpu")
     if gpu == "amd":
         miss = [p for p in ("/dev/kfd", "/dev/dri") if not Path(p).exists()]
