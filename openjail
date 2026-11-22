@@ -32,7 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 IMAGE = "openjail/opencode"
 PLUGIN_DIRS = ("plugin", "plugins")
-HOME = "/home/opencode"
+HOME = "/home/openjail"  # every agent's home; images have /home/opencode -> here for old paths
 BIN_URL = "https://opencode.ai/files/bin/{v}/opencode-linux-x64.tar.gz"
 DRY = False
 READONLY = False  # `info`: nothing created, written, built or started
@@ -871,12 +871,12 @@ def identity_mounts(uid, gid):
     """A name for the host uid inside the container (the rootfs is read-only, so mount generated files)."""
     pw, gr = identity_paths(uid, gid)
     pw.parent.mkdir(parents=True, exist_ok=True)
-    # with rootless Docker uid 0 is the user: list opencode first so that uid 0 resolves to it
-    me, root = f"opencode:x:{uid}:{gid}:opencode:{HOME}:/bin/bash\n", "root:x:0:0:root:/root:/bin/bash\n"
+    # with rootless Docker uid 0 is the user: list openjail first so that uid 0 resolves to it
+    me, root = f"openjail:x:{uid}:{gid}:openjail:{HOME}:/bin/bash\n", "root:x:0:0:root:/root:/bin/bash\n"
     pw.write_text((me + root if uid == 0 else root + me) + "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
-    gme, groot = f"opencode:x:{gid}:\n", "root:x:0:\n"
+    gme, groot = f"openjail:x:{gid}:\n", "root:x:0:\n"
     gr.write_text((gme + groot if gid == 0 else groot + gme) + "nogroup:x:65534:\n")
-    return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=opencode"]
+    return ["-v", f"{pw}:/etc/passwd:ro", "-v", f"{gr}:/etc/group:ro", "-e", "USER=openjail"]
 
 
 def fingerprint(a):

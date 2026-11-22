@@ -13,7 +13,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Python environment. Install under /opt: /home/opencode and /tmp are per-project volumes that mask whatever
+# 2. Python environment. Install under /opt: /home/openjail and /tmp are per-project volumes that mask whatever
 #    the image holds there. Debian's python is externally managed (PEP 668), hence the venv.
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/venv \
@@ -30,4 +30,4 @@ ENV PATH=/opt/venv/bin:$PATH
 # ENV PATH=/opt/tool/bin:$PATH
 
 # Do not set USER, ENTRYPOINT, WORKDIR or HOME (openjail manages them), and do not write to
-# /home/opencode, /workspace or /tmp: they are volumes or mounts at runtime.
+# /home/openjail, /workspace or /tmp: they are volumes or mounts at runtime.

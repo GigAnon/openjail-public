@@ -88,8 +88,9 @@ RUN set -e; [ -x /opt/openjail/pi/bin/node ] || { rmdir /opt/openjail/pi /opt/op
     node --version; pi --version
 
 # The image is user-agnostic: openjail runs it with --user <host uid:gid>.
-# /home/opencode is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
-RUN mkdir -p /home/opencode /workspace && chmod 0777 /home/opencode /workspace
+# /home/openjail is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
+# /home/opencode (the user's name before 2026-11) points there, for absolute paths saved by older versions.
+RUN mkdir -p /home/openjail /workspace && chmod 0777 /home/openjail /workspace && ln -s /home/openjail /home/opencode
 
 # opencode, or nothing for a Pi-only image (`openjail --pi build`).
 COPY --chmod=755 bin/ /usr/local/bin/
@@ -108,6 +109,6 @@ RUN set -e; command -v opencode >/dev/null || exit 0; export HOME=/tmp/seedhome;
       printf '{\n  "subagents": {\n    "guidance": false\n  }\n}\n' > /opt/openjail/seed/.config/opencode-cockpit/config.json;; esac; \
     chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
 
-ENV HOME=/home/opencode DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
+ENV HOME=/home/openjail DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
 WORKDIR /workspace
 CMD ["bash"]
