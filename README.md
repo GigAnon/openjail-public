@@ -363,10 +363,15 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
 - Read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, `--init`, `--pull never` (a missing image is an error, never
   a download). Network: Docker's default bridge; rootless Podman: a user-mode network per container. Under Podman also
   `--userns=keep-id` (rootless) and a seccomp profile that blocks new namespaces, like Docker's default.
+- No telemetry and no update checks by default: Claude Code's nonessential traffic is off (it otherwise sends logs to
+  Datadog), opencode's and Pi's update checks and Pi's install telemetry are off, `DO_NOT_TRACK=1` is set for the
+  tools that honour it. opencode and OpenChamber have no analytics; opencode still fetches its model catalog (cloud
+  providers need it). A variable in `[env]` overrides the image's (e.g. `DO_NOT_TRACK = ""`). The container user
+  is `openjail`, home `/home/openjail` (`/home/opencode` points there, for paths saved by older versions).
 - Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default. `/dev/shm` is 1 GiB
   (the engines' 64 MiB breaks Chromium/Electron, Python multiprocessing, PyTorch workers, NCCL).
 - Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
-  else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME) and
+  else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME), `pi-home/` (Pi's) and
   `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
   anything in it. Volumes live under `/var/lib/docker` and inherit its mount flags, so a `noexec` `/var` (seen on
   hardened hosts) broke opencode.
