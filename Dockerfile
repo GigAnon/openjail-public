@@ -2,8 +2,10 @@
 # context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, then
 # `--pi-package` ones (extra-packages, exact versions; the image keeps the resulting package-lock.json), applies
 # openjail's patches to installed packages (pi/patches/<scope>+<name>+<version>.patch, refused on another version),
-# and builds openchamber-pi-connector (connector/, a pinned commit plus openjail's patches; no runtime dependencies:
-# only its dist/ is kept). Only node (no npm) and the packages reach the image, under /opt/openjail/pi.
+# builds openchamber-pi-connector (connector/, GigAnon's fork at a pinned commit; no runtime dependencies: only its
+# dist/ is kept), and keeps the vendored themes (themes/, awesome-pi-themes' themes/*.json at a pinned commit) that
+# the installed Pi loads. Only node (no npm), the packages, the connector and the themes reach the image, under
+# /opt/openjail/pi.
 FROM debian:13-slim AS pi
 COPY pi/ /ctx/
 RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
@@ -32,6 +34,10 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
       PATH=/node/bin:$PATH npm ci --ignore-scripts --no-audit --no-fund; PATH=/node/bin:$PATH npm run build; \
       mkdir /opt/openjail/pi/openchamber-pi; cp -r dist package.json LICENSE README.md /opt/openjail/pi/openchamber-pi/; \
       cd /opt/openjail/pi; \
+    fi; \
+    if [ -d /ctx/themes ]; then \
+      /node/bin/node /ctx/themes/check-themes.mjs /ctx/themes/themes /opt/openjail/pi/themes "$(cat /ctx/themes/default)"; \
+      cp /ctx/themes/LICENSE /opt/openjail/pi/themes/LICENSE; \
     fi; \
     mkdir bin; cp /node/bin/node bin/; rm -rf /root/.npm
 

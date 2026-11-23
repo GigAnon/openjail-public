@@ -250,6 +250,10 @@ at run time.
   pi-permission-system's prompts). Checked with OpenChamber 2.7.0 and `tests/pi/openchamber_check.py`: workspace, chat, tool calls, a
   `pi-permission-system` "ask" shown as OpenChamber's own permission card and answered from it, also when it comes from
   a nested subagent two levels down; `Agent` calls shown as task cards. Not there: revert and branch switching (Pi's RPC has no tree navigation), todos, sharing.
+- Themes: the image carries the themes of [awesome-pi-themes](https://github.com/isashi/awesome-pi-themes) (MIT; its
+  `themes/` folder at a pinned commit, minus those the image's Pi rejects), and openjail's settings make
+  `verdigris-nocturne` the default. `"theme": "<name>"` in `pi/settings.json` picks another (any of them, Pi's own
+  `dark`/`light`/`system`, or one of yours in `pi/themes/`); `/settings` in Pi lists them.
 - Size: Pi, its packages and Node.js add about 430 MB (uncompressed) to the image; a Pi-only image (`openjail --pi
   build`) leaves out opencode's binary and plugin seed instead.
 - Test: `tests/pi/run.sh` runs Pi in a throwaway jail against a scripted model (`tests/pi/fake_openai.py`): reviewer

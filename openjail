@@ -64,6 +64,14 @@ PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
 PI_CONNECTOR_COMMIT = "f648c098102b05e024261712a59dd7a0bb97ea28"
 PI_CONNECTOR_TREE = "c1bfb8eeb62abde2c1ea891c31f97b245600b26d36b3dbb62a14048a2ff5bd6b"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
+# Pi themes: only the themes/ folder (and LICENSE, MIT) of isashi/awesome-pi-themes, pinned like the connector
+# (OPENJAIL_PI_THEMES_TARBALL: a local copy). Checked at build with the image's Pi (pi/check-themes.mjs): themes it
+# rejects are left out. PI_THEME_DEFAULT is the theme openjail sets unless the user's settings.json names one.
+PI_THEMES_REPO = "isashi/awesome-pi-themes"
+PI_THEMES_COMMIT = "a268b1aca442d348705e7733dc3db9af927079e0"
+PI_THEMES_TREE = "d92038e5d1b039158b5f33b510a989253482aaafeecf937423aff748aef72c8d"
+PI_THEMES_DIR = "/opt/openjail/pi/themes"
+PI_THEME_DEFAULT = "verdigris-nocturne"
 OPENCODE_ONLY = {"opencode", "web", "logs", "plugin", "reload-opencode", "export"}
 
 
@@ -329,24 +337,43 @@ def pi_tree_hash(root):
     return h.hexdigest()
 
 
-def pi_connector(d):
-    """The connector's source at the pinned commit, unpacked into d and checked."""
-    src = os.environ.get("OPENJAIL_PI_CONNECTOR_TARBALL")
-    data = Path(src).expanduser().read_bytes() if src else fetch(PI_CONNECTOR_URL.format(repo=PI_CONNECTOR_REPO, commit=PI_CONNECTOR_COMMIT))
+def pinned_tree(what, repo, commit, tree, env, d):
+    """A GitHub repo at a pinned commit (its codeload tarball, or the local copy named by $env), unpacked into d and
+    checked by the hash of its files (pi_tree_hash), whatever compressed the tarball."""
+    src = os.environ.get(env)
+    data = Path(src).expanduser().read_bytes() if src else fetch(PI_CONNECTOR_URL.format(repo=repo, commit=commit))
     with tempfile.TemporaryDirectory() as t:
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:
             for m in tf.getmembers():
                 if m.issym() or m.islnk() or m.name.startswith("/") or ".." in Path(m.name).parts:
-                    sys.exit(f"connector tarball: unexpected entry {m.name}")
+                    sys.exit(f"{what} tarball: unexpected entry {m.name}")
             tf.extractall(t, filter="data")  # no links out of t, no device files, no setuid
         tops = list(Path(t).iterdir())
         if len(tops) != 1 or not tops[0].is_dir():
-            sys.exit("connector tarball: expected one top folder")
+            sys.exit(f"{what} tarball: expected one top folder")
         got = pi_tree_hash(tops[0])
-        if got != PI_CONNECTOR_TREE:
-            sys.exit(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]}: files hash {got}, expected "
-                     f"{PI_CONNECTOR_TREE} (PI_CONNECTOR_TREE in openjail)")
+        if got != tree:
+            sys.exit(f"{what} {commit[:12]}: files hash {got}, expected {tree} (in openjail)")
         shutil.copytree(tops[0], d)
+
+
+def pi_connector(d):
+    """The connector's source at the pinned commit, unpacked into d and checked."""
+    pinned_tree("openchamber-pi-connector", PI_CONNECTOR_REPO, PI_CONNECTOR_COMMIT, PI_CONNECTOR_TREE,
+                "OPENJAIL_PI_CONNECTOR_TARBALL", d)
+
+
+def pi_themes(d):
+    """The vendored themes for the build stage: themes/*.json and LICENSE of the pinned commit, the checker script and
+    the default theme's name (the stage keeps the themes the image's Pi accepts)."""
+    with tempfile.TemporaryDirectory() as t:
+        pinned_tree("awesome-pi-themes", PI_THEMES_REPO, PI_THEMES_COMMIT, PI_THEMES_TREE,
+                    "OPENJAIL_PI_THEMES_TARBALL", Path(t) / "src")
+        shutil.copytree(Path(t) / "src" / "themes", d / "themes", ignore=lambda _, names: [n for n in names
+                                                                                     if not n.endswith(".json")])
+        shutil.copy(Path(t) / "src" / "LICENSE", d / "LICENSE")
+    shutil.copy(HERE / "pi" / "check-themes.mjs", d / "check-themes.mjs")
+    (d / "default").write_text(PI_THEME_DEFAULT + "\n")
 
 
 def pi_context(d, extra=()):
@@ -366,12 +393,15 @@ def pi_context(d, extra=()):
     (d / "node.tar.gz").write_bytes(data)
     print(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]} ({PI_CONNECTOR_REPO})")
     pi_connector(d / "connector")
+    print(f"Pi themes {PI_THEMES_COMMIT[:12]} ({PI_THEMES_REPO}), default {PI_THEME_DEFAULT}")
+    pi_themes(d / "themes")
     v, pkgs = pi_baked()
     pkgs = sorted({*pkgs, *(n for n, _ in extra)})
     print(f"Pi {v}; packages: {', '.join(pkgs)}" + (f" (added: {', '.join(f'{n}@{x}' for n, x in extra)})" if extra else ""))
     return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
             "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra),
-            f"openjail.pi.connector={PI_CONNECTOR_REPO}@{PI_CONNECTOR_COMMIT}"]
+            f"openjail.pi.connector={PI_CONNECTOR_REPO}@{PI_CONNECTOR_COMMIT}",
+            f"openjail.pi.themes={PI_THEMES_REPO}@{PI_THEMES_COMMIT}"]
 
 
 def cmd_build(a):
@@ -1067,6 +1097,10 @@ def pi_settings(a, agent):
     named = {(p if isinstance(p, str) else p.get("source", "")).rstrip("/") for p in pkgs}
     settings["packages"] = [f"{PI_PREFIX}/{n}" for n in baked if f"{PI_PREFIX}/{n}" not in named] + pkgs
     settings.setdefault("enableInstallTelemetry", False)  # PI_TELEMETRY=0 (image env) decides; [env] can change it
+    if image_labels(a.image).get("openjail.pi.themes"):  # the vendored themes, and openjail's default unless yours names one
+        themes = settings.get("themes") or []
+        settings["themes"] = themes if PI_THEMES_DIR in themes else [PI_THEMES_DIR] + themes
+        settings.setdefault("theme", PI_THEME_DEFAULT)
     out = agent / "settings.json"
     if out.is_symlink() or out.is_dir():
         sys.exit(f"{out}: expected a plain file")

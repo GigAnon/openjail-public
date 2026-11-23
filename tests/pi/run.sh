@@ -181,5 +181,27 @@ else
 fi
 rm -f "$J/pi/config.json" "$J/pi/.tool-state"
 
+# Vendored themes (images built with them): openjail's default in the generated settings, Pi's own loader finds it
+# with no diagnostics, and a theme named in the jail's settings.json wins.
+if docker image inspect "$IMAGE" -f '{{index .Config.Labels "openjail.pi.themes"}}' | grep -q awesome-pi-themes; then
+    cp "$J/pi/settings.json" "$T/settings.bak" 2>/dev/null
+    (cd "$J/workspace" && "$OJ" --pi --image "$IMAGE" exec true >/dev/null 2>&1)
+    stop_jail; (cd "$J/workspace" && "$OJ" --pi --image "$IMAGE" serve >/dev/null 2>&1)
+    probe=$(cd "$J/workspace" && "$OJ" --pi exec node --input-type=module -e '
+const { DefaultResourceLoader, SettingsManager } = await import("/opt/openjail/pi/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+const agentDir = process.env.HOME + "/.pi/agent", sm = SettingsManager.create("/workspace", agentDir);
+const rl = new DefaultResourceLoader({ cwd: "/workspace", agentDir, settingsManager: sm, noExtensions: true });
+await rl.reload(); const { themes, diagnostics } = rl.getThemes();
+console.log(sm.getTheme(), themes.some(t => t.name === sm.getTheme()), diagnostics.length);' 2>&1)
+    [ "$probe" = "verdigris-nocturne true 0" ] && pass "default theme verdigris-nocturne, loaded by Pi, no diagnostics" \
+        || fail "theme probe: $probe"
+    python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)) if __import__("os").path.exists(p) else {}; s["theme"]="dark"; json.dump(s,open(p,"w"))' "$J/pi/settings.json"
+    stop_jail; (cd "$J/workspace" && "$OJ" --pi --image "$IMAGE" serve >/dev/null 2>&1)
+    got=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["theme"])' "$H/.pi/agent/settings.json")
+    [ "$got" = dark ] && pass "a theme in the jail's settings.json wins" || fail "user theme: got $got"
+    if [ -f "$T/settings.bak" ]; then cp "$T/settings.bak" "$J/pi/settings.json"; else rm -f "$J/pi/settings.json"; fi
+    stop_jail
+fi
+
 [ $FAIL = 0 ] && echo "all passed" || echo "FAILURES"
 exit $FAIL
