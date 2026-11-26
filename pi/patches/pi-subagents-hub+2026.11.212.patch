@@ -20,6 +20,13 @@ Also: how long finished agents stay (two settings in subagents.json, kept by /ag
 - fleetLingerSeconds (default 4, the hub's own; 0 = until evicted): how long it stays in the fleet bar under the
   prompt. With only finished agents listed, the bar refreshes every 30 s instead of every 200 ms.
 
+Also: what a subagent's model sees. The hub runs the child on pi-durable and gave it only the prompt it builds itself
+(agent body, environment), so subagents had no skills list, no cwd section and, in replace mode, no AGENTS.md
+(@tintinweb/pi-subagents sends Pi's rendered prompt, which has the first two). Now:
+- the durable run gets the child Pi session's rendered prompt (the hub's prompt, then project context, skills, cwd);
+- replace-mode agents load the project's context files (AGENTS.md, CLAUDE.md, ~/.pi/agent/AGENTS.md), as Claude
+  Code's and opencode's subagents do; append mode already inherits them from the parent's prompt; isolated: none.
+
 diff --git a/dist/agent-manager.js b/dist/agent-manager.js
 --- a/dist/agent-manager.js
 +++ b/dist/agent-manager.js
@@ -75,6 +82,21 @@ diff --git a/dist/index.js b/dist/index.js
          setAgentMentions: setAgentMentionMode,
          setRememberAgents,
          setCacheRetention,
+diff --git a/dist/runner/runner-loader.js b/dist/runner/runner-loader.js
+--- a/dist/runner/runner-loader.js
++++ b/dist/runner/runner-loader.js
+@@ -77,7 +77,10 @@ export async function createRunnerResourceLoader(ctx, type, agentConfig, config,
+         noSkills,
+         noPromptTemplates: true,
+         noThemes: true,
+-        noContextFiles: true,
++        // openjail patch: replace-mode agents get the project's context files (AGENTS.md/CLAUDE.md), as
++        // Claude Code's and opencode's subagents do; append mode already inherits them with the parent's
++        // prompt, and an isolated agent gets none.
++        noContextFiles: isolated || config.promptMode === "append",
+         systemPromptOverride: () => systemPrompt,
+         appendSystemPromptOverride: () => [],
+     });
 diff --git a/dist/runner/runner-session.js b/dist/runner/runner-session.js
 --- a/dist/runner/runner-session.js
 +++ b/dist/runner/runner-session.js
@@ -140,6 +162,35 @@ diff --git a/dist/runner/runner-session.js b/dist/runner/runner-session.js
      if (session._extensionRunner?.emitBeforeAgentStart) {
          await session._extensionRunner.emitBeforeAgentStart({ prompt: "", messageType: "user" }, { cwd: effectiveCwd });
      }
+@@ -266,6 +300,16 @@ function orderCommittedToolResults(appends, history) {
+     }
+     return ordered;
+ }
++/** openjail patch: Pi's rendered system prompt for the child session, else the hub's own. */
++function renderedChildPrompt(session, systemPrompt) {
++    try {
++        const rendered = session.systemPrompt;
++        return typeof rendered === "string" && rendered.includes(systemPrompt) ? rendered : systemPrompt;
++    }
++    catch {
++        return systemPrompt;
++    }
++}
+ /**
+  * SRP Phase 5: Execute prompt using @earendil-works/pi-durable Harness with NodeExecutionEnv.
+  */
+@@ -723,7 +767,10 @@ async function executeDurableAgentPrompt(ctx, session, registry, prompt, type, e
+             agent: {
+                 model: modelRef,
+                 thinkingLevel: toolLoadout.thinkingLevel ?? undefined,
+-                instructions: systemPrompt,
++                // openjail patch: the prompt Pi rendered for the child session (the hub's prompt, then
++                // project context, skills, cwd), as @tintinweb/pi-subagents sends it; the hub's prompt
++                // alone left subagents without AGENTS.md and the skills list.
++                instructions: renderedChildPrompt(session, systemPrompt),
+                 // The observer supplies grace turns and aborts before hard-boundary tools.
+                 maxTurns: undefined,
+                 cwd: effectiveCwd,
 diff --git a/dist/settings.js b/dist/settings.js
 --- a/dist/settings.js
 +++ b/dist/settings.js
