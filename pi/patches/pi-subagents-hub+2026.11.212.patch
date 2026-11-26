@@ -27,6 +27,10 @@ Also: what a subagent's model sees. The hub runs the child on pi-durable and gav
 - replace-mode agents load the project's context files (AGENTS.md, CLAUDE.md, ~/.pi/agent/AGENTS.md), as Claude
   Code's and opencode's subagents do; append mode already inherits them from the parent's prompt; isolated: none.
 
+Also: an Agent call without `name` no longer gets a Docker-style name ("elated-johnson"): the agent goes by its
+type-derived handle (`reviewer`, `reviewer-2`), which the hub already shows and resolves when there is no alias;
+the result text names it ("Agent Name: reviewer-2") so the model can resume or steer it.
+
 diff --git a/dist/agent-manager.js b/dist/agent-manager.js
 --- a/dist/agent-manager.js
 +++ b/dist/agent-manager.js
@@ -228,6 +232,60 @@ diff --git a/dist/settings.js b/dist/settings.js
      if (s.agentMentions)
          appliers.setAgentMentions(s.agentMentions);
      if (typeof s.rememberAgents === "boolean")
+diff --git a/dist/tools/agent-tool-schema.js b/dist/tools/agent-tool-schema.js
+--- a/dist/tools/agent-tool-schema.js
++++ b/dist/tools/agent-tool-schema.js
+@@ -28,7 +28,7 @@ export function buildAgentToolParams(schedulingEnabled, worktreeIsolationEnabled
+             description: "A short (3-5 word) description of the task (shown in UI).",
+         }),
+         name: Type.Optional(Type.String({
+-            description: 'Optional memorable name for this agent (e.g. "auth-audit"). If omitted, a Docker-style name (e.g. "bold-curie") is automatically generated and returned in the output. The agent can be addressed by this name at prompts (@name), in steer_subagent, get_subagent_result, or in resume.',
++            description: 'Optional memorable name for this agent (e.g. "auth-audit"). If omitted, the agent goes by the handle of its type (e.g. "reviewer-2"), returned in the output. The agent can be addressed by this name at prompts (@name), in steer_subagent, get_subagent_result, or in resume.',
+         })),
+         subagent_type: Type.String({
+             description: `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
+diff --git a/dist/tools/agent-tool.js b/dist/tools/agent-tool.js
+--- a/dist/tools/agent-tool.js
++++ b/dist/tools/agent-tool.js
+@@ -85,9 +85,8 @@ export function createAgentTool(deps) {
+                 schedule: undefined,
+             };
+             const autoNamed = !params.name || params.name.trim() === "";
+-            if (autoNamed && !params.resume) {
+-                params.name = generateDockerName(manager.takenHandles?.());
+-            }
++            // openjail patch: no Docker-style name when the model gives none; the agent goes by its
++            // type-derived handle (`reviewer`, `reviewer-2`), which every surface already falls back to.
+             const rawType = params.subagent_type;
+             const dispatch = resolveSpawnType(rawType);
+             if (!dispatch.ok && !params.resume)
+@@ -319,7 +318,7 @@ export function createAgentTool(deps) {
+                 // A foreground resume settles inline; name the agent so the caller can
+                 // resume it again by the handle the fork assigns (a generated or given
+                 // name), never the internal record id.
+-                const resumedName = record.alias ?? existing.alias;
++                const resumedName = record.alias ?? existing.alias ?? record.handle;
+                 if (record.status === "error") {
+                     return textResult(`Agent failed: ${record.error}${resumedName ? `\nAgent: ${resumedName}` : ""}${partialOutputSuffix(record)}`, buildDetails(detailBaseFor(record), record, resumeState));
+                 }
+@@ -327,7 +326,7 @@ export function createAgentTool(deps) {
+             }
+             const backgroundResult = (id, record) => {
+                 const isQueued = record?.status === "queued";
+-                const agentName = record?.alias || params.name;
++                const agentName = record?.alias || params.name || record?.handle;
+                 return textResult(`${fallbackNote}Agent ${isQueued ? "queued" : reopenOptions ? "resumed from its saved session" : "started"} in background.\n` +
+                     `Agent ID: ${id}\n` +
+                     (agentName ? `Agent Name: ${agentName}\n` : "") +
+@@ -505,7 +504,7 @@ export function createAgentTool(deps) {
+             const record = fgResult.record;
+             const tokenText = formatLifetimeTokens(record);
+             const details = buildDetails(detailBaseFor(record), record, fgState, { tokens: tokenText });
+-            const agentName = record.alias || params.name;
++            const agentName = record.alias || params.name || record.handle;
+             if (record.status === "error") {
+                 return textResult(`${fallbackNote}Agent failed: ${record.error}${agentName ? `\nAgent: ${agentName}` : ""}${partialOutputSuffix(record)}`, details);
+             }
 diff --git a/dist/ui/fleet-list.js b/dist/ui/fleet-list.js
 --- a/dist/ui/fleet-list.js
 +++ b/dist/ui/fleet-list.js

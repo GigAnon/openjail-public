@@ -246,7 +246,8 @@ brings them back.
   the prompt for 72 hours instead of 10 minutes and 4 seconds (0 = until `/new`); then it is evicted, its conversation
   still reopenable with `/agents revive` or `@handle`. The same patch gives the hub's subagents what Pi renders for
   them (skills list, cwd) and, for `prompt_mode: replace` agents (the default), the project's AGENTS.md; append-mode
-  agents get it with the parent's prompt. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
+  agents get it with the parent's prompt. An agent the model does not name goes by its type (`reviewer`,
+  `reviewer-2`) rather than a random Docker-style name. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
   requests actually run at once is the LLM server's slot count. Nesting: an agent file with `allowed_subagents:
   reviewer, implementer` (or `all`) gets its own `Agent` tool for those types.
 - **Subagents and permissions:** openjail's patch to `@tintinweb/pi-subagents` makes it announce its child sessions
