@@ -170,7 +170,7 @@ python3 - "$H/.pi/agent/settings.json" <<'EOF' && pass "settings.json rewritten 
 import json, sys
 s = json.load(open(sys.argv[1]))
 assert "evil" not in s and s["defaultModel"] == "fake"
-assert any(p.endswith("@tintinweb/pi-subagents") for p in s["packages"]), s
+assert any(p.endswith(("@tintinweb/pi-subagents", "pi-subagents-hub")) for p in s["packages"]), s
 EOF
 echo '{}' > "$J/pi/config.json"; touch "$J/pi/.tool-state"
 w=$(cd "$J/workspace" && "$OJ" --pi doctor 2>&1)

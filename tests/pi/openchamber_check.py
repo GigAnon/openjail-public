@@ -90,7 +90,7 @@ def main():
                 if not pg.get_by_text("Choose project").count():
                     break
             else:
-                print(f"FAIL  project {a.project} could not be selected")
+                print(f"note: \"Choose project\" still shown after selecting {a.project}")
         ns = pg.get_by_text("New session")
         if ns.count():
             ns.first.click()

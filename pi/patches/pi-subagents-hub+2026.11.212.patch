@@ -1,0 +1,79 @@
+openjail patch for pi-subagents-hub 2026.11.212 (applied in the Pi build stage, `patch -p1` in the package folder;
+the build fails if the installed version differs, so a version bump means re-checking this). The hub ships compiled
+JavaScript only, so this patches dist/.
+
+Same change as the one for @tintinweb/pi-subagents (the hub is a fork of it): implements the subagent adapter
+convention of @gotgenes/pi-permission-system (its docs/subagent-integration.md) where the hub creates a child session:
+- subagents:child:session-created { sessionId, parentSessionId } synchronously before bindExtensions(), so the
+  permission extension's instance in the child applies the agent's `permission:` frontmatter and forwards `ask` to
+  the parent's UI instead of denying it;
+- subagents:child:bound after bindExtensions() resolves (the unguarded-child alarm);
+- subagents:child:disposed when the child session is disposed.
+Nested children are announced with the top-level session as parent (it has the UI that answers asks).
+Also records the agent's name as an `active_agent` session entry: the hub runs the prompt on pi-durable, so the
+<active_agent> tag in its system prompt never reaches the Pi session the permission extension reads.
+
+--- a/dist/runner/runner-session.js
++++ b/dist/runner/runner-session.js
+@@ -24,6 +24,8 @@
+ import { prepareAgentSystemPrompt, } from "./runner-prompt.js";
+ import { getRememberAgents, resolveDefaultModel, resolveEffectiveMaxTurns, } from "./runner-settings.js";
+ import { buildSessionToolLoadout, resolveRunModel, } from "./runner-tools.js";
++/** Child session id -> the top-level session its permission asks go to (openjail patch). */
++const childRoots = new Map();
+ /**
+  * Open an agent's saved session to continue it — or a copy of it, when the
+  * session belongs to another parent.
+@@ -82,6 +84,33 @@
+         sessionOpts.thinkingLevel = restoredThinkingLevel;
+     }
+     const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
++    // Subagent adapter convention (@gotgenes/pi-permission-system, docs/subagent-integration.md): announce the child
++    // synchronously before binding, so the permission extension's instance in the child knows it is one (per-agent
++    // `permission:` frontmatter, `ask` forwarded to the parent's UI instead of denied); `bound` once its extensions are
++    // up; `disposed` when the session goes. Asks go to the session announced as parent, which must have a UI: for a
++    // nested child that is the top-level session, not the delegating subagent. (openjail patch)
++    const childSessionId = session.sessionId;
++    const directParent = ctx.sessionManager?.getSessionId?.();
++    const parentSessionId = directParent === undefined ? undefined : (childRoots.get(directParent) ?? directParent);
++    if (parentSessionId !== undefined)
++        childRoots.set(childSessionId, parentSessionId);
++    const announce = (channel, data) => {
++        try {
++            options.pi.events.emit(channel, data);
++        }
++        catch { /* a broadcast never breaks a run */ }
++    };
++    announce("subagents:child:session-created", { sessionId: childSessionId, ...(parentSessionId ? { parentSessionId } : {}) });
++    const disposeSession = session.dispose.bind(session);
++    let announcedDisposed = false;
++    session.dispose = () => {
++        if (!announcedDisposed) {
++            announcedDisposed = true;
++            childRoots.delete(childSessionId);
++            announce("subagents:child:disposed", { sessionId: childSessionId });
++        }
++        return disposeSession();
++    };
+     installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
+     const effectiveModel = options.resumeSessionFile !== undefined
+         ? (restoredModel ?? session.model ?? resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model))
+@@ -91,6 +120,10 @@
+         : thinkingLevel;
+     const baseSessionName = agentConfig?.name ?? type;
+     session.setSessionName(options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName);
++    // The agent's name for pi-permission-system: it reads the newest `active_agent` session entry (or an
++    // <active_agent> tag in the session's system prompt, which on the durable engine never reaches the Pi session).
++    // Without it the agent's `permission:` frontmatter is not applied and the parent's policy decides. (openjail patch)
++    sessionManager.appendCustomEntry?.("active_agent", { name: baseSessionName });
+     let requiredBindingError;
+     await session.bindExtensions({
+         onError: (err) => {
+@@ -105,6 +138,7 @@
+     });
+     if (requiredBindingError)
+         throw requiredBindingError;
++    announce("subagents:child:bound", { sessionId: childSessionId, ...(parentSessionId ? { parentSessionId } : {}) });
+     if (session._extensionRunner?.emitBeforeAgentStart) {
+         await session._extensionRunner.emitBeforeAgentStart({ prompt: "", messageType: "user" }, { cwd: effectiveCwd });
+     }

@@ -1068,10 +1068,12 @@ PI_UNINSTALLABLE_FIX = ("bake it: `openjail build --pi --pi-package NAME@X.Y.Z`,
 
 
 PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
-# @tintinweb/pi-subagents' defaults when the pi config folder has no subagents.json: an Agent call that does not say
+# The subagent extension's defaults (@tintinweb/pi-subagents, or its fork pi-subagents-hub: same subagents.json) when
+# the pi config folder has no subagents.json: an Agent call that does not say
 # runs in the foreground (its default is background, Claude Code style), and the workflow tool's ~4k-token script
 # reference stays in its skill until the model reads it (local models pay for every tool-spec token).
 PI_SUBAGENTS_DEFAULT = {"backgroundByDefault": False, "workflowToolExposure": "skill"}
+PI_SUBAGENT_PKGS = {"@tintinweb/pi-subagents", "pi-subagents-hub"}
 
 
 def pi_settings(a, agent):
@@ -1109,7 +1111,7 @@ def pi_settings(a, agent):
         sys.exit(f"{out}: expected a plain file")
     out.write_text(json.dumps(settings, indent=2) + "\n")
     subs = agent / "subagents.json"
-    if "@tintinweb/pi-subagents" in baked and not (root and (root / "subagents.json").is_file()):
+    if PI_SUBAGENT_PKGS & set(baked) and not (root and (root / "subagents.json").is_file()):
         if subs.is_symlink() or subs.is_dir():
             sys.exit(f"{subs}: expected a plain file")
         subs.write_text(json.dumps(PI_SUBAGENTS_DEFAULT, indent=2) + "\n")  # rewritten each start
