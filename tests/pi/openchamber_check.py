@@ -82,8 +82,15 @@ def main():
             pg.wait_for_timeout(wait)
 
         if a.project and pg.get_by_text("Choose project").count():  # no project selected: the session would run in
-            pg.get_by_text(a.project, exact=True).first.click()          # OpenChamber's chats folder, not /workspace
-            pg.wait_for_timeout(1500)
+            for _ in range(5):                                           # OpenChamber's chats folder, not /workspace
+                proj = pg.get_by_text(a.project, exact=True)             # (the list can still be loading: retry until
+                if proj.count():                                         # OpenChamber leaves "Choose project")
+                    proj.first.click()
+                pg.wait_for_timeout(1500)
+                if not pg.get_by_text("Choose project").count():
+                    break
+            else:
+                print(f"FAIL  project {a.project} could not be selected")
         ns = pg.get_by_text("New session")
         if ns.count():
             ns.first.click()

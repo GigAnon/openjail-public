@@ -1,4 +1,4 @@
-openjail patch for @tintinweb/pi-subagents 0.26.2 (applied in the Pi build stage, `patch -p1` in the package folder;
+openjail patch for @tintinweb/pi-subagents 0.26.3 (applied in the Pi build stage, `patch -p1` in the package folder;
 the build fails if the installed version differs, so a version bump means re-checking this).
 
 Implements the subagent adapter convention of @gotgenes/pi-permission-system (its docs/subagent-integration.md):
@@ -11,9 +11,10 @@ For nested children (allowed_subagents), parentSessionId is the top-level sessio
 must go to a session that serves them (has a UI), and a subagent has none. Without this patch, nested and direct
 subagents still get `permission:` deny rules, but every `ask` becomes a denial.
 
+diff -ru a/src/agent-runner.ts b/src/agent-runner.ts
 --- a/src/agent-runner.ts
 +++ b/src/agent-runner.ts
-@@ -804,6 +804,9 @@
+@@ -867,6 +867,9 @@
    return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
  }
  
@@ -23,7 +24,7 @@ subagents still get `permission:` deny rules, but every `ask` becomes a denial.
  export async function runAgent(
    ctx: ExtensionContext,
    type: SubagentType,
-@@ -1320,6 +1323,31 @@
+@@ -1383,6 +1386,31 @@
      options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
    );
  
@@ -55,7 +56,7 @@ subagents still get `permission:` deny rules, but every `ask` becomes a denial.
    // Bind extensions so that session_start fires and extensions can initialize
    // (e.g. loading credentials, setting up state). Tool gating already happened
    // at session construction via the `tools:` allowlist above — no separate
-@@ -1332,6 +1360,7 @@
+@@ -1395,6 +1423,7 @@
        });
      },
    });
@@ -63,3 +64,4 @@ subagents still get `permission:` deny rules, but every `ask` becomes a denial.
  
    // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
    // the ACTIVE set still needs managing: pi activates only its four default
+Only in b/src: agent-runner.ts.orig
