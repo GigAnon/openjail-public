@@ -96,8 +96,16 @@ cat > "$T/s1.json" <<'EOF'
    {"tool": "bash", "args": {"command": "echo parent-was-here > b.txt"}},
    {"text": "PARENT DONE"}]}]}
 EOF
+echo "AGENTS-MD-MARKER project rules" > "$J/workspace/AGENTS.md"
+mkdir -p "$J/pi/skills/probe-skill"
+printf -- '---\nname: probe-skill\ndescription: SKILL-LIST-MARKER a probe skill\n---\nbody\n' > "$J/pi/skills/probe-skill/SKILL.md"
 fake "$T/s1.json"
 out=$(pirun "please review")
+sysof() { python3 -c 'import json,sys; print(next((r["system"] for r in map(json.loads, open(sys.argv[1])) if r["rule"] == sys.argv[2]), ""))' "$T/rec.jsonl" "$1"; }
+sysof reviewer | grep -q SKILL-LIST-MARKER && pass "a nested subagent's prompt lists the skills" || fail "no skills list in the reviewer's prompt"
+if grep -q pi-subagents-hub <<<"$(docker image inspect -f '{{index .Config.Labels "openjail.pi.packages"}}' "$IMAGE")"; then
+    sysof reviewer | grep -q AGENTS-MD-MARKER && pass "hub: a nested subagent's prompt has AGENTS.md" || fail "hub: no AGENTS.md in the reviewer's prompt"
+fi
 [ "$out" = "PARENT DONE" ] && pass "pi -p runs in the jail" || { fail "pi -p output:"; sed 's/^/      /' "$T/pi.log"; }
 grep -q wrold "$J/workspace/a.txt" && pass "reviewer left a.txt alone" || fail "reviewer changed a.txt"
 grep -q '"last": "hello wrold' "$T/rec.jsonl" && pass "reviewer may cat" || fail "reviewer's cat did not run"
