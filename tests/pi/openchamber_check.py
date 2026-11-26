@@ -83,8 +83,12 @@ def main():
 
         if a.project and pg.get_by_text("Choose project").count():  # no project selected: the session would run in
             for _ in range(5):                                           # OpenChamber's chats folder, not /workspace
-                proj = pg.get_by_text(a.project, exact=True)             # (the list can still be loading: retry until
-                if proj.count():                                         # OpenChamber leaves "Choose project")
+                pg.get_by_text("Choose project").first.click()           # (the list can still be loading: retry until
+                pg.wait_for_timeout(800)                                 # OpenChamber leaves "Choose project"). The
+                proj = pg.get_by_role("menuitem", name=a.project)        # composer's picker, not the sidebar folder
+                if not proj.count():                                     # (clicking that only expands it)
+                    proj = pg.get_by_text(a.project, exact=True).last
+                if proj.count():
                     proj.first.click()
                 pg.wait_for_timeout(1500)
                 if not pg.get_by_text("Choose project").count():
