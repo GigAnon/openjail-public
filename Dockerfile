@@ -49,7 +49,7 @@ FROM debian:13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl git less procps ripgrep fd-find jq unzip zip \
+        bash ca-certificates curl git less procps ripgrep fd-find jq unzip zip tmux ncurses-term \
         python3 python3-pip python3-venv python-is-python3 file nano \
         xvfb xauth \
         libglib2.0-0t64 libgtk-3-0t64 libnss3 libnspr4 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 \
@@ -97,6 +97,8 @@ RUN set -e; [ -x /opt/openjail/pi/bin/node ] || { rmdir /opt/openjail/pi /opt/op
 # /home/openjail is replaced by the project's home directory at run time; 0777 keeps the bare image usable by any uid.
 # /home/opencode (the user's name before 2026-11) points there, for absolute paths saved by older versions.
 RUN mkdir -p /home/openjail /workspace && chmod 0777 /home/openjail /workspace && ln -s /home/openjail /home/opencode
+# `openjail pi` runs Pi in tmux (pi/tmux.conf in the repo).
+COPY tmux.conf /etc/openjail/tmux.conf
 
 # opencode, or nothing for a Pi-only image (`openjail --pi build`).
 COPY --chmod=755 bin/ /usr/local/bin/

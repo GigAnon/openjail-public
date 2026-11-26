@@ -429,6 +429,7 @@ def cmd_build(a):
                 (ctx / "bin" / "opencode").write_bytes(t.extractfile(m).read())
             tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
+        shutil.copy(HERE / "pi" / "tmux.conf", ctx / "tmux.conf")
         claude = TOOL == "claude" or a.with_claude
         pi = TOOL == "pi" or a.with_pi or bool(a.pi_package)
         pi_labels = pi_context(ctx / "pi", pi_extra(a.pi_package)) if pi else (ctx / "pi").mkdir() or []
@@ -447,7 +448,8 @@ def cmd_build(a):
                    *(x for l in pi_labels for x in ("--label", l)),
                    *(["--build-arg", f"CLAUDE_VERSION={a.claude_version}"] if claude and a.claude_version else []),
                    *(x for t in tags for x in ("-t", t)), *(x for l in labels for x in ("--label", l)),
-                   "--label", f"org.opencontainers.image.version={v}", str(ctx), check=True)
+                   "--label", f"org.opencontainers.image.version={v}", "--label", "openjail.tmux=1", str(ctx),
+                   check=True)
         build()
         if claude:  # the channel decides the version: read it, then label the image (every layer is cached)
             r = docker("run", "--rm", "--pull", "never", tags[0], "claude", "--version", capture_output=True, text=True)
@@ -482,6 +484,7 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 #                                     # an address is given ("ADDR:HOST_PORT:PORT"; [v6] for IPv6)
 # claude_config_dir = "~/.claude"     # --claude: host Claude Code config (settings, CLAUDE.md, agents, skills...)
 # pi_config_dir = "~/.pi/agent"       # --pi: Pi config; default: this jail's pi/ folder if it exists, else ~/.pi/agent
+# pi_tmux_prefix = "C-Space"           # `openjail pi` runs Pi in tmux: its prefix key (C-b is Pi's cursor-left)
 [env]
 PYTHONUNBUFFERED = "1"
 OPENCODE_DISABLE_FREE_MODELS = "1"
@@ -1126,6 +1129,12 @@ def image_labels(img):
     return (json.loads(r.stdout or "null") or {}) if r.returncode == 0 else {}
 
 
+def container_labels(name):
+    """A container's labels (its image's, plus openjail's own)."""
+    r = subprocess.run([engine(), "inspect", "-f", "{{json .Config.Labels}}", name], capture_output=True, text=True)
+    return (json.loads(r.stdout or "null") or {}) if r.returncode == 0 else {}
+
+
 def other_engine_guard():
     """One container per project and tool: refuse to start one while the other engine runs it (each engine sees only
     its own containers, and both would share the project's home)."""
@@ -1311,9 +1320,58 @@ def cmd_claude(a):
     exec_opencode(start_server(a), a.rest)
 
 
+PI_TMUX = ["tmux", "-L", "openjail-pi", "-f", "/etc/openjail/tmux.conf"]  # one server per container
+PI_TMUX_SESSION = "pi"
+# Pi options that print and exit: run directly, not in tmux (output and exit status reach the caller).
+PI_DIRECT = {"-p", "--print", "--mode", "--help", "-h", "--version", "-v", "--list-models", "--export"}
+
+
+def pi_windows(name):
+    """The Pi windows in the container's tmux session: [(index, name, command, alive)], [] if there is none."""
+    if DRY:
+        return []
+    r = subprocess.run([engine(), "exec", name, *PI_TMUX, "list-windows", "-t", PI_TMUX_SESSION, "-F",
+                        "#{window_index}|#{window_name}|#{pane_current_command}|#{?pane_dead,dead,running}"],
+                       capture_output=True, text=True)
+    return [tuple(l.split("|", 3)) for l in r.stdout.splitlines()] if r.returncode == 0 else []
+
+
 def cmd_pi(a):
-    """Pi in this project's container (started if needed); arguments after `pi` go to it."""
-    exec_opencode(start_server(a), a.rest)
+    """Pi in this project's container (started if needed), in a tmux session that outlives the terminal: reattach to
+    it, or start it. --new: another Pi window (with the arguments after it); --list: the Pi windows. Arguments go to
+    Pi; print-mode options, or no terminal, run Pi directly, outside tmux."""
+    rest = list(a.rest)
+    if "--list" in rest:
+        name = pick(None)
+        wins = pi_windows(name)
+        for i, n, cmd, state in wins:
+            print(f"{i}  {n}  {state}" + ("" if cmd in ("pi", "node") or state == "dead" else f" ({cmd})"))
+        if not wins:
+            print("no Pi running in tmux for this project (`openjail pi` starts one)")
+        return
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or PI_DIRECT & set(rest):
+        return exec_opencode(start_server(a), rest)
+    new = "--new" in rest
+    rest = [x for x in rest if x != "--new"]
+    name = start_server(a)
+    if not DRY and container_labels(name).get("openjail.tmux") != "1":  # an image built before: Pi without tmux
+        print("note: this image has no tmux for Pi (rebuild: `openjail build --pi`); running Pi directly", file=sys.stderr)
+        return exec_opencode(name, rest)
+    t = [engine(), "exec", "-w", PRJ.workdir, name, *PI_TMUX]
+    prefix = PRJ.cfg.get("pi_tmux_prefix", "C-Space")
+    if DRY:
+        return print(*t, "new-session", "-A", "-s", PI_TMUX_SESSION, "pi", *rest)
+    if subprocess.run(t + ["has-session", "-t", PI_TMUX_SESSION], capture_output=True).returncode != 0:
+        subprocess.run(t + ["new-session", "-d", "-s", PI_TMUX_SESSION, "-n", "pi", "-c", PRJ.workdir, "pi", *rest],
+                       check=True)
+        subprocess.run(t + ["set", "-g", "prefix", prefix, ";", "bind", prefix, "send-prefix"], check=True)
+    elif new or rest:  # arguments (--continue, --resume, a prompt...) start another Pi rather than being dropped
+        subprocess.run(t + ["new-window", "-t", PI_TMUX_SESSION + ":", "-n", "pi", "-c", PRJ.workdir, "pi", *rest],
+                       check=True)
+    term = os.environ.get("TERM") or "xterm-256color"
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):  # this terminal shows 24-bit colour: let tmux pass it
+        subprocess.run(t + ["set", "-as", "terminal-features", f",{term}:RGB"], check=True)
+    go(["exec", "-it", "-e", f"TERM={term}", "-w", PRJ.workdir, name, *PI_TMUX, "attach", "-t", PI_TMUX_SESSION])
 
 
 def cmd_serve(a):
@@ -1330,14 +1388,25 @@ def cmd_run(a):
     exec_opencode(start_server(a), [])
 
 
+def warn_pi_windows(name):
+    """Before stopping a container: the Pi sessions running in its tmux end with it (saved: /resume)."""
+    n = len(pi_windows(name))
+    if n:
+        print(f"{name}: ending {n} Pi window(s) running in tmux (sessions are saved: `/resume` in a new Pi)",
+              file=sys.stderr)
+
+
 def cmd_stop(a):
     """A named container; --claude/--pi: that agent's container; neither: every running container of the project."""
     if a.name or a.claude or a.pi:
-        return docker("stop", pick(a.name), check=True)
+        name = pick(a.name)
+        warn_pi_windows(name)
+        return docker("stop", name, check=True)
     names = [n for n, _, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else ["<container>"]
     if not names:
         sys.exit("nothing running for this project")
     for n in names:
+        warn_pi_windows(n)
         docker("stop", n, check=True)
 
 
@@ -1358,6 +1427,7 @@ def cmd_reload(a):
     for t in tools:
         TOOL, a.image = t, image  # run_args replaces a.image by the project image: start each from the base one
         for name in project_containers():
+            warn_pi_windows(name)
             docker("stop", name, check=True)
         start_server(a)
 

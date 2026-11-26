@@ -203,5 +203,23 @@ console.log(sm.getTheme(), themes.some(t => t.name === sm.getTheme()), diagnosti
     stop_jail
 fi
 
+# `openjail pi` in tmux (images built with it): Pi outlives its terminal, a plain `openjail pi` reattaches, --new and
+# arguments open another Pi window, --list shows them, print mode bypasses tmux, stop says what it ends.
+if docker image inspect "$IMAGE" -f '{{index .Config.Labels "openjail.tmux"}}' | grep -q 1; then
+    stop_jail
+    tty() { (cd "$J/workspace" && timeout -s KILL "$1" script -qc "stty cols 120 rows 40; $2" /dev/null >/dev/null 2>&1); }
+    nwin() { (cd "$J/workspace" && "$OJ" --pi pi --list 2>/dev/null) | grep -c running; }
+    tty 12 "'$OJ' --pi --image '$IMAGE' pi"
+    [ "$(nwin)" = 1 ] && pass "tmux: Pi keeps running after its terminal is killed" || fail "tmux: $(nwin) windows after the first start"
+    tty 8 "'$OJ' --pi pi"
+    [ "$(nwin)" = 1 ] && pass "tmux: a plain openjail pi reattaches (no new window)" || fail "tmux: reattach made $(nwin) windows"
+    tty 8 "'$OJ' --pi pi --new"; tty 8 "'$OJ' --pi pi --continue"
+    [ "$(nwin)" = 3 ] && pass "tmux: --new and arguments open more Pi windows" || fail "tmux: $(nwin) windows after --new, --continue"
+    v=$(cd "$J/workspace" && "$OJ" --pi pi --version 2>&1 | tail -1)
+    echo "$v" | grep -qE '^[0-9]+\.[0-9]+' && pass "tmux: print-mode options bypass tmux" || fail "tmux: --version gave $v"
+    w=$(cd "$J/workspace" && "$OJ" --pi stop 2>&1)
+    echo "$w" | grep -q "ending 3 Pi window" && pass "tmux: stop says which Pi windows end" || fail "tmux: stop said $w"
+fi
+
 [ $FAIL = 0 ] && echo "all passed" || echo "FAILURES"
 exit $FAIL

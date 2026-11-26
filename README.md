@@ -70,7 +70,7 @@ openjail plugin add SPEC...   # install a plugin in the container, print the ope
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
 openjail chamber [stop|status|logs]   # OpenChamber web UI (and its phone apps' server) inside the jail, see OpenChamber
 openjail claude [ARGS...]      # Claude Code instead of opencode (same image, built with --claude)
-openjail pi [ARGS...]          # Pi instead of opencode (same image, built with --pi), see Pi
+openjail pi [ARGS...]          # Pi instead of opencode (image built with --pi), in tmux: reattaches; see Pi
 openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin load)
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
 openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
@@ -195,6 +195,18 @@ SHA-256 checked) comes from nodejs.org; `npm ci --ignore-scripts` runs in a buil
 and the packages, no npm. `pi/patches/<scope>+<name>+<version>.patch` are openjail's changes to installed packages,
 applied in that stage (the build fails if the version no longer matches). Built-in MCP stays on; nothing is installed
 at run time.
+
+`openjail pi` runs Pi in a tmux session inside the container, so it keeps running when the terminal closes or SSH
+drops, like opencode V2's server: one tmux session per jail, one window per Pi. A plain `openjail pi` reattaches
+(or starts it); `openjail pi --new` opens another Pi window, and so do arguments (`openjail pi --continue`);
+`openjail pi --list` shows them from the host. The prefix key is Ctrl+Space (`pi_tmux_prefix` in openjail.toml;
+tmux's Ctrl+B is Pi's cursor-left): prefix `d` detaches, `w` lists, `n`/`p` switch, `c` opens a new Pi. Ctrl+C
+and Ctrl+D reach Pi as usual (exiting a Pi closes its window). A status line shows while more than one Pi runs; a
+Pi that exits with an error keeps its window, to read the message. Pi draws in 24-bit colour, passed on when your
+`COLORTERM` is `truecolor`/`24bit`, else converted to 256 colours; extended keys (Shift+Enter) and the clipboard
+over SSH (OSC 52) are set up. Print-mode options (`-p`, `--mode`, `--version`...) and runs without a terminal skip
+tmux. `openjail stop`/`reload` end the running Pis (they say how many); their sessions are saved, `/resume`
+brings them back.
 
 `openjail --pi run` (or `openjail pi [ARGS]`) starts a sleeping container and runs `pi` in it; `serve`, `join`,
 `exec`, `bash`, `stop`, `reload`, `info`, `doctor` work the same. Pi containers have their own name prefix and home
