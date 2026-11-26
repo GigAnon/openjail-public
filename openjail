@@ -1074,6 +1074,9 @@ PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
 # reference stays in its skill until the model reads it (local models pay for every tool-spec token).
 PI_SUBAGENTS_DEFAULT = {"backgroundByDefault": False, "workflowToolExposure": "skill"}
 PI_SUBAGENT_PKGS = {"@tintinweb/pi-subagents", "pi-subagents-hub"}
+# pi-subagents-hub, with openjail's patch: finished agents stay in the Agent Hub and the fleet bar for 72 hours (a
+# weekend run and some), instead of 10 minutes and 4 seconds; then they are evicted, still revivable from disk.
+PI_HUB_DEFAULT = {"evictAfterMinutes": 72 * 60, "fleetLingerSeconds": 72 * 3600}
 
 
 def pi_settings(a, agent):
@@ -1114,7 +1117,8 @@ def pi_settings(a, agent):
     if PI_SUBAGENT_PKGS & set(baked) and not (root and (root / "subagents.json").is_file()):
         if subs.is_symlink() or subs.is_dir():
             sys.exit(f"{subs}: expected a plain file")
-        subs.write_text(json.dumps(PI_SUBAGENTS_DEFAULT, indent=2) + "\n")  # rewritten each start
+        defaults = PI_SUBAGENTS_DEFAULT | (PI_HUB_DEFAULT if "pi-subagents-hub" in baked else {})
+        subs.write_text(json.dumps(defaults, indent=2) + "\n")  # rewritten each start
     perm = agent / "extensions" / "pi-permission-system" / "config.json"
     mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
     if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json

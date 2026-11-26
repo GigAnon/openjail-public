@@ -121,6 +121,10 @@ H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d
 python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if s.get("backgroundByDefault") is False else 1)' \
     "$H/.pi/agent/subagents.json" && pass "default subagents.json (foreground by default) in the Pi home" \
     || fail "no default subagents.json"
+if grep -q pi-subagents-hub <<<"$(docker image inspect -f '{{index .Config.Labels "openjail.pi.packages"}}' "$IMAGE")"; then
+    python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if (s.get("evictAfterMinutes"), s.get("fleetLingerSeconds")) == (4320, 259200) else 1)' \
+        "$H/.pi/agent/subagents.json" && pass "hub keeps finished agents 72 h (subagents.json)" || fail "hub retention not in subagents.json"
+fi
 
 # 1b. an ask rule in the nested reviewer, answered from the top-level session's UI (RPC), yes then no
 cat > "$T/s1b.json" <<'EOF'

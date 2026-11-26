@@ -13,9 +13,72 @@ Nested children are announced with the top-level session as parent (it has the U
 Also records the agent's name as an `active_agent` session entry: the hub runs the prompt on pi-durable, so the
 <active_agent> tag in its system prompt never reaches the Pi session the permission extension reads.
 
+Also: how long finished agents stay (two settings in subagents.json, kept by /agents → Settings):
+- evictAfterMinutes (default 10, the hub's own; 0 = until /new or the session ends): a finished agent whose result
+  was read keeps its record, so the Agent Hub and /agents still list it, for this long; after that it is evicted
+  (revivable from disk with /agents revive or @handle, as before);
+- fleetLingerSeconds (default 4, the hub's own; 0 = until evicted): how long it stays in the fleet bar under the
+  prompt. With only finished agents listed, the bar refreshes every 30 s instead of every 200 ms.
+
+diff --git a/dist/agent-manager.js b/dist/agent-manager.js
+--- a/dist/agent-manager.js
++++ b/dist/agent-manager.js
+@@ -43,6 +43,16 @@ export class AgentManager {
+      */
+     unsettled = new Set();
+     maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
++    /** openjail patch: minutes a finished, read record is kept (settings `evictAfterMinutes`, 0 = no limit). */
++    evictAfterMinutes = 10;
++    /** openjail patch: seconds a finished agent stays in the fleet list (settings `fleetLingerSeconds`, 0 = until evicted). */
++    fleetLingerSeconds = 4;
++    getEvictAfterMinutes() { return this.evictAfterMinutes; }
++    setEvictAfterMinutes(m) { this.evictAfterMinutes = m; }
++    getFleetLingerSeconds() { return this.fleetLingerSeconds; }
++    setFleetLingerSeconds(s) { this.fleetLingerSeconds = s; }
++    /** How long a finished agent stays in the fleet list, in ms (Infinity: until its record is evicted). */
++    fleetLingerMs() { return this.fleetLingerSeconds > 0 ? this.fleetLingerSeconds * 1000 : Infinity; }
+     get runningBackground() {
+         return this.pool.runningBackground;
+     }
+@@ -746,7 +756,9 @@ export class AgentManager {
+         void shutdownChildSession(session);
+     }
+     cleanup() {
+-        const cutoff = Date.now() - 10 * 60_000;
++        if (this.evictAfterMinutes === 0)
++            return;
++        const cutoff = Date.now() - this.evictAfterMinutes * 60_000;
+         for (const [id, record] of this.registry.agents) {
+             if (record.status === "running" || record.status === "queued" || record.status === "paused")
+                 continue;
+diff --git a/dist/commands/settings-descriptors.js b/dist/commands/settings-descriptors.js
+--- a/dist/commands/settings-descriptors.js
++++ b/dist/commands/settings-descriptors.js
+@@ -53,6 +53,8 @@ export function snapshotSettings(deps) {
+         uiStyle: deps.getUIStyle(),
+         viewerStyle: deps.getViewerStyle(),
+         fleetView: deps.isFleetViewEnabled(),
++        evictAfterMinutes: deps.manager.getEvictAfterMinutes?.(),
++        fleetLingerSeconds: deps.manager.getFleetLingerSeconds?.(),
+         agentMentions: deps.getAgentMentionMode(),
+         rememberAgents: getRememberAgents(),
+         workflowReference: deps.getWorkflowReference(),
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -276,6 +276,8 @@ export default function (pi) {
+         setToolDescriptionMode,
+         setWorkflowReference,
+         setFleetView: setFleetViewEnabled,
++        setEvictAfterMinutes: (m) => manager.setEvictAfterMinutes(m),
++        setFleetLingerSeconds: (s) => manager.setFleetLingerSeconds(s),
+         setAgentMentions: setAgentMentionMode,
+         setRememberAgents,
+         setCacheRetention,
+diff --git a/dist/runner/runner-session.js b/dist/runner/runner-session.js
 --- a/dist/runner/runner-session.js
 +++ b/dist/runner/runner-session.js
-@@ -24,6 +24,8 @@
+@@ -24,6 +24,8 @@ import { createRunnerResourceLoader, } from "./runner-loader.js";
  import { prepareAgentSystemPrompt, } from "./runner-prompt.js";
  import { getRememberAgents, resolveDefaultModel, resolveEffectiveMaxTurns, } from "./runner-settings.js";
  import { buildSessionToolLoadout, resolveRunModel, } from "./runner-tools.js";
@@ -24,7 +87,7 @@ Also records the agent's name as an `active_agent` session entry: the hub runs t
  /**
   * Open an agent's saved session to continue it — or a copy of it, when the
   * session belongs to another parent.
-@@ -82,6 +84,33 @@
+@@ -82,6 +84,33 @@ async function createDurableRegistryAndSession(params) {
          sessionOpts.thinkingLevel = restoredThinkingLevel;
      }
      const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
@@ -58,7 +121,7 @@ Also records the agent's name as an `active_agent` session entry: the hub runs t
      installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
      const effectiveModel = options.resumeSessionFile !== undefined
          ? (restoredModel ?? session.model ?? resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model))
-@@ -91,6 +120,10 @@
+@@ -91,6 +120,10 @@ async function createDurableRegistryAndSession(params) {
          : thinkingLevel;
      const baseSessionName = agentConfig?.name ?? type;
      session.setSessionName(options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName);
@@ -69,7 +132,7 @@ Also records the agent's name as an `active_agent` session entry: the hub runs t
      let requiredBindingError;
      await session.bindExtensions({
          onError: (err) => {
-@@ -105,6 +138,7 @@
+@@ -105,6 +138,7 @@ async function createDurableRegistryAndSession(params) {
      });
      if (requiredBindingError)
          throw requiredBindingError;
@@ -77,3 +140,90 @@ Also records the agent's name as an `active_agent` session entry: the hub runs t
      if (session._extensionRunner?.emitBeforeAgentStart) {
          await session._extensionRunner.emitBeforeAgentStart({ prompt: "", messageType: "user" }, { cwd: effectiveCwd });
      }
+diff --git a/dist/settings.js b/dist/settings.js
+--- a/dist/settings.js
++++ b/dist/settings.js
+@@ -24,6 +24,8 @@ const GRACE_TURNS_CEILING = 1_000;
+ const SUBAGENT_DEPTH_CEILING = 16;
+ /** Upper bound for `headlessWaitMinutes`: one day. */
+ export const MAX_HEADLESS_WAIT_MINUTES = 24 * 60;
++/** openjail patch: ceiling for evictAfterMinutes / fleetLingerSeconds (30 days). */
++export const MAX_RETENTION_MINUTES = 30 * 24 * 60;
+ /**
+  * Normalize a package gate: a boolean passes through, an array is trimmed to its
+  * non-empty string entries, a bare string becomes a one-entry allowlist, and
+@@ -126,6 +128,13 @@ function sanitize(raw) {
+     if (typeof r.fleetView === "boolean") {
+         out.fleetView = r.fleetView;
+     }
++    // openjail patch: how long finished agents stay. 0 = no limit (until /new).
++    if (Number.isInteger(r.evictAfterMinutes) && r.evictAfterMinutes >= 0 && r.evictAfterMinutes <= MAX_RETENTION_MINUTES) {
++        out.evictAfterMinutes = r.evictAfterMinutes;
++    }
++    if (Number.isInteger(r.fleetLingerSeconds) && r.fleetLingerSeconds >= 0 && r.fleetLingerSeconds <= MAX_RETENTION_MINUTES * 60) {
++        out.fleetLingerSeconds = r.fleetLingerSeconds;
++    }
+     // Was a boolean before the `model` mode existed. A hand-written or
+     // previously-written `true` means "on", which is now the default `model`.
+     if (typeof r.agentMentions === "boolean") {
+@@ -335,6 +344,10 @@ export function applySettings(s, appliers) {
+         appliers.setWorkflowReference(s.workflowReference);
+     if (typeof s.fleetView === "boolean")
+         appliers.setFleetView(s.fleetView);
++    if (typeof s.evictAfterMinutes === "number")
++        appliers.setEvictAfterMinutes?.(s.evictAfterMinutes);
++    if (typeof s.fleetLingerSeconds === "number")
++        appliers.setFleetLingerSeconds?.(s.fleetLingerSeconds);
+     if (s.agentMentions)
+         appliers.setAgentMentions(s.agentMentions);
+     if (typeof s.rememberAgents === "boolean")
+diff --git a/dist/ui/fleet-list.js b/dist/ui/fleet-list.js
+--- a/dist/ui/fleet-list.js
++++ b/dist/ui/fleet-list.js
+@@ -24,6 +24,8 @@ const FLEET_KEY = "fleet";
+ const MAX_AGENT_ROWS = 10;
+ /** Re-render cadence so elapsed/token stats tick while agents run. */
+ const TICK_MS = 200;
++/** openjail patch: re-render cadence while only finished agents are listed. */
++const IDLE_TICK_MS = 30_000;
+ /** How long a finished agent lingers in the list before it drops out. */
+ const FINISHED_LINGER_MS = 4000;
+ // Fleet-row format helpers moved to agent-widget (shared with the agent hub);
+@@ -208,8 +210,17 @@ export class FleetList {
+     }
+     /** Ensure the re-render timer is running (called when an agent spawns). */
+     ensureTimer() {
+-        if (!this.timer)
+-            this.timer = setInterval(() => this.update(), TICK_MS);
++        // openjail patch: finished agents can stay listed for hours (fleetLingerSeconds); with nothing
++        // running, nothing on the bar changes, so refresh slowly (only to drop rows whose linger ended).
++        const busy = this.manager.listAgents().some(a => a.status === "running" || a.status === "queued")
++            || this.workflows().some(run => run.status === "running");
++        const tick = busy ? TICK_MS : IDLE_TICK_MS;
++        if (this.timer && this.timerTick === tick)
++            return;
++        if (this.timer)
++            clearInterval(this.timer);
++        this.timerTick = tick;
++        this.timer = setInterval(() => this.update(), tick);
+     }
+     /**
+      * Called when an agent finishes. Re-expands the fleet if dismissed, and refreshes
+@@ -362,7 +373,7 @@ export class FleetList {
+         }
+         const eligible = all.filter(a => !a.workflowId && a.session && (a.status === "running" || a.status === "queued" || a.status === "paused"
+             || pinned.has(a.id)
+-            || (a.completedAt != null && now - a.completedAt < FINISHED_LINGER_MS)));
++            || (a.completedAt != null && now - a.completedAt < (this.manager.fleetLingerMs?.() ?? FINISHED_LINGER_MS))));
+         const nodes = buildAgentHierarchy(eligible, { sortRoots: true });
+         return nodes.map(n => ({
+             kind: "agent",
+@@ -413,7 +424,7 @@ export class FleetList {
+         return [...this.workflowSource()]
+             .filter(run => run.status === "running"
+             || run.status === "paused"
+-            || (run.completedAt != null && now - run.completedAt < FINISHED_LINGER_MS))
++            || (run.completedAt != null && now - run.completedAt < (this.manager.fleetLingerMs?.() ?? FINISHED_LINGER_MS)))
+             .sort((a, b) => a.startedAt - b.startedAt);
+     }
+     /**
