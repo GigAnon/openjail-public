@@ -78,7 +78,9 @@ def main():
                     f.write(json.dumps({"n": n, "rule": rule.get("name", i), "reply": reply,
                                         "tools": sorted(t.get("function", {}).get("name", "") for t in body.get("tools") or []),
                                         "last_role": last.get("role"),
-                                        "last": text_of(last.get("content"))[:2000]}) + "\n")
+                                        "last": text_of(last.get("content"))[:2000],
+                                        "system": " ".join(text_of(m.get("content")) for m in body.get("messages", [])
+                                                           if m.get("role") in ("system", "developer"))[:50000]}) + "\n")
             if "tool" in reply:
                 msg = {"role": "assistant", "content": None,
                        "tool_calls": [{"index": 0, "id": f"call_{n}", "type": "function",
