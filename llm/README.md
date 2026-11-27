@@ -153,6 +153,9 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   tokens are about one per 32x32 pixels; `image_min_tokens = 1024` is what llama-server recommends for Qwen-VL grounding.
 - **Unload** (the process ends) gives all VRAM back under ROCm and CUDA.
 - **Reasoning models** spend `max_tokens` on thinking first: clients need headroom.
+- **NVIDIA tensor split hanging at warmup** (both cards at 100%, no progress): the CUDA image has no NCCL, so llama.cpp
+  uses its own AllReduce through pinned host memory, which hung on a 3x RTX 6000 Ada host. `GGML_CUDA_ALLREDUCE = "none"`
+  in the model's or instance's `env` uses the generic exchange instead (works there); layer split is unaffected.
 - Known llama.cpp issues seen while testing (none blocking): MTP output can differ slightly from a run without it on
   quantized models (#25618); a reported decode slowdown past ~80K tokens with Qwen3.8 on some CUDA drivers (#27623; not
   seen on ROCm, 28-29 tok/s at 214K); garbage at 66-94K on RDNA4 with the raw `/completion` endpoint only (#30884);
