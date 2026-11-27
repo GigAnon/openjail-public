@@ -247,7 +247,8 @@ brings them back.
   still reopenable with `/agents revive` or `@handle`. The same patch gives the hub's subagents what Pi renders for
   them (skills list, cwd) and, for `prompt_mode: replace` agents (the default), the project's AGENTS.md; append-mode
   agents get it with the parent's prompt. An agent the model does not name goes by its type (`reviewer`,
-  `reviewer-2`) rather than a random Docker-style name. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
+  `reviewer-2`) rather than a random Docker-style name, and a subagent's `read` shrinks an image over the model's
+  limits (or converts a BMP) as the main agent's does. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
   requests actually run at once is the LLM server's slot count. Nesting: an agent file with `allowed_subagents:
   reviewer, implementer` (or `all`) gets its own `Agent` tool for those types.
 - **Subagents and permissions:** openjail's patch to `@tintinweb/pi-subagents` makes it announce its child sessions
