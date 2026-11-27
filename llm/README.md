@@ -54,7 +54,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 - **`pause?unload=1`** pauses, waits for running requests (`drain_timeout`), then unloads: one operation, so nothing
   reloads the model in between. Busy at the deadline: 409, still paused, model kept; `force=1` cuts running requests.
 - **Instances** (`[instances.<name>]`): several llama-servers in the one container, each with its own data port,
-  lease, loaded model and statistics, a subset of the `[models.*]`, and its own `env` (GPU selection) and `args`.
+  lease, loaded model and statistics, a subset of the `[models.*]`, its own `env` (GPU selection) and `args`, and optionally the typed model keys
+  (`ctx`, `parallel`, `kv`, `split`, `tensor_split`...), which then apply to all its models and win over theirs.
   `/gate/*` take `instance=`; pause, resume and unload without it act on every instance (leases all or nothing), load
   finds the instance from the model. `openjail llm status/pause/resume/unload/load/history/bench` take `--instance`.
   Without `[instances]`: one instance, as before. Details: [gate/API.md](gate/API.md#instances).

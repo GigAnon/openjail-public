@@ -26,7 +26,9 @@ phase>"|"mixed"}`, plus `"phases": {instance: phase}` with several instances.
 
 With `[instances.<name>]` tables, the gate runs one llama-server per instance, each with its own data port, pause
 lease, loaded model, statistics and history. An instance lists the `[models.*]` it may load (a model can be listed
-by several), its default model, its `env` (e.g. `HIP_VISIBLE_DEVICES`) and extra llama-server `args`. Without
+by several), its default model, its `env` (e.g. `HIP_VISIBLE_DEVICES`), extra llama-server `args`, and
+optionally typed model keys (`ctx`, `parallel`, `kv`, `split`...) that win over its models' own (the
+`meta` of `GET /v1/models` on its port shows the result). Without
 `[instances]`, there is one instance named `default` and the gate behaves as with api_version 2.
 
 - **Inference:** each data port serves its own instance. `GET /v1/models` lists that instance's models.
