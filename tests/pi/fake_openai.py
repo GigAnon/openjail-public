@@ -79,6 +79,8 @@ def main():
                                         "tools": sorted(t.get("function", {}).get("name", "") for t in body.get("tools") or []),
                                         "last_role": last.get("role"),
                                         "last": text_of(last.get("content"))[:2000],
+                                        "images": sum(1 for m in body.get("messages", []) if isinstance(m.get("content"), list)
+                                                      for c in m["content"] if isinstance(c, dict) and c.get("type") == "image_url"),
                                         "system": " ".join(text_of(m.get("content")) for m in body.get("messages", [])
                                                            if m.get("role") in ("system", "developer"))[:50000]}) + "\n")
             if "tool" in reply:

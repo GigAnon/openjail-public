@@ -53,7 +53,7 @@ trap cleanup EXIT
 mkdir -p "$J/pi/agents"
 cat > "$J/pi/models.json" <<EOF
 {"providers": {"fake": {"baseUrl": "http://host.docker.internal:$PORT/v1", "api": "openai-completions", "apiKey": "x",
-  "models": [{"id": "fake", "contextWindow": 262144, "maxTokens": 8192}]}}}
+  "models": [{"id": "fake", "input": ["text", "image"], "contextWindow": 262144, "maxTokens": 8192}]}}}
 EOF
 echo '{"defaultProvider": "fake", "defaultModel": "fake"}' > "$J/pi/settings.json"
 cat > "$J/pi/agents/reviewer.md" <<'EOF'
@@ -184,6 +184,23 @@ s = json.load(open(sys.argv[1]))
 assert "evil" not in s and s["defaultModel"] == "fake"
 assert any(p.endswith(("@tintinweb/pi-subagents", "pi-subagents-hub")) for p in s["packages"]), s
 EOF
+# a subagent reads an image over the model's limits (2048 px wide) and a BMP: both reach the model, shrunk or converted
+# (Pi's own read does it for tintinweb's subagents; the hub's pi-durable read needs openjail's patch)
+python3 "$HERE/make_images.py" "$J/workspace/wide.png" "$J/workspace/pic.bmp"
+printf -- '---\ndescription: looks at images\ntools: read\n---\nLOOKER-MARKER look at images.\n' > "$J/pi/agents/looker.md"
+cat > "$T/s3.json" <<'EOF'
+{"rules": [
+ {"name": "looker", "match": "LOOKER-MARKER", "replies": [{"tool": "read", "args": {"path": "wide.png"}}, {"tool": "read", "args": {"path": "pic.bmp"}}, {"text": "seen"}]},
+ {"name": "parent", "replies": [{"tool": "Agent", "args": {"subagent_type": "looker", "description": "look", "prompt": "go"}}, {"text": "PARENT DONE"}]}]}
+EOF
+fake "$T/s3.json"
+out=$(pirun "look")
+if python3 -c 'import json, sys; sys.exit(0 if max([r["images"] for r in map(json.loads, open(sys.argv[1])) if r["rule"] == "looker"] or [0]) == 2 else 1)' "$T/rec.jsonl"; then
+    pass "a subagent's read sends a too-wide PNG and a BMP to the model"
+else
+    fail "subagent image read: $(grep -o 'is an image[^<]*' "$T/rec.jsonl" | head -2)"
+fi
+rm -f "$J/workspace/wide.png" "$J/workspace/pic.bmp" "$J/pi/agents/looker.md"
 echo '{}' > "$J/pi/config.json"; touch "$J/pi/.tool-state"
 w=$(cd "$J/workspace" && "$OJ" --pi doctor 2>&1)
 if echo "$w" | grep -q "pi/config.json: Pi does not read it" && ! echo "$w" | grep -q ".tool-state"; then
