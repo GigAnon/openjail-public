@@ -88,9 +88,8 @@ openjail-llm, tensor split, llama-bench (no MTP), 2026-11-27:
 | 2 cards, `GGML_CUDA_ALLREDUCE=none` | 2321 | 40.5 |
 | 3 cards (no variable needed) | 3490 | 47.7 |
 
-On two cards, llama.cpp's own AllReduce (the default without NCCL) hangs at warmup on this host, with either of its
-paths; `GGML_CUDA_ALLREDUCE=none` (generic exchange) works. With three cards that AllReduce is not used (it supports
-exactly two devices), so the generic exchange applies by itself. Layer split works either way. The third card adds
+On two cards, the default exchange (NCCL: the image is built with it) hangs at warmup on this host;
+`GGML_CUDA_ALLREDUCE=none` (generic exchange) works. Three cards work with the default. Layer split works either way. The third card adds
 50% prefill and 18% generation.
 
 ## RTX A1000 laptop GPU (6 GB, sm_86)
