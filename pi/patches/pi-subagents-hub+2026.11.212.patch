@@ -36,6 +36,10 @@ image over the model's limits (2000x2000 or the byte cap) was refused ("no image
 it") and BMP could not be read, where the main agent's read shrinks it. The patch passes pi-durable's Photon
 processor (`createNodePhotonImages`, Photon is already a pi-durable dependency); without it, as before.
 
+Also: the Agent tool's details carry `childSessionId` / `childSessionFile`, the pi session the agent runs in, while
+it runs (progress updates) and in its result, so openchamber-pi-connector can link OpenChamber's task card to that
+session and nest it under its parent (as opencode's task tool does).
+
 diff --git a/dist/agent-manager.js b/dist/agent-manager.js
 --- a/dist/agent-manager.js
 +++ b/dist/agent-manager.js
@@ -279,7 +283,28 @@ diff --git a/dist/tools/agent-tool-schema.js b/dist/tools/agent-tool-schema.js
 diff --git a/dist/tools/agent-tool.js b/dist/tools/agent-tool.js
 --- a/dist/tools/agent-tool.js
 +++ b/dist/tools/agent-tool.js
-@@ -85,9 +85,8 @@ export function createAgentTool(deps) {
+@@ -16,6 +16,20 @@ import { getLifetimeCost } from "../usage.js";
+ import { renderAgentToolCall, renderAgentToolResult } from "./agent-tool-render.js";
+ import { buildAgentToolDescription, buildAgentToolParams } from "./agent-tool-schema.js";
+ import { resolveAndScopeModel } from "./subagent-tool-core.js";
++/**
++ * openjail patch: which pi session the agent runs in, in the tool's details (while it runs and in the result), so a
++ * client such as openchamber-pi-connector can show the call's own session (OpenChamber's task card) and nest it.
++ */
++function childSessionOf(rec) {
++    const manager = rec?.session?.sessionManager;
++    const id = manager?.getSessionId?.();
++    const file = manager?.getSessionFile?.();
++    return {
++        ...(typeof id === "string" ? { childSessionId: id } : {}),
++        ...(typeof file === "string" ? { childSessionFile: file } : {}),
++    };
++}
++
+ export function createAgentTool(deps) {
+     const { pi, manager, agentActivity, widget, fleet, scheduler, foregroundHandoffs, reloadCustomAgents, getBackgroundByDefault, isSchedulingEnabled, isWorktreeIsolationEnabled, isShowCostEnabled, getToolDescriptionMode, getDefaultJoinMode, resumeTurnLimit, startBackgroundResume, joinTurnGroup, resolveAgentRef, onPausedStateChanged, } = deps;
+     const description = buildAgentToolDescription({
+@@ -85,9 +99,8 @@ export function createAgentTool(deps) {
                  schedule: undefined,
              };
              const autoNamed = !params.name || params.name.trim() === "";
@@ -291,7 +316,24 @@ diff --git a/dist/tools/agent-tool.js b/dist/tools/agent-tool.js
              const rawType = params.subagent_type;
              const dispatch = resolveSpawnType(rawType);
              if (!dispatch.ok && !params.resume)
-@@ -319,7 +318,7 @@ export function createAgentTool(deps) {
+@@ -197,7 +210,7 @@ export function createAgentTool(deps) {
+             };
+             const detailBaseFor = (rec) => {
+                 if (!rec?.invocation)
+-                    return detailBase;
++                    return { ...detailBase, ...childSessionOf(rec) };
+                 const type = rec.type;
+                 const { modelName: recModelName, tags } = buildInvocationTags(rec.invocation);
+                 const recModeLabel = getPromptModeLabel(type);
+@@ -208,6 +221,7 @@ export function createAgentTool(deps) {
+                     subagentType: type,
+                     modelName: recModelName,
+                     tags: recTags.length > 0 ? recTags : undefined,
++                    ...childSessionOf(rec),
+                 };
+             };
+             if (params.schedule) {
+@@ -319,7 +333,7 @@ export function createAgentTool(deps) {
                  // A foreground resume settles inline; name the agent so the caller can
                  // resume it again by the handle the fork assigns (a generated or given
                  // name), never the internal record id.
@@ -300,7 +342,7 @@ diff --git a/dist/tools/agent-tool.js b/dist/tools/agent-tool.js
                  if (record.status === "error") {
                      return textResult(`Agent failed: ${record.error}${resumedName ? `\nAgent: ${resumedName}` : ""}${partialOutputSuffix(record)}`, buildDetails(detailBaseFor(record), record, resumeState));
                  }
-@@ -327,7 +326,7 @@ export function createAgentTool(deps) {
+@@ -327,7 +341,7 @@ export function createAgentTool(deps) {
              }
              const backgroundResult = (id, record) => {
                  const isQueued = record?.status === "queued";
@@ -309,7 +351,7 @@ diff --git a/dist/tools/agent-tool.js b/dist/tools/agent-tool.js
                  return textResult(`${fallbackNote}Agent ${isQueued ? "queued" : reopenOptions ? "resumed from its saved session" : "started"} in background.\n` +
                      `Agent ID: ${id}\n` +
                      (agentName ? `Agent Name: ${agentName}\n` : "") +
-@@ -505,7 +504,7 @@ export function createAgentTool(deps) {
+@@ -505,7 +519,7 @@ export function createAgentTool(deps) {
              const record = fgResult.record;
              const tokenText = formatLifetimeTokens(record);
              const details = buildDetails(detailBaseFor(record), record, fgState, { tokens: tokenText });
