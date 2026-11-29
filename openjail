@@ -1992,6 +1992,10 @@ def doctor_image(d, a):
     if TOOL == "claude" and labels.get("openjail.claude") != "1":
         d.say("FAIL", "image", "no Claude Code in it", "openjail build --claude")
     if TOOL == "opencode" and opencode_version(labels) is None:
+        if not TOOL_FLAG and labels.get("openjail.pi") == "1":
+            # a Pi-only image is built on purpose (openjail --pi build): not a problem unless opencode was asked for
+            d.say("INFO", "image", "Pi only: no opencode in it", "openjail --pi ... runs Pi; openjail doctor --pi checks for it")
+            return True
         d.say("FAIL", "image", "no opencode in it (Pi only)", "openjail --pi ... for Pi; openjail build for opencode")
         return False
     if TOOL == "pi" and labels.get("openjail.pi") != "1":
