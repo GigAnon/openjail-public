@@ -11,10 +11,14 @@ For nested children (allowed_subagents), parentSessionId is the top-level sessio
 must go to a session that serves them (has a UI), and a subagent has none. Without this patch, nested and direct
 subagents still get `permission:` deny rules, but every `ask` becomes a denial.
 
+Also: the Agent tool's details carry `childSessionId` / `childSessionFile`, the pi session the agent runs in, while
+it runs (progress updates) and in its result, so openchamber-pi-connector can link OpenChamber's task card to that
+session and nest it under its parent (as opencode's task tool does).
+
 diff -ru a/src/agent-runner.ts b/src/agent-runner.ts
 --- a/src/agent-runner.ts
 +++ b/src/agent-runner.ts
-@@ -867,6 +867,9 @@
+@@ -867,6 +867,9 @@ function reopenSession(file: string, parentSessionFile: string | undefined, sess
    return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
  }
  
@@ -24,7 +28,7 @@ diff -ru a/src/agent-runner.ts b/src/agent-runner.ts
  export async function runAgent(
    ctx: ExtensionContext,
    type: SubagentType,
-@@ -1383,6 +1386,31 @@
+@@ -1383,6 +1386,31 @@ export async function runAgent(
      options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
    );
  
@@ -56,7 +60,7 @@ diff -ru a/src/agent-runner.ts b/src/agent-runner.ts
    // Bind extensions so that session_start fires and extensions can initialize
    // (e.g. loading credentials, setting up state). Tool gating already happened
    // at session construction via the `tools:` allowlist above — no separate
-@@ -1395,6 +1423,7 @@
+@@ -1395,6 +1423,7 @@ export async function runAgent(
        });
      },
    });
@@ -64,4 +68,67 @@ diff -ru a/src/agent-runner.ts b/src/agent-runner.ts
  
    // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
    // the ACTIVE set still needs managing: pi activates only its four default
-Only in b/src: agent-runner.ts.orig
+diff -ru a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -218,6 +218,20 @@ function formatTaskNotification(record: AgentRecord, resultMaxLen: number, showC
+   ].filter(Boolean).join('\n');
+ }
+ 
++/**
++ * openjail patch: which pi session the agent runs in, in the tool's details (while it runs and in the result), so a
++ * client such as openchamber-pi-connector can show the call's own session (OpenChamber's task card) and nest it.
++ */
++function childSessionOf(rec: { session?: any } | undefined): Pick<AgentDetails, "childSessionId" | "childSessionFile"> {
++  const manager = rec?.session?.sessionManager;
++  const id: unknown = manager?.getSessionId?.();
++  const file: unknown = manager?.getSessionFile?.();
++  return {
++    ...(typeof id === "string" ? { childSessionId: id } : {}),
++    ...(typeof file === "string" ? { childSessionFile: file } : {}),
++  };
++}
++
+ /** Build AgentDetails from a base + record-specific fields. */
+ function buildDetails(
+   base: Pick<AgentDetails, "displayName" | "description" | "subagentType" | "modelName" | "tags">,
+@@ -238,6 +252,7 @@ function buildDetails(
+     durationMs: (record.completedAt ?? Date.now()) - record.startedAt,
+     status: record.status as AgentDetails["status"],
+     agentId: record.id,
++    ...childSessionOf(record),
+     error: record.error,
+     ...overrides,
+   };
+@@ -2140,8 +2155,8 @@ Terse command-style prompts produce shallow, generic work.
+        * agent TYPE, not the invocation, so tags taken straight from
+        * buildInvocationTags would silently drop `twin`.
+        */
+-      const detailBaseFor = (rec: AgentRecord | undefined): typeof detailBase => {
+-        if (!rec?.invocation) return detailBase;
++      const detailBaseFor = (rec: AgentRecord | undefined): typeof detailBase & Pick<AgentDetails, "childSessionId" | "childSessionFile"> => {
++        if (!rec?.invocation) return { ...detailBase, ...childSessionOf(rec) };
+         const type = rec.type;
+         const { modelName: recModelName, tags } = buildInvocationTags(rec.invocation);
+         const recModeLabel = getPromptModeLabel(type);
+@@ -2152,6 +2167,7 @@ Terse command-style prompts produce shallow, generic work.
+           subagentType: type,
+           modelName: recModelName,
+           tags: recTags.length > 0 ? recTags : undefined,
++          ...childSessionOf(rec),
+         };
+       };
+ 
+diff -ru a/src/ui/agent-widget.ts b/src/ui/agent-widget.ts
+--- a/src/ui/agent-widget.ts
++++ b/src/ui/agent-widget.ts
+@@ -88,6 +88,9 @@ export interface AgentDetails {
+   /** Estimated cost in USD; 0 when the model has no pricing data. */
+   cost?: number;
+   agentId?: string;
++  /** openjail patch: the pi session the agent runs in (its file too), for clients that show it (OpenChamber). */
++  childSessionId?: string;
++  childSessionFile?: string;
+   error?: string;
+ }
+ 
