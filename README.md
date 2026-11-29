@@ -1,7 +1,33 @@
 # openjail
 
-Run opencode v2 (or Claude Code) in a hardened per-project container, on rootless Podman or Docker. Stdlib-only
-Python, single file. `openjail llm` adds a local inference server for the jails (llama.cpp, see `llm/README.md`).
+Run coding agents (opencode v2, Pi or Claude Code) in a hardened per-project container, on rootless Podman or
+Docker, online or on an air-gapped host. One stdlib-only Python file; no daemon, no telemetry.
+
+- **Jail:** the project at `/workspace`, your uid, read-only rootfs, no capabilities, resource limits, per-project
+  home and `/tmp` under your own home directory.
+- **Offline:** `export` writes one bundle (script + images) for a machine with no network; nothing is ever pulled
+  at run time.
+- **Local LLM:** `openjail llm` runs llama.cpp in its own container behind a small gate (pause/unload leases,
+  several instances per host, config shared by the host's users). See `llm/README.md`.
+- **UIs:** the opencode TUI, its browser UI, or OpenChamber (desktop and phone) run inside the jail from your host's
+  AppImage.
+- **Checks:** `doctor` tests the host and the config, `audit` reviews the jail's hardening, `uninstall` removes
+  everything openjail put on the host.
+
+## Philosophy: sane defaults in a clearly insane world
+
+Coding agents run commands they wrote themselves, from models nobody can audit, inside tools that change their
+behaviour from one release to the next. openjail does not try to fix that. It assumes the agent will eventually
+do something wrong and keeps the damage inside one project folder.
+
+- **Safe by default, not by assumption.** Hardening, limits and offline operation are on out of the box. What
+  depends on your workflow (models, context sizes, concurrency, which harness) is yours to set: openjail ships
+  defaults, not opinions.
+- **Pinned, not latest.** opencode, Pi, its extensions, Node.js and llama.cpp are pinned. An
+  upstream change that breaks your workflow reaches you only when you choose to upgrade.
+- **Local first.** Your models, your GPUs, your files. No account, no cloud service and no update check is needed
+  to run.
+- **Easy to remove.** Everything lives in known places (`openjail info`), and `openjail uninstall` takes it away.
 
 ## Quick start
 
@@ -9,7 +35,7 @@ Needs Python 3.11+, internet for the first build, and a container engine your us
 first when it works, see Podman below) or Docker.
 
 ```
-git clone https://github.com/GigAnon/openjail && cd openjail
+git clone https://github.com/GigAnon/openjail-public openjail && cd openjail
 ./openjail build                                 # downloads opencode (pinned: 2.2.7), builds the image
 ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
 cd ~/some/project && openjail run                # starts the container and opens the TUI here
