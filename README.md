@@ -50,6 +50,13 @@ Other harnesses go into the same image (or a Pi-only one) at build time, then a 
 ./openjail --pi build                   # Pi only, no opencode (smaller image)
 openjail pi                             # = openjail --pi run: Pi in tmux, reattaches (see Pi)
 openjail claude                         # = openjail --claude run: Claude Code (see Claude Code)
+openjail pi -p "Say hello."             # arguments go to the harness, obviously: a one-shot Pi prompt, no tmux
+```
+
+After editing the jail's config (`openjail.toml`, `opencode/`, `pi/`, `config/Dockerfile`):
+
+```
+openjail reload                         # recreates the project's running containers with the new config
 ```
 
 opencode's config (providers, agents) comes read-only from the project's `opencode/` folder if it has one (see Jail
@@ -214,6 +221,8 @@ Then `openjail reload` (the AppImage is mounted and the port published when the 
   on a VPN or LAN you trust).
 - The agent can read OpenChamber's state (settings, paired-device tokens) and use it on the container's loopback: it
   runs in the jail, with the jail's limits.
+- Pi jails: `openjail --pi chamber` runs the same OpenChamber against Pi, through a connector that answers it as
+  opencode's service would (baked into the image with `--pi`; see Pi).
 
 ## Claude Code (experimental)
 
