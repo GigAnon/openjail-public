@@ -61,8 +61,8 @@ NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
 # GigAnon's fork of eliottness's, branch `openjail`: eliottness's 892a2b2 plus openjail's changes (OpenChamber 2.7 /
 # opencode 2.2, upstream Pi 1.5, pi-permission-system), one commit each.
 PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
-PI_CONNECTOR_COMMIT = "56276133f76bbb4d0e0b09f59570d665092cb812"
-PI_CONNECTOR_TREE = "1658dbb6c03ed62377e3636864e3a54e7ad9cd2b007ae20509e31f3a7972a115"
+PI_CONNECTOR_COMMIT = "a97ba02d4eefb243659044ba1b127b08431dfe9b"
+PI_CONNECTOR_TREE = "90276c87a593ec6c315c8a37050a49c0c7cb8ac1b09f18922c2dbfecb33863a2"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 # Pi themes: only the themes/ folder (and LICENSE, MIT) of isashi/awesome-pi-themes, pinned like the connector
 # (OPENJAIL_PI_THEMES_TARBALL: a local copy). Checked at build with the image's Pi (pi/check-themes.mjs): themes it
@@ -4365,6 +4365,25 @@ def bench_gpu_summary(samples):
     return out
 
 
+def batched_bench_args(bench_args, a):
+    """llama-bench arguments (from the gate's --bench-args) turned into llama-batched-bench ones: same model, offload,
+    split, KV type, flash attention and devices; prompt/generation sizes and the concurrent sequences (--batched)."""
+    out, i = [], 0
+    keep = {"-m", "-ngl", "-sm", "-ctk", "-ctv", "-fa", "-mg", "-ub", "-b", "-ts", "-dev"}
+    while i < len(bench_args):
+        flag, value = bench_args[i], bench_args[i + 1] if i + 1 < len(bench_args) else None
+        if flag in keep and value is not None:
+            out += [flag, value.replace("/", ",") if flag in ("-ts", "-dev") else value]
+        i += 2
+    ints = lambda v: [int(x) for x in str(v).split(",") if x.strip()]  # noqa: E731
+    try:
+        npp, ntg, npl = ints(a.prompt), ints(a.gen), ints(a.batched)
+    except ValueError:
+        sys.exit("--prompt, --gen and --batched take comma-separated numbers")
+    ctx = max(npl) * (max(npp) + max(ntg))
+    return out + ["-c", str(ctx), "-npp", a.prompt, "-ntg", a.gen, "-npl", a.batched, "--output-format", "jsonl"]
+
+
 def cmd_llm_bench(a):
     """llama-bench on a configured model, with the GPUs freed through the gate (pause + unload) and given back after;
     GPU temperatures, power and clocks are sampled meanwhile. Results and provenance are saved as JSON."""
@@ -4379,8 +4398,14 @@ def cmd_llm_bench(a):
     spec = json.loads(r.stdout)
     import shlex
     extra = shlex.split(a.args or "")
-    args = spec["args"] + ["-p", a.prompt, "-n", a.gen, "-d", a.depth, "-r", str(a.repetitions), "-o", "json",
-                           "--progress", *extra]
+    tool = "llama-batched-bench" if a.batched else "llama-bench"
+    if a.batched:
+        args = batched_bench_args(spec["args"], a) + extra
+        if a.depth != "0" or a.repetitions != 3:
+            print("note: --depth and --repetitions do not apply to --batched", file=sys.stderr)
+    else:
+        args = spec["args"] + ["-p", a.prompt, "-n", a.gen, "-d", a.depth, "-r", str(a.repetitions), "-o", "json",
+                               "--progress", *extra]
     for s in spec["skipped"]:
         print(f"note: not in this benchmark: {s}", file=sys.stderr)
     port = c["control_port"]
@@ -4400,13 +4425,13 @@ def cmd_llm_bench(a):
     sampler = threading.Thread(target=bench_sampler, args=(port, stop, samples), daemon=True)
     env = [x for k, v in spec["env"].items() for x in ("-e", f"{k}={v}")]
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    print(f"llama-bench {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "") + ": "
+    print(f"{tool} {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "") + ": "
           + " ".join(args), file=sys.stderr)
     sampler.start()
     proc = None
     try:
         proc = subprocess.Popen([engine(), "exec", *env, LLM_NAME, "sh", "-c",
-                                 'echo $$ > /tmp/openjail-bench.pid; exec /opt/llama/llama-bench "$@"', "sh", *args],
+                                 f'echo $$ > /tmp/openjail-bench.pid; exec /opt/llama/{tool} "$@"', "sh", *args],
                                 stdout=subprocess.PIPE, text=True)
         out, _ = proc.communicate()
     except KeyboardInterrupt:
@@ -4428,17 +4453,30 @@ def cmd_llm_bench(a):
                 print(f"warning: reloading {model} after the benchmark: {rb}", file=sys.stderr)
     if out is None:
         sys.exit(130)
+    if proc.returncode == 127:
+        sys.exit(f"this image has no {tool}: `openjail llm build` (or import a newer image), then `openjail llm restart`")
     if proc.returncode:
-        sys.exit(f"llama-bench failed (exit {proc.returncode}); the model is back as before")
-    try:
-        results = json.loads(out)
-    except ValueError:
-        sys.exit("llama-bench output is not JSON:\n" + out[-2000:])
+        sys.exit(f"{tool} failed (exit {proc.returncode}); the model is back as before")
+    if a.batched:
+        results = [json.loads(line) for line in out.splitlines() if line.startswith('{"n_kv_max"')]
+        if not results:
+            sys.exit("llama-batched-bench printed no results:\n" + out[-2000:])
+    else:
+        try:
+            results = json.loads(out)
+        except ValueError:
+            sys.exit("llama-bench output is not JSON:\n" + out[-2000:])
     gpus = bench_gpu_summary(samples)
-    print(f"\n{'test':<10} {'depth':>8} {'t/s':>18}")
-    for t in results:
-        name = f"pp{t['n_prompt']}" if t.get("n_prompt") else f"tg{t['n_gen']}"
-        print(f"{name:<10} {t.get('n_depth', 0):>8} {t['avg_ts']:>10.2f} ± {t['stddev_ts']:<6.2f}")
+    if a.batched:
+        print(f"\n{'prompt':>7} {'gen':>5} {'seqs':>5} {'prefill t/s':>12} {'generation t/s':>15} {'per seq':>8}")
+        for t in results:
+            print(f"{t['pp']:>7} {t['tg']:>5} {t['pl']:>5} {t['speed_pp']:>12.1f} {t['speed_tg']:>15.1f} "
+                  f"{t['speed_tg'] / max(1, t['pl']):>8.1f}")
+    else:
+        print(f"\n{'test':<10} {'depth':>8} {'t/s':>18}")
+        for t in results:
+            name = f"pp{t['n_prompt']}" if t.get("n_prompt") else f"tg{t['n_gen']}"
+            print(f"{name:<10} {t.get('n_depth', 0):>8} {t['avg_ts']:>10.2f} ± {t['stddev_ts']:<6.2f}")
     if gpus:
         print()
         for pci, g in gpus.items():
@@ -4454,7 +4492,8 @@ def cmd_llm_bench(a):
                               text=True).stdout.strip()
     out_file.write_text(json.dumps({
         "started": started, "host": os.uname().nodename, "image": c["image"], "image_id": image_id,
-        "model": spec["model"], "instance": spec.get("instance"), "llama_bench_args": args, "env": spec["env"], "container_env": c["env"],
+        "model": spec["model"], "instance": spec.get("instance"), "tool": tool, "llama_bench_args": args,
+        "env": spec["env"], "container_env": c["env"],
         "not_benchmarked": spec["skipped"], "results": results, "gpus": gpus,
         "gpu_samples": [{"t": round(t, 1), "gpus": g} for t, g in samples]}, indent=1))
     print(f"\nsaved: {out_file}")
@@ -4581,6 +4620,8 @@ def add_llm_parser(s):
     bn.add_argument("--no-restore", action="store_true", help="do not reload the model that was loaded before")
     bn.add_argument("--args", metavar="'ARGS'", help="more llama-bench arguments, quoted, e.g. --args '-ub 512'")
     bn.add_argument("--instance", help="with that instance's env and args (needed when several serve the model)")
+    bn.add_argument("--batched", metavar="N,N,...",
+                    help="llama-batched-bench instead: aggregate throughput with N concurrent sequences, e.g. 1,2,4")
     ld = add("load", cmd_llm_load, "load a model now (switching if another one runs)")
     ld.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
     ld.add_argument("--token", help="needed while a pause is held by that token")

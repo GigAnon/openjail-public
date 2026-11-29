@@ -54,7 +54,8 @@ opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:
 - **`pause?unload=1`** pauses, waits for running requests (`drain_timeout`), then unloads: one operation, so nothing
   reloads the model in between. Busy at the deadline: 409, still paused, model kept; `force=1` cuts running requests.
 - **Instances** (`[instances.<name>]`): several llama-servers in the one container, each with its own data port,
-  lease, loaded model and statistics, a subset of the `[models.*]`, and its own `env` (GPU selection) and `args`.
+  lease, loaded model and statistics, a subset of the `[models.*]`, its own `env` (GPU selection) and `args`, and optionally the typed model keys
+  (`ctx`, `parallel`, `kv`, `split`, `tensor_split`...), which then apply to all its models and win over theirs.
   `/gate/*` take `instance=`; pause, resume and unload without it act on every instance (leases all or nothing), load
   finds the instance from the model. `openjail llm status/pause/resume/unload/load/history/bench` take `--instance`.
   Without `[instances]`: one instance, as before. Details: [gate/API.md](gate/API.md#instances).
@@ -152,6 +153,11 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   tokens are about one per 32x32 pixels; `image_min_tokens = 1024` is what llama-server recommends for Qwen-VL grounding.
 - **Unload** (the process ends) gives all VRAM back under ROCm and CUDA.
 - **Reasoning models** spend `max_tokens` on thinking first: clients need headroom.
+- **NVIDIA tensor split hanging at warmup** (both cards at 100%, no progress): seen with two cards on a 3x RTX 6000 Ada
+  host. The CUDA image is built with NCCL, llama.cpp's default exchange between GPUs on Linux. In the model's or
+  instance's `env`: `GGML_CUDA_ALLREDUCE = "none"` (generic exchange: works there), `"internal"` (llama.cpp's own,
+  two cards only), or `NCCL_P2P_DISABLE = "1"` to keep NCCL without direct card-to-card transfers. Layer split is
+  unaffected.
 - Known llama.cpp issues seen while testing (none blocking): MTP output can differ slightly from a run without it on
   quantized models (#25618); a reported decode slowdown past ~80K tokens with Qwen3.8 on some CUDA drivers (#27623; not
   seen on ROCm, 28-29 tok/s at 214K); garbage at 66-94K on RDNA4 with the raw `/completion` endpoint only (#30884);
@@ -183,6 +189,8 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   instance's model. Prints the table and the per-GPU thermal summary (hotspot max, power mean, clock mean and min while busy);
   saves results and provenance (image, args, env, samples) to `~/.local/share/openjail/llm-bench/`. llama-bench has no
   speculative decoding and no projector: MTP gains do not show there, compare like with like.
+  `--batched 1,2,4` runs `llama-batched-bench` instead (same model setup, same GPU sampling): prefill and aggregate
+  generation with 1, 2 and 4 concurrent sequences, the multi-session behaviour `llama-bench` cannot show.
 
 ## Not done yet
 

@@ -918,6 +918,42 @@ class InstanceConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(llm_gate.ConfigError, "exactly one needs default"):
             self.load(base)
 
+    def test_instance_typed_keys(self):
+        """The same model on two instances with different slots, KV type and split (operator, 2026-11-27)."""
+        s = self.load('[models.q]\nfile = "q.gguf"\nctx = 65536\nparallel = 1\nkv = "f16"\nmtp = true\n'
+                      'args = ["--jinja"]\n'
+                      '[instances.pair]\nmodels = ["q"]\nport = 21435\nsplit = "tensor"\ntensor_split = [1, 1]\n'
+                      'kv = "q8_0"\nparallel = 2\nshared_kv = true\nenv = { CUDA_VISIBLE_DEVICES = "0,1" }\n'
+                      '[instances.solo]\nmodels = ["q"]\nport = 21437\nctx = 32768\n'
+                      'env = { CUDA_VISIBLE_DEVICES = "2" }\n')
+        pair, solo = s.instances["pair"], s.instances["solo"]
+        self.assertEqual(pair.overrides, {"parallel": 2, "shared_kv": True, "kv": "q8_0", "split": "tensor",
+                                          "tensor_split": [1, 1]})
+        cmd = s.command_for(s.model("q", pair), pair)
+        flags = lambda c, f: c[c.index(f) + 1]  # noqa: E731
+        self.assertEqual((flags(cmd, "--ctx-size"), flags(cmd, "--parallel"), flags(cmd, "--cache-type-k"),
+                          flags(cmd, "--split-mode"), flags(cmd, "--tensor-split")),
+                         ("131072", "2", "q8_0", "tensor", "1,1"))
+        self.assertIn("--kv-unified", cmd)
+        self.assertIn("--spec-type", cmd)  # the model's own keys are kept
+        self.assertEqual(cmd[-1], "--jinja")
+        cmd = s.command_for(s.model("q", solo), solo)
+        self.assertEqual((flags(cmd, "--ctx-size"), flags(cmd, "--parallel"), flags(cmd, "--cache-type-k")),
+                         ("32768", "1", "f16"))
+        self.assertNotIn("--split-mode", cmd)
+        self.assertEqual(s.models["q"].kv, "f16")  # the model itself is untouched
+        self.assertEqual(s.bench_args(s.model("q", pair), pair)[0][4:8], ["-sm", "tensor", "-ts", "1/1"])
+
+    def test_instance_typed_key_errors(self):
+        base = '[models.a]\nfile = "a.gguf"\nargs = ["--parallel", "4"]\n[instances.x]\nmodels = ["a"]\nport = 1\n'
+        for extra, msg in (('kv = "q3"\n', r"\[instances.x\] with model a: .*kv"),
+                           ('parallel = 2\n', r"with model a: .*parallel is set, so --parallel"),
+                           ('ctx = 1\n', r"with model a: .*ctx"),
+                           ('image_min_tokens = 1024\n', "without mmproj"),
+                           ('ctx = 4096\nargs = ["-c", "8"]\n', "model a sets ctx")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(llm_gate.ConfigError, msg):
+                self.load(base + extra)
+
     def test_device_warnings(self):
         s = self.load(INSTANCES_TOML.replace('HIP_VISIBLE_DEVICES = "2"', 'HIP_VISIBLE_DEVICES = "1"'))
         self.assertEqual(s.warnings, ["instances big, small share HIP_VISIBLE_DEVICES=1: their models must fit in "
@@ -946,6 +982,16 @@ class InstancesTests(GateCase):
     def port_of(self, start):
         argv = start["argv"]
         return int(argv[argv.index("--port") + 1])
+
+    async def test_instance_keys_reach_llama_server(self):
+        self.write_models(INSTANCES_TOML.replace('default = "gamma"\n', 'default = "gamma"\nparallel = 3\nctx = 1024\n'))
+        await self.ctl("POST", "/gate/reload")
+        self.assertEqual((await self.chat_on("small"))[0], 200)
+        argv = self.events("start")[0]["argv"]
+        self.assertEqual((argv[argv.index("--parallel") + 1], argv[argv.index("--ctx-size") + 1]), ("3", "3072"))
+        r = await self.datas["small"].get("/v1/models")
+        meta = {m["id"]: m["meta"] for m in (await r.json())["data"]}
+        self.assertEqual((meta["gamma"]["slots"], meta["gamma"]["ctx"]), (3, 1024))
 
     async def test_each_instance_runs_its_own_server(self):
         self.assertEqual(set(self.datas), {"big", "small"})

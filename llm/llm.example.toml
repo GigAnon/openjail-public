@@ -129,6 +129,9 @@ template = "qwen3.8-froggeric.jinja"
 #   env       environment for its llama-server, over the model's env: GPU selection belongs here
 #   args      llama-server flags for every model of this instance, after the model's (e.g. ["--cache-ram", "4096"]);
 #             not those a model key sets
+#   ctx, parallel, shared_kv, kv, split, tensor_split, gpu_layers, mtp, template, mmproj, image_min_tokens, fit:
+#             the model keys, for every model of this instance (the instance's value wins over the model's), e.g. the
+#             same model with split = "tensor" on two GPUs here and parallel = 2 with less ctx on a third elsewhere
 # `openjail llm pause/resume/unload` act on every instance unless given --instance; `load` finds the instance from the
 # model, or needs --instance when several serve it. Adding an instance or changing a port: `openjail llm restart`.
 # Instances that share a GPU (or select none) compete for its VRAM: the gate warns. Their prompt caches (--cache-ram,

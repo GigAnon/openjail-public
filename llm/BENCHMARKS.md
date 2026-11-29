@@ -79,8 +79,18 @@ was identical, so the curve was not in effect (not committed, or ignored by this
 
 Driver 595.45, P2P available on all pairs (one pair on the same PCIe switch). Reference measured with another
 engine: Q8_0, one 262K context, layer split over three cards: 28.7 t/s generation, about 87% of the ~33 t/s memory-bandwidth
-ceiling for layer split. Tensor split over the switch-sharing pair plus a separate instance on the third card is the
-planned layout.
+ceiling for layer split.
+
+openjail-llm, tensor split, llama-bench (no MTP), 2026-11-27:
+
+| Setup | pp512 | tg64 |
+|---|---|---|
+| 2 cards, `GGML_CUDA_ALLREDUCE=none` | 2321 | 40.5 |
+| 3 cards (no variable needed) | 3490 | 47.7 |
+
+On two cards, the default exchange (NCCL: the image is built with it) hangs at warmup on this host;
+`GGML_CUDA_ALLREDUCE=none` (generic exchange) works. Three cards work with the default. Layer split works either way. The third card adds
+50% prefill and 18% generation.
 
 ## RTX A1000 laptop GPU (6 GB, sm_86)
 

@@ -45,8 +45,8 @@ COPY --from=src /src /src
 WORKDIR /src
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     cmake -S . -B build $CMAKE_COMMON $(cat .buildinfo) -DGGML_HIP=ON -DGPU_TARGETS="$GPU_TARGETS" \
-    && cmake --build build --target llama-server llama-bench -j"$(nproc)"
-RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
+    && cmake --build build --target llama-server llama-bench llama-batched-bench -j"$(nproc)"
+RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench build/bin/llama-batched-bench /out/ \
     && find build -name '*.so*' -exec cp -P {} /out/ \; \
     && cp .commit /out/llama.cpp.commit && cp LICENSE /out/LICENSE.llama.cpp
 
@@ -63,13 +63,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 ENV CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14
 COPY --from=src /src /src
 WORKDIR /src
+# NCCL: the nvidia/cuda devel image ships libnccl-dev (the runtime image libnccl2), so llama.cpp is built with it, and
+# it is llama.cpp's default exchange between GPUs for tensor split on Linux (GGML_CUDA_ALLREDUCE=internal|none in a
+# model's or instance's env opts out). The check after the build makes sure it stays that way.
 # libcuda.so comes from the host driver at run time: allow it to be missing at link time.
 RUN cmake -S . -B build $CMAKE_COMMON $(cat .buildinfo) -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
         -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
-    && cmake --build build --target llama-server llama-bench -j"$(nproc)"
-RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
+    && cmake --build build --target llama-server llama-bench llama-batched-bench -j"$(nproc)"
+RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench build/bin/llama-batched-bench /out/ \
     && find build -name '*.so*' -exec cp -P {} /out/ \; \
-    && cp .commit /out/llama.cpp.commit && cp LICENSE /out/LICENSE.llama.cpp
+    && cp .commit /out/llama.cpp.commit && cp LICENSE /out/LICENSE.llama.cpp \
+    && { ldd /out/libggml-cuda.so | grep -q libnccl || { echo "llama.cpp was built without NCCL" >&2; exit 1; }; }
 
 # ---------------------------------------------------------------------------- build: CPU only
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS build-cpu
@@ -78,8 +82,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
     && rm -rf /var/lib/apt/lists/*
 COPY --from=src /src /src
 WORKDIR /src
-RUN cmake -S . -B build $CMAKE_COMMON $(cat .buildinfo) && cmake --build build --target llama-server llama-bench -j"$(nproc)"
-RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench /out/ \
+RUN cmake -S . -B build $CMAKE_COMMON $(cat .buildinfo) && cmake --build build --target llama-server llama-bench llama-batched-bench -j"$(nproc)"
+RUN mkdir -p /out && cp build/bin/llama-server build/bin/llama-bench build/bin/llama-batched-bench /out/ \
     && find build -name '*.so*' -exec cp -P {} /out/ \; \
     && cp .commit /out/llama.cpp.commit && cp LICENSE /out/LICENSE.llama.cpp
 

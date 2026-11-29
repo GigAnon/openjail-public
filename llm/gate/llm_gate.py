@@ -239,7 +239,10 @@ class ModelConfig:
     warnings: list = field(default_factory=list)
 
 
-INSTANCE_KEYS = {"models", "default", "port", "env", "args"}
+# Typed model keys an instance may set for all its models (its value wins over the model's)
+INSTANCE_TYPED_KEYS = ("ctx", "parallel", "shared_kv", "kv", "split", "tensor_split", "gpu_layers", "mtp", "template",
+                       "mmproj", "image_min_tokens", "fit")
+INSTANCE_KEYS = {"models", "default", "port", "env", "args", *INSTANCE_TYPED_KEYS}
 # Device-selection variables: two instances that select the same device (or none) share its VRAM.
 DEVICE_VARS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES")
 
@@ -254,6 +257,8 @@ class InstanceConfig:
     backend_port: int
     env: dict = field(default_factory=dict)   # wins over the model's env
     args: list[str] = field(default_factory=list)  # after the model's args (wins for repeated flags)
+    overrides: dict = field(default_factory=dict)  # typed model keys set on the instance (INSTANCE_TYPED_KEYS)
+    model_configs: dict = field(default_factory=dict)  # its models with the overrides applied (name -> ModelConfig)
 
 
 @dataclass
@@ -294,6 +299,11 @@ class Settings:
 
     def instance(self, inst: Optional[InstanceConfig]) -> InstanceConfig:
         return inst or next(iter(self.instances.values()))
+
+    def model(self, name: str, inst: Optional[InstanceConfig] = None) -> ModelConfig:
+        """The model as an instance runs it: with the instance's typed keys applied, if it sets any."""
+        inst = self.instance(inst) if self.instances else None
+        return (inst.model_configs.get(name) if inst else None) or self.models[name]
 
     def env_for(self, m: ModelConfig, inst: Optional[InstanceConfig] = None) -> dict:
         """llama-server's extra environment: the model's, then the instance's (the container's [container] env is
@@ -607,8 +617,9 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     server_args = _str_list(server.get("args", []), "[server] args")
     check_args(server_args, "[server] args")
     models: dict[str, ModelConfig] = {}
+    resolved_raw = {name: resolve_extends(name, models_raw) for name in models_raw}
     for name in models_raw:
-        models[name] = parse_model(name, resolve_extends(name, models_raw), server_args)
+        models[name] = parse_model(name, resolved_raw[name], server_args)
     defaults = [m.name for m in models.values() if m.default]
     instances_raw = raw.get("instances")
     if instances_raw is not None and (not isinstance(instances_raw, dict) or not instances_raw):
@@ -669,7 +680,7 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     s.expect_gpu = _truthy(env.get("OPENJAIL_LLM_EXPECT_GPU"))
     if instances_raw:
         s.explicit_instances = True
-        s.instances = parse_instances(instances_raw, s)
+        s.instances = parse_instances(instances_raw, s, resolved_raw)
         if not s.default_model:
             s.default_model = next(iter(s.instances.values())).default_model
     else:
@@ -688,7 +699,7 @@ def _env_table(env, where: str) -> dict:
     return {k: str(v) for k, v in env.items()}
 
 
-def parse_instances(raw: dict, s: Settings) -> dict[str, InstanceConfig]:
+def parse_instances(raw: dict, s: Settings, models_raw: Optional[dict] = None) -> dict[str, InstanceConfig]:
     out: dict[str, InstanceConfig] = {}
     ports: dict[int, str] = {}
     n = len(raw)
@@ -735,8 +746,18 @@ def parse_instances(raw: dict, s: Settings) -> dict[str, InstanceConfig]:
         ports[port] = name
         args = _str_list(t.get("args", []), f"{where} args")
         check_args(args, f"{where} args")
+        overrides = {k: t[k] for k in INSTANCE_TYPED_KEYS if k in t}
+        model_configs = {}
+        if overrides:
+            for m in names:
+                base = dict((models_raw or {}).get(m) or {"file": s.models[m].file, "args": s.models[m].args})
+                base.pop("default", None)
+                try:
+                    model_configs[m] = parse_model(m, {**base, **overrides}, s.server_args)
+                except ConfigError as e:
+                    raise ConfigError(f"{where} with model {m}: {e}")
         for m in names:
-            mc = s.models[m]
+            mc = model_configs.get(m) or s.models[m]
             for key, flags in MODEL_KEYS.items():
                 v = getattr(mc, key, None)
                 if not flags or v is None or (key == "fit" and not v):
@@ -745,7 +766,7 @@ def parse_instances(raw: dict, s: Settings) -> dict[str, InstanceConfig]:
                 if clash:
                     raise ConfigError(f"{where}: model {m} sets {key}, so {clash[0]} cannot be in the instance's args")
         env = _env_table(t["env"], where) if "env" in t else {}
-        out[name] = InstanceConfig(name, names, default, port, s.backend_port + i, env, args)
+        out[name] = InstanceConfig(name, names, default, port, s.backend_port + i, env, args, overrides, model_configs)
     return out
 
 
@@ -993,7 +1014,7 @@ class Backend:
 
     @property
     def models(self) -> dict[str, ModelConfig]:
-        return {n: self.s.models[n] for n in self.inst.models}
+        return {n: self.s.model(n, self.inst) for n in self.inst.models}
 
     @property
     def tag(self) -> str:
@@ -1020,9 +1041,9 @@ class Backend:
             except ConfigError:
                 return True
         inst = s.instances.get(self.name)
-        m = s.models.get(self.model or "")
-        if inst is None or m is None or m.name not in inst.models:
+        if inst is None or (self.model or "") not in inst.models or self.model not in s.models:
             return True
+        m = s.model(self.model, inst)
         return s.command_for(m, inst) != self.cmd or s.env_for(m, inst) != self.cmd_env
 
     @property
@@ -1130,7 +1151,7 @@ class Backend:
         async with self._op_lock:
             if self.alive():
                 await self._kill(f"switching to {target}")
-            m = self.s.models[target]
+            m = self.s.model(target, self.inst)
             cmd = self.s.command_for(m, self.inst)
             env = self.s.env_for(m, self.inst)
             log.info("%sstarting llama-server for %s: %s%s", self.tag, target,
@@ -2214,8 +2235,8 @@ def main() -> None:
         if "--json" in argv:
             print(json.dumps({"default": settings.default_model, "warnings": settings.warnings, "instances": [
                 {"name": i.name, "port": i.port, "default": i.default_model, "env": i.env, "models": [
-                    {"name": n, "command": settings.command_for(settings.models[n], i),
-                     "env": settings.env_for(settings.models[n], i), "warnings": settings.models[n].warnings}
+                    {"name": n, "command": settings.command_for(settings.model(n, i), i),
+                     "env": settings.env_for(settings.model(n, i), i), "warnings": settings.model(n, i).warnings}
                     for n in i.models]} for i in settings.instances.values()],
                 # api 2 shape (one instance)
                 "models": [{"name": n, "command": settings.command_for(settings.models[n]),
@@ -2225,10 +2246,11 @@ def main() -> None:
         for i in settings.instances.values():
             pad = ""
             if not single:
-                print(f"instance {i.name}: port {i.port}" + "".join(f", {k}={v}" for k, v in i.env.items()))
+                print(f"instance {i.name}: port {i.port}" + "".join(f", {k}={v}" for k, v in i.env.items())
+                      + "".join(f", {k} = {v}" for k, v in i.overrides.items()))
                 pad = "  "
             for n in i.models:
-                m = settings.models[n]
+                m = settings.model(n, i)
                 print(f"{pad}[{n}]{' (default)' if n == i.default_model else ''}")
                 print(f"{pad}  " + "".join(f"{k}={v} " for k, v in settings.env_for(m, i).items())
                       + " ".join(settings.command_for(m, i)))
@@ -2242,7 +2264,7 @@ def main() -> None:
             inst, name = settings.resolve(opt("--bench-args"), opt("--instance"))
         except ConfigError as e:
             sys.exit(f"openjail-llm: {e}")
-        m = settings.models[name]
+        m = settings.model(name, inst)
         args, skipped = settings.bench_args(m, inst)
         print(json.dumps({"model": name, "instance": inst.name, "args": args, "env": settings.env_for(m, inst),
                           "skipped": skipped}))
