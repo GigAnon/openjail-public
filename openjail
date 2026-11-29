@@ -61,8 +61,8 @@ NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
 # GigAnon's fork of eliottness's, branch `openjail`: eliottness's 892a2b2 plus openjail's changes (OpenChamber 2.7 /
 # opencode 2.2, upstream Pi 1.5, pi-permission-system), one commit each.
 PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
-PI_CONNECTOR_COMMIT = "1f6677b0e7f855855aa1865d7fb1c2183814098d"
-PI_CONNECTOR_TREE = "d9d80715c8933a2477dfd68e951bc258c42e2b5eb9ea8c4bf2f363fdc4578a2a"
+PI_CONNECTOR_COMMIT = "d3eb1133d2b0fc68c8d8fe93e8b6b958bc41d0d4"
+PI_CONNECTOR_TREE = "76f2faf4dd1c78f4693db380c21bd3c1cceec57d647810583db197de83acb43e"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 # pi-subagents-hub, built from source: GigAnon's fork (branch openjail: upstream plus openjail's changes, as commits
 # with tests) at a pinned commit, checked like the connector. pi/package.json names it `file:hub`, which the stage
