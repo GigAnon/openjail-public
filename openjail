@@ -68,8 +68,8 @@ PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 # with tests) at a pinned commit, checked like the connector. pi/package.json names it `file:hub`, which the stage
 # builds and installs as a copy (npm --install-links). OPENJAIL_PI_HUB_TARBALL: a local copy of that tarball.
 PI_HUB_REPO = "GigAnon/pi-subagents-hub"
-PI_HUB_COMMIT = "e37e0cc12de56596566d21c352e13d2d6b387afa"
-PI_HUB_TREE = "45305fd5edddd49781ab91291b1b51aa14f566168ffe9dd6a5a3197a1274ca71"
+PI_HUB_COMMIT = "1807ea426f13f6a10dc4f053243f0c37930abc28"
+PI_HUB_TREE = "1550b03e2b1f3a12f27354a457b305f5c0008bef0c3b1c63d7e8c9be610bfffe"
 # Pi themes: only the themes/ folder (and LICENSE, MIT) of isashi/awesome-pi-themes, pinned like the connector
 # (OPENJAIL_PI_THEMES_TARBALL: a local copy). Checked at build with the image's Pi (pi/check-themes.mjs): themes it
 # rejects are left out. PI_THEME_DEFAULT is the theme openjail sets unless the user's settings.json names one.
