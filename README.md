@@ -27,6 +27,8 @@ do something wrong and keeps the damage inside one project folder.
   upstream change that breaks your workflow reaches you only when you choose to upgrade.
 - **Local first.** Your models, your GPUs, your files. No account, no cloud service and no update check is needed
   to run.
+- **Repeat after me: "WE DO NOT BREAK USER CODE!"** An update keeps your projects, configs and saved sessions
+  working; when something has to change, the release notes say so and say how to upgrade.
 - **Easy to remove.** Everything lives in known places (`openjail info`), and `openjail uninstall` takes it away.
 
 ## Quick start
@@ -208,7 +210,7 @@ Claude containers are separate from opencode ones (own name prefix and home, `<h
   (`--pi` refuses them too, except `export`).
   Claude Code needs Anthropic's servers, so it is no use in the air-gapped bundle.
 
-## Pi (experimental)
+## Pi
 
 [Pi](https://pi.dev) is a minimal agent harness that relies on extensions. `openjail build --pi` adds Pi to the
 opencode image; `openjail --pi build` makes a Pi-only image, without opencode and its plugins (1.33 GB instead of
