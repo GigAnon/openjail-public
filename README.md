@@ -43,6 +43,15 @@ ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
 cd ~/some/project && openjail run                # starts the container and opens the TUI here
 ```
 
+Other harnesses go into the same image (or a Pi-only one) at build time, then a flag picks one per command:
+
+```
+./openjail build --pi --claude          # opencode + Pi + Claude Code in one image (either flag alone works too)
+./openjail --pi build                   # Pi only, no opencode (smaller image)
+openjail pi                             # = openjail --pi run: Pi in tmux, reattaches (see Pi)
+openjail claude                         # = openjail --claude run: Claude Code (see Claude Code)
+```
+
 opencode's config (providers, agents) comes read-only from the project's `opencode/` folder if it has one (see Jail
 dir), else from your `~/.config/opencode`. `openjail stop` ends the project's containers. Then:
 
@@ -50,6 +59,23 @@ dir), else from your `~/.config/opencode`. `openjail stop` ends the project's co
 openjail doctor            # checks the host, the engine, the config and that the model providers answer
 openjail completion        # how to turn on Tab completion (needs argcomplete)
 ```
+
+## Quick start: inference server
+
+`openjail llm` runs llama.cpp (`llama-server`) in one container per host, behind a gate that can pause inference and
+free the GPUs on request. Your GGUF models stay on the host; jails reach the server at `host.docker.internal:11435`.
+
+```
+openjail llm init                       # ./llm.toml, sized for this host: set gpu, models_dir and [models.*]
+openjail llm config push llm.toml       # checked, then stored where every user of the engine reads it
+openjail llm build                      # llama.cpp from source at a pinned tag (ROCm, CUDA or CPU, from gpu)
+openjail llm up                         # starts the container; the default model loads on the first request
+openjail llm status                     # state, loaded model, GPUs, last request's speed
+```
+
+Then, in the project's opencode config, an OpenAI-compatible provider with `baseURL` =
+`http://host.docker.internal:11435/v1`; the model id is the `[models.<name>]` name. `openjail doctor` checks that
+the jail reaches it. Pause/unload, several instances per host, NVIDIA modes and benchmarks: `llm/README.md`.
 
 ## Offline image
 
