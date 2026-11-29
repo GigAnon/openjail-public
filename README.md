@@ -557,3 +557,27 @@ repository). Env values are visible to the agent inside the container: no secret
 - Known issues: a baked plugin also listed in your own `opencode.jsonc` loads twice (keep it in one place); offline,
   opencode cannot fetch its model catalog (harmless: configure models explicitly); SELinux hosts may need `:z` on bind
   mounts (not handled); Claude Code cannot save `/model` or "always allow" into the read-only `settings.json`.
+
+## Thanks
+
+openjail is mostly glue. It stands on these open source projects (and their own dependencies):
+
+- **Harnesses and UIs:** [opencode](https://opencode.ai); [Pi](https://pi.dev); [OpenChamber](https://openchamber.dev)
+  and its phone apps; [opencode-cockpit](https://www.npmjs.com/package/opencode-cockpit), baked as the default plugin.
+- **Pi packages:** [pi-subagents-hub](https://github.com/ahati/pi-subagents-hub) (ahati) and, before it,
+  [pi-subagents](https://www.npmjs.com/package/@tintinweb/pi-subagents) (tintinweb);
+  [pi-permission-system](https://github.com/gotgenes/pi-packages) (gotgenes);
+  [pi-context-inspector](https://www.npmjs.com/package/pi-context-inspector);
+  [openchamber-pi-connector](https://github.com/eliottness/openchamber-pi-connector) (eliottness), which makes
+  OpenChamber talk to Pi; and the themes of [awesome-pi-themes](https://github.com/isashi/awesome-pi-themes) (isashi
+  and its theme authors).
+- **Inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (ggml-org) and [ROCm](https://github.com/ROCm/ROCm);
+  [aiohttp](https://github.com/aio-libs/aiohttp) under the gate.
+- **Containers:** [Podman](https://podman.io) and [crun](https://github.com/containers/crun),
+  [Docker](https://www.docker.com) (Moby), [Debian](https://www.debian.org) and [Ubuntu](https://ubuntu.com) base
+  images, [Node.js](https://nodejs.org).
+- **In the image:** git, [ripgrep](https://github.com/BurntSushi/ripgrep), [fd](https://github.com/sharkdp/fd),
+  [jq](https://github.com/jqlang/jq), [tmux](https://github.com/tmux/tmux), Xvfb, Python, the Liberation fonts.
+- **Around it:** [argcomplete](https://github.com/kislyuk/argcomplete) for shell completion.
+
+Patched or forked copies (`pi/patches/`, the forks under GigAnon) carry changes we intend to offer upstream.
