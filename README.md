@@ -581,3 +581,8 @@ openjail is mostly glue. It stands on these open source projects (and their own 
 - **Around it:** [argcomplete](https://github.com/kislyuk/argcomplete) for shell completion.
 
 Patched or forked copies (`pi/patches/`, the forks under GigAnon) carry changes we intend to offer upstream.
+
+## License
+
+[BSD 3-Clause](LICENSE). The projects above keep their own licenses; the images openjail builds contain them under
+those terms.
