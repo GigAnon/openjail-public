@@ -61,8 +61,8 @@ NODE_URL = "https://nodejs.org/dist/v{v}/node-v{v}-linux-x64.tar.gz"
 # GigAnon's fork of eliottness's, branch `openjail`: eliottness's 892a2b2 plus openjail's changes (OpenChamber 2.7 /
 # opencode 2.2, upstream Pi 1.5, pi-permission-system), one commit each.
 PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
-PI_CONNECTOR_COMMIT = "a97ba02d4eefb243659044ba1b127b08431dfe9b"
-PI_CONNECTOR_TREE = "90276c87a593ec6c315c8a37050a49c0c7cb8ac1b09f18922c2dbfecb33863a2"
+PI_CONNECTOR_COMMIT = "ebca8b9a156467b49c7f95a1e6215dca112fdcb4"
+PI_CONNECTOR_TREE = "b723bb897e0d3c7211ef0cbe500e05756011d8eb930781166c8480c708880b20"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
 # Pi themes: only the themes/ folder (and LICENSE, MIT) of isashi/awesome-pi-themes, pinned like the connector
 # (OPENJAIL_PI_THEMES_TARBALL: a local copy). Checked at build with the image's Pi (pi/check-themes.mjs): themes it
