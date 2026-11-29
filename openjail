@@ -1127,7 +1127,6 @@ def pi_settings(a, agent):
     pkgs = settings.get("packages") or []
     named = {(p if isinstance(p, str) else p.get("source", "")).rstrip("/") for p in pkgs}
     settings["packages"] = [f"{PI_PREFIX}/{n}" for n in baked if f"{PI_PREFIX}/{n}" not in named] + pkgs
-    settings.setdefault("enableInstallTelemetry", False)  # PI_TELEMETRY=0 (image env) decides; [env] can change it
     if image_labels(a.image).get("openjail.pi.themes"):  # the vendored themes, and openjail's default unless yours names one
         themes = settings.get("themes") or []
         settings["themes"] = themes if PI_THEMES_DIR in themes else [PI_THEMES_DIR] + themes

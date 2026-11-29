@@ -258,7 +258,8 @@ brings them back.
   nested ones. So `permission:` frontmatter applies at any depth, and an `ask` in a subagent, nested or not, is
   prompted in your session ("Permission Required (Subagent)") instead of being denied for lack of a UI.
 - **Network:** the image sets `PI_OFFLINE=1` (no automatic network activity such as model catalog refreshes),
-  `PI_SKIP_VERSION_CHECK=1` and `PI_TELEMETRY=0`; `PI_OFFLINE = "0"` in `[env]` turns the first back on. Rebuild the
+  and `PI_SKIP_VERSION_CHECK=1`; `PI_OFFLINE = "0"` in `[env]` turns the first back on (Pi has no install telemetry
+  since 1.7.0). Rebuild the
   image to update Pi. `openjail doctor --pi` probes each `baseUrl` in `models.json` from the container and the host.
 - **OpenChamber** (experimental): `openjail --pi chamber` runs the same OpenChamber, attached to
   [openchamber-pi-connector](https://github.com/GigAnon/openchamber-pi-connector/tree/openjail) (our fork of
@@ -389,7 +390,7 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
   a download). Network: Docker's default bridge; rootless Podman: a user-mode network per container. Under Podman also
   `--userns=keep-id` (rootless) and a seccomp profile that blocks new namespaces, like Docker's default.
 - No telemetry and no update checks by default: Claude Code's nonessential traffic is off (it otherwise sends logs to
-  Datadog), opencode's and Pi's update checks and Pi's install telemetry are off, `DO_NOT_TRACK=1` is set for the
+  Datadog), opencode's and Pi's update checks are off (Pi 1.7.0 has no install telemetry), `DO_NOT_TRACK=1` is set for the
   tools that honour it. opencode and OpenChamber have no analytics; opencode still fetches its model catalog (cloud
   providers need it). A variable in `[env]` overrides the image's (e.g. `DO_NOT_TRACK = ""`). The container user
   is `openjail`, home `/home/openjail` (`/home/opencode` points there, for paths saved by older versions).

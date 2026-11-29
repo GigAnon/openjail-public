@@ -88,7 +88,7 @@ RUN set -e; [ -n "$CLAUDE" ] || exit 0; \
 
 # Pi's packages are listed in the agent settings openjail writes at each start (subagents load only packages from
 # settings, not `pi -e` ones). PI_OFFLINE: no automatic network activity (model catalog refresh), PI_SKIP_VERSION_CHECK
-# and PI_TELEMETRY=0 below: no version check, no install telemetry; updates come from rebuilding the image.
+# below: no version check; updates come from rebuilding the image. (Pi 1.7.0 dropped its install telemetry.)
 COPY --from=pi /opt/openjail/pi /opt/openjail/pi
 RUN set -e; [ -x /opt/openjail/pi/bin/node ] || { rmdir /opt/openjail/pi /opt/openjail 2>/dev/null; exit 0; }; \
     ln -s /opt/openjail/pi/bin/node /usr/local/bin/node; \
@@ -125,11 +125,11 @@ RUN set -e; command -v opencode >/dev/null || exit 0; export HOME=/tmp/seedhome;
     chmod -R a+rwX /opt/openjail/seed; rm -rf "$HOME"
 
 # No telemetry, no update checks, by default (a user's [env] can still override): Claude Code's nonessential traffic
-# (telemetry, error reports, feedback, release notes; also in its managed settings), Pi's install telemetry and
-# version check, opencode's update check, and DO_NOT_TRACK for the CLIs that honour it (agents run npm & co.).
+# (telemetry, error reports, feedback, release notes; also in its managed settings), Pi's version check (Pi has no
+# install telemetry since 1.7.0), opencode's update check, and DO_NOT_TRACK for the CLIs that honour it (agents run npm & co.).
 # opencode has no analytics; its model catalog fetch stays (cloud providers need it). OpenChamber has none either;
 # openjail points its update checks at a dead end when it starts it.
 ENV HOME=/home/openjail DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-    PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 OPENCODE_DISABLE_AUTOUPDATE=1 DO_NOT_TRACK=1
+    PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 OPENCODE_DISABLE_AUTOUPDATE=1 DO_NOT_TRACK=1
 WORKDIR /workspace
 CMD ["bash"]
