@@ -64,6 +64,12 @@ PI_CONNECTOR_REPO = "GigAnon/openchamber-pi-connector"
 PI_CONNECTOR_COMMIT = "4edee5f29d33239cc8f9da954f7ef7c8343fecaf"
 PI_CONNECTOR_TREE = "e239abad0a28f695befdcc12030debca30fff2683d8168797b55959b68623687"
 PI_CONNECTOR_URL = "https://codeload.github.com/{repo}/tar.gz/{commit}"
+# pi-subagents-hub, built from source: GigAnon's fork (branch openjail: upstream plus openjail's changes, as commits
+# with tests) at a pinned commit, checked like the connector. pi/package.json names it `file:hub`, which the stage
+# builds and installs as a copy (npm --install-links). OPENJAIL_PI_HUB_TARBALL: a local copy of that tarball.
+PI_HUB_REPO = "GigAnon/pi-subagents-hub"
+PI_HUB_COMMIT = "e37e0cc12de56596566d21c352e13d2d6b387afa"
+PI_HUB_TREE = "45305fd5edddd49781ab91291b1b51aa14f566168ffe9dd6a5a3197a1274ca71"
 # Pi themes: only the themes/ folder (and LICENSE, MIT) of isashi/awesome-pi-themes, pinned like the connector
 # (OPENJAIL_PI_THEMES_TARBALL: a local copy). Checked at build with the image's Pi (pi/check-themes.mjs): themes it
 # rejects are left out. PI_THEME_DEFAULT is the theme openjail sets unless the user's settings.json names one.
@@ -363,6 +369,17 @@ def pi_connector(d):
                 "OPENJAIL_PI_CONNECTOR_TARBALL", d)
 
 
+def pi_hub(d):
+    """pi-subagents-hub's source at the pinned commit, unpacked into d and checked (built in the stage)."""
+    pinned_tree("pi-subagents-hub", PI_HUB_REPO, PI_HUB_COMMIT, PI_HUB_TREE, "OPENJAIL_PI_HUB_TARBALL", d)
+
+
+def pi_hub_from_source():
+    """Whether pi/package.json takes pi-subagents-hub from the pinned source (`file:hub`) rather than npm."""
+    deps = json.loads((HERE / "pi" / "package.json").read_text())["dependencies"]
+    return deps.get("pi-subagents-hub") == "file:hub"
+
+
 def pi_themes(d):
     """The vendored themes for the build stage: themes/*.json and LICENSE of the pinned commit, the checker script and
     the default theme's name (the stage keeps the themes the image's Pi accepts)."""
@@ -393,6 +410,10 @@ def pi_context(d, extra=()):
     (d / "node.tar.gz").write_bytes(data)
     print(f"openchamber-pi-connector {PI_CONNECTOR_COMMIT[:12]} ({PI_CONNECTOR_REPO})")
     pi_connector(d / "connector")
+    hub = pi_hub_from_source()
+    if hub:
+        print(f"pi-subagents-hub {PI_HUB_COMMIT[:12]} ({PI_HUB_REPO})")
+        pi_hub(d / "hub")
     print(f"Pi themes {PI_THEMES_COMMIT[:12]} ({PI_THEMES_REPO}), default {PI_THEME_DEFAULT}")
     pi_themes(d / "themes")
     v, pkgs = pi_baked()
@@ -401,7 +422,8 @@ def pi_context(d, extra=()):
     return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
             "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra),
             f"openjail.pi.connector={PI_CONNECTOR_REPO}@{PI_CONNECTOR_COMMIT}",
-            f"openjail.pi.themes={PI_THEMES_REPO}@{PI_THEMES_COMMIT}"]
+            f"openjail.pi.themes={PI_THEMES_REPO}@{PI_THEMES_COMMIT}"] + (
+            [f"openjail.pi.hub={PI_HUB_REPO}@{PI_HUB_COMMIT}"] if hub else [])
 
 
 def cmd_build(a):
@@ -1074,9 +1096,10 @@ PI_PERMISSIONS_DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
 # reference stays in its skill until the model reads it (local models pay for every tool-spec token).
 PI_SUBAGENTS_DEFAULT = {"backgroundByDefault": False, "workflowToolExposure": "skill"}
 PI_SUBAGENT_PKGS = {"@tintinweb/pi-subagents", "pi-subagents-hub"}
-# pi-subagents-hub, with openjail's patch: finished agents stay in the Agent Hub and the fleet bar for 72 hours (a
-# weekend run and some), instead of 10 minutes and 4 seconds; then they are evicted, still revivable from disk.
-PI_HUB_DEFAULT = {"evictAfterMinutes": 72 * 60, "fleetLingerSeconds": 72 * 3600}
+# pi-subagents-hub (openjail's build): finished agents stay in the Agent Hub and the fleet bar for 72 hours (a
+# weekend run and some), instead of 10 minutes and 4 seconds; then they are evicted, still revivable from disk. An
+# Agent call without a name goes by its type's handle (reviewer-2), not a generated Docker-style name.
+PI_HUB_DEFAULT = {"evictAfterMinutes": 72 * 60, "fleetLingerSeconds": 72 * 3600, "generatedNames": False}
 
 
 def pi_settings(a, agent):

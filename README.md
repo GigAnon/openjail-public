@@ -241,14 +241,16 @@ brings them back.
 - **Subagents** (`Agent` tool, Claude Code style). Without a `pi/subagents.json`, openjail writes one into the Pi
   home at each start: `backgroundByDefault: false` (a call that does not say runs in the foreground; the extension's
   own default is background) and `workflowToolExposure: "skill"` (the workflow tool's ~4k-token script reference stays
-  in its skill until read). With pi-subagents-hub (branch `pi-hub`), also `evictAfterMinutes` and
-  `fleetLingerSeconds` (openjail's patch to the hub): a finished agent stays in the Agent Hub and in the fleet bar under
+  in its skill until read). With pi-subagents-hub (branch `pi-hub`; built from a pinned commit of
+  [our fork](https://github.com/GigAnon/pi-subagents-hub/tree/openjail), upstream plus openjail's changes), also
+  `evictAfterMinutes` and `fleetLingerSeconds`: a finished agent stays in the Agent Hub and in the fleet bar under
   the prompt for 72 hours instead of 10 minutes and 4 seconds (0 = until `/new`); then it is evicted, its conversation
-  still reopenable with `/agents revive` or `@handle`. The same patch gives the hub's subagents what Pi renders for
-  them (skills list, cwd) and, for `prompt_mode: replace` agents (the default), the project's AGENTS.md; append-mode
-  agents get it with the parent's prompt. An agent the model does not name goes by its type (`reviewer`,
-  `reviewer-2`) rather than a random Docker-style name, and a subagent's `read` shrinks an image over the model's
-  limits (or converts a BMP) as the main agent's does. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
+  still reopenable with `/agents revive` or `@handle`; and `generatedNames: false`: an agent the model does not name
+  goes by its type (`reviewer`, `reviewer-2`) rather than a random Docker-style name. Put them in your own
+  `pi/subagents.json` if you have one. The fork also gives the hub's subagents what Pi renders for them (skills list,
+  cwd) and, for `prompt_mode: replace` agents (the default), the project's AGENTS.md; append-mode agents get it with
+  the parent's prompt. A subagent's `read` shrinks an image over the model's limits (or converts a BMP) as the main
+  agent's does. Concurrency and depth are the extension's (`maxConcurrent`, `maxSubagentDepth` 2); how many
   requests actually run at once is the LLM server's slot count. Nesting: an agent file with `allowed_subagents:
   reviewer, implementer` (or `all`) gets its own `Agent` tool for those types.
 - **Subagents and permissions:** openjail's patch to `@tintinweb/pi-subagents` makes it announce its child sessions

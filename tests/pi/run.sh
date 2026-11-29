@@ -130,8 +130,8 @@ python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if s.get
     "$H/.pi/agent/subagents.json" && pass "default subagents.json (foreground by default) in the Pi home" \
     || fail "no default subagents.json"
 if grep -q pi-subagents-hub <<<"$(docker image inspect -f '{{index .Config.Labels "openjail.pi.packages"}}' "$IMAGE")"; then
-    python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if (s.get("evictAfterMinutes"), s.get("fleetLingerSeconds")) == (4320, 259200) else 1)' \
-        "$H/.pi/agent/subagents.json" && pass "hub keeps finished agents 72 h (subagents.json)" || fail "hub retention not in subagents.json"
+    python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if (s.get("evictAfterMinutes"), s.get("fleetLingerSeconds"), s.get("generatedNames")) == (4320, 259200, False) else 1)' \
+        "$H/.pi/agent/subagents.json" && pass "hub keeps finished agents 72 h, no generated names (subagents.json)" || fail "hub defaults not in subagents.json"
 fi
 
 # 1b. an ask rule in the nested reviewer, answered from the top-level session's UI (RPC), yes then no
@@ -185,7 +185,7 @@ assert "evil" not in s and s["defaultModel"] == "fake"
 assert any(p.endswith(("@tintinweb/pi-subagents", "pi-subagents-hub")) for p in s["packages"]), s
 EOF
 # a subagent reads an image over the model's limits (2048 px wide) and a BMP: both reach the model, shrunk or converted
-# (Pi's own read does it for tintinweb's subagents; the hub's pi-durable read needs openjail's patch)
+# (Pi's own read does it for tintinweb's subagents; the hub's pi-durable read needs openjail's build of the hub)
 python3 "$HERE/make_images.py" "$J/workspace/wide.png" "$J/workspace/pic.bmp"
 printf -- '---\ndescription: looks at images\ntools: read\n---\nLOOKER-MARKER look at images.\n' > "$J/pi/agents/looker.md"
 cat > "$T/s3.json" <<'EOF'

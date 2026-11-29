@@ -1,11 +1,15 @@
 {
   "name": "openjail-pi",
   "private": true,
-  "description": "Pi and the extensions baked into `openjail build --pi`. Exact versions; package-lock.json pins the rest. Every dependency other than pi itself is loaded as a Pi package; patches/ holds openjail's changes to some of them.",
+  "description": "Pi and the extensions baked into `openjail build --pi`. Exact versions; package-lock.json pins the rest. Every dependency other than pi itself is loaded as a Pi package; pi-subagents-hub is built from a pinned commit of GigAnon's fork (`file:hub`, see PI_HUB_COMMIT in openjail), and the overrides keep its pi-durable and chord at the image's Pi version (one pi-ai); patches/ holds openjail's changes to other packages.",
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.6.1",
     "@gotgenes/pi-permission-system": "42.2.0",
-    "pi-subagents-hub": "2026.11.212",
+    "pi-subagents-hub": "file:hub",
     "pi-context-inspector": "1.3.0"
+  },
+  "overrides": {
+    "@earendil-works/pi-durable": "1.6.1",
+    "@earendil-works/chord": "1.6.1"
   }
 }

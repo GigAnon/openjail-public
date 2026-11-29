@@ -1,5 +1,7 @@
 # Optional Pi (`openjail build --pi`). openjail puts a checksum-verified Node.js and pi/package*.json in the build
-# context (pi/ stays empty otherwise); npm ci without install scripts resolves the locked packages in this stage, then
+# context (pi/ stays empty otherwise); pi-subagents-hub, when pi/package.json takes it from source (`file:hub`), is
+# built first (hub/, GigAnon's fork at a pinned commit) and installed as a copy of its package (npm --install-links,
+# so dist/ but not src/); npm ci without install scripts resolves the locked packages in this stage, then
 # `--pi-package` ones (extra-packages, exact versions; the image keeps the resulting package-lock.json), applies
 # openjail's patches to installed packages (pi/patches/<scope>+<name>+<version>.patch, refused on another version),
 # builds openchamber-pi-connector (connector/, GigAnon's fork at a pinned commit; no runtime dependencies: only its
@@ -10,10 +12,15 @@ FROM debian:13-slim AS pi
 COPY pi/ /ctx/
 RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
     mkdir /node; tar -xzf /ctx/node.tar.gz -C /node --strip-components=1; \
+    if [ -d /ctx/hub ]; then \
+      cd /ctx/hub; PATH=/node/bin:$PATH npm ci --ignore-scripts --no-audit --no-fund; PATH=/node/bin:$PATH npm run build; \
+      rm -rf node_modules; \
+    fi; \
     cd /opt/openjail/pi; cp /ctx/package.json /ctx/package-lock.json .; \
-    PATH=/node/bin:$PATH npm ci --ignore-scripts --omit=dev --no-audit --no-fund; \
+    if [ -d /ctx/hub ]; then ln -s /ctx/hub hub; fi; \
+    PATH=/node/bin:$PATH npm ci --install-links --ignore-scripts --omit=dev --no-audit --no-fund; \
     if [ -s /ctx/extra-packages ]; then \
-      PATH=/node/bin:$PATH npm install --ignore-scripts --omit=dev --no-audit --no-fund --save-exact $(cat /ctx/extra-packages); \
+      PATH=/node/bin:$PATH npm install --install-links --ignore-scripts --omit=dev --no-audit --no-fund --save-exact $(cat /ctx/extra-packages); \
       for p in $(sed 's/@[^@]*$//' /ctx/extra-packages); do /node/bin/node -e ' \
         const fs = require("fs"), d = "node_modules/" + process.argv[1], j = require("./" + d + "/package.json"); \
         const conv = ["extensions", "skills", "prompts", "themes"].some(x => fs.existsSync(d + "/" + x)); \
@@ -39,7 +46,7 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
       /node/bin/node /ctx/themes/check-themes.mjs /ctx/themes/themes /opt/openjail/pi/themes "$(cat /ctx/themes/default)"; \
       cp /ctx/themes/LICENSE /opt/openjail/pi/themes/LICENSE; \
     fi; \
-    mkdir bin; cp /node/bin/node bin/; rm -rf /root/.npm
+    rm -f hub; mkdir bin; cp /node/bin/node bin/; rm -rf /root/.npm
 
 FROM debian:13-slim
 
