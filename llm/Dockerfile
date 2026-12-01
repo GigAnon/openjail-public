@@ -31,7 +31,10 @@ RUN git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/ll
     && if [ -n "$LLAMA_CPP_COMMIT" ] && [ "$commit" != "$LLAMA_CPP_COMMIT" ]; then \
          echo "llama.cpp $LLAMA_CPP_REF is $commit, expected $LLAMA_CPP_COMMIT" >&2; exit 1; fi \
     && echo "$commit" > /src/.commit && rm -rf /src/.git \
-    && num="${LLAMA_CPP_REF#b}" && case "$num" in ''|*[!0-9]*) num=0;; esac \
+    && num="${LLAMA_CPP_REF#b}" && case "$num" in ''|*[!0-9]*) \
+         num="$(git ls-remote --tags https://github.com/ggml-org/llama.cpp 'refs/tags/b*' \
+           | awk -v c="$commit" '$1 == c { sub("refs/tags/b", "", $2); print $2; exit }')"; \
+         case "$num" in ''|*[!0-9]*) num=0;; esac;; esac \
     && echo "-DLLAMA_BUILD_NUMBER=$num -DLLAMA_BUILD_COMMIT=$(cut -c1-7 /src/.commit)" > /src/.buildinfo
 
 # ---------------------------------------------------------------------------- build: ROCm
