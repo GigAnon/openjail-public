@@ -163,7 +163,7 @@ one token holds the pause of every instance.
     "pid": 1234, "ready_for": 812.4, "load_seconds": 21.3, "loads": 3,
     "last_error": null,               // llama-server's last error lines after a failure, or a config error
     "devices": ["ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24524 MiB free)", "..."],
-    "props": {"ctx_per_slot": 262144, "slots": 1, "modalities": ["vision"], "build": "b12124-8bed7cf"},
+    "props": {"ctx_per_slot": 262144, "slots": 1, "modalities": ["vision"], "build": "b12774-1715275"},
     "config_changed": false,          // the config file now asks for other settings than the running ones
     "url": "http://127.0.0.1:8000"
   },

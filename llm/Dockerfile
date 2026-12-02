@@ -22,8 +22,8 @@ ARG CMAKE_COMMON="-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_BACKEND_DL
 
 # ---------------------------------------------------------------------------- source
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS src
-ARG LLAMA_CPP_REF=b12124
-ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
+ARG LLAMA_CPP_REF=v1.1.0
+ARG LLAMA_CPP_COMMIT=171527522610996f5f0acf12334e185156ca8f44
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /src \
@@ -120,8 +120,8 @@ FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS run-cpu
 # ---------------------------------------------------------------------------- final
 FROM run-${BACKEND}
 ARG BACKEND
-ARG LLAMA_CPP_REF=b12124
-ARG LLAMA_CPP_COMMIT=8bed7cfb999cebc03d2cc5b78911026a8d57549a
+ARG LLAMA_CPP_REF=v1.1.0
+ARG LLAMA_CPP_COMMIT=171527522610996f5f0acf12334e185156ca8f44
 ARG GPU_TARGETS=gfx1100
 ARG CUDA_ARCHS="86-real;89-real;89-virtual"
 ARG ROCM_RUNTIME

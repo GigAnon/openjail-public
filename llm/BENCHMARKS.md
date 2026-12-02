@@ -1,6 +1,6 @@
 # openjail-llm measurements
 
-Measured with the images built from this repository (llama.cpp b12124, `8bed7cf`). Hosts are described by their
+Measured with the images built from this repository (llama.cpp b12124, `8bed7cf`; not yet re-measured on v1.1.0, the current pin). Hosts are described by their
 hardware. Model unless noted: Qwen3.8-27B Q8_0, 29.0 GB, a "fused" GGUF that keeps the MTP block, with its F16 vision
 projector (0.9 GB). Speeds are llama-server's own `timings` (or llama-bench), tokens per second.
 

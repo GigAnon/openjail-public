@@ -3429,7 +3429,7 @@ def cmd_list(a):
 LLM_IMAGE = "openjail/llm"
 LLM_NAME = "openjail-llm"
 LLM_DATA, LLM_CONTROL = 11435, 11436  # ports inside the container
-LLM_PIN = ("b12124", "8bed7cfb999cebc03d2cc5b78911026a8d57549a")  # llama.cpp tag, commit
+LLM_PIN = ("v1.1.0", "171527522610996f5f0acf12334e185156ca8f44")  # llama.cpp tag, commit
 LLM_BACKEND = {"amd": "rocm", "nvidia": "cuda", "nvidia-cdi": "cuda", "nvidia-host": "cuda", "none": "cpu"}
 # gpu = "nvidia-host": driver libraries taken from the host (no NVIDIA container toolkit), by soname. libcuda is
 # required; the others are loaded by libcuda or nvidia-smi when present (tileiras: recent drivers only). This is the
