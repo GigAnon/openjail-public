@@ -75,6 +75,35 @@ GPU0 runs about 8% below GPU1's clock at its thermal limit and its 303 W power c
 lockstep, so GPU0 sets the pace. The steeper curve (written through amdgpu overdrive) changed nothing: the fan ramp
 was identical, so the curve was not in effect (not committed, or ignored by this board).
 
+## One RX 7900 XTX (24 GB, ROCm), 2026-12-06
+
+llama.cpp v1.1.0 (b12774). Model: Qwen3.8-27B **Q4_K_M** (16.8 GB, MTP block kept) with its F16 vision projector;
+the Q8_0 (29 GB) does not fit one card. q8_0 KV, flash attention on, `parallel = 1`, MTP, `--cache-ram 18000`.
+The CPU's integrated GPU (gfx1036) is also a ROCm device: select the discrete card with `HIP_VISIBLE_DEVICES`,
+or llama.cpp places layers on the iGPU too and aborts ("device kernel image is invalid": the image is built for
+gfx1100 only).
+
+llama-bench (`-ngl 999 -ctk q8_0 -ctv q8_0 -fa on`, 3 repetitions, no MTP, no projector):
+
+| Test | Result |
+|---|---|
+| pp2048, depth 0 | 1053 ± 11 t/s |
+| tg128, depth 0 | 37.97 ± 0.01 t/s |
+
+As fast as two cards with tensor split at Q8_0 (1099 / 36.1 t/s on this build): generation is bound by memory
+bandwidth, and the Q4_K_M weights are about half the size. Hotspot 100 °C at the 303 W power cap within seconds.
+
+Context, the same 18.8K-token prompt through llama-server:
+
+| ctx | How it was set | Prefill | Generation (MTP) |
+|---|---|---|---|
+| 150,272 | `fit = true`, no `ctx` (auto-fit, 1 GiB margin) | 392 t/s, one 2K chunk took 17 s | 47 t/s, 67% accepted |
+| **131,072** | **`ctx = 131072`** | **888 t/s, smooth (1028 -> 942 t/s)** | **46 t/s, 50% accepted** |
+
+Auto-fit chose a context that left too little VRAM once requests ran (the card was not driving a display: 24,480 of
+24,560 MiB free at load); the slow chunk is the driver moving buffers to system memory. 131,072 is the working
+value for this model, projector and MTP on one 24 GB card.
+
 ## Three RTX 6000 Ada (48 GB each, no NVLink)
 
 Driver 595.45, P2P available on all pairs (one pair on the same PCIe switch). Reference measured with another
