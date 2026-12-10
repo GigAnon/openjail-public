@@ -3657,6 +3657,34 @@ def llm_gate_check(image=None):
                  "`openjail llm build` (or import a newer image)" + (", then `openjail llm restart`" if image is None else ""))
 
 
+def llm_image_info():
+    """The running container's image: (tag, llama.cpp ref, commit, stale). stale: the tag now names another image
+    (rebuilt since the container started; `openjail llm restart` switches). None when it cannot be inspected."""
+    if DRY:
+        return None
+    r = subprocess.run([engine(), "inspect", "-f", '{{.Image}}|{{.Config.Image}}|'
+                        '{{index .Config.Labels "openjail.llm.llama_cpp"}}|'
+                        '{{index .Config.Labels "openjail.llm.llama_cpp_commit"}}', LLM_NAME],
+                       capture_output=True, text=True)
+    parts = r.stdout.strip().split("|")
+    if r.returncode or len(parts) != 4:
+        return None
+    image_id, tag, ref, commit = parts
+    t = subprocess.run([engine(), "image", "inspect", "-f", "{{.Id}}", tag], capture_output=True, text=True)
+    def bare(i):
+        return i.strip().removeprefix("sha256:")
+    stale = t.returncode == 0 and bool(bare(t.stdout)) and bare(t.stdout) != bare(image_id)
+    return tag, ref, commit, stale
+
+
+def llm_image_note(info):
+    """The warning for a container started before its image was rebuilt (None when it is current)."""
+    if info and info[3]:
+        return (f"{info[0]} was rebuilt after {LLM_NAME} started; it still runs the old image "
+                f"(llama.cpp {info[1] or '?'}): `openjail llm restart` to switch")
+    return None
+
+
 def llm_running():
     if DRY:
         return False
@@ -4071,6 +4099,9 @@ def cmd_llm_status(a):
         llm_status_instance(i, pad, models=c["explicit"])
     for n, g in enumerate(body.get("gpus") or []):
         print(("gpus:     " if n == 0 else "          ") + fmt_gpu(g))
+    img = llm_image_info()
+    if img:
+        print(f"image:    {img[0]}, llama.cpp {img[1] or '?'}" + (f" ({img[2][:7]})" if img[2] else ""))
     mem = llm_memory()
     if mem and (mem["max"] or mem["peak"] or mem["oom_kill"]):
         def g(n):
@@ -4089,6 +4120,8 @@ def cmd_llm_status(a):
         print(f"warning:  {w}")
     if any((i.get("backend") or {}).get("config_changed") for i in insts.values()):
         print("note:     the config file changed a loaded model's settings (or no longer parses): `openjail llm reload` applies it")
+    if llm_image_note(img):
+        print(f"note:     {llm_image_note(img)}")
     if llm_label("openjail.fp") != llm_fp(raw, c):
         print(f"note:     [container]/[limits] in {path} changed since the container started (or it predates this "
               "version): `openjail llm restart` to apply")
@@ -4417,6 +4450,9 @@ def cmd_llm_bench(a):
     _path, _raw, c = llm_config()
     if not llm_running():
         sys.exit(f"{LLM_NAME} is not running (`openjail llm up`): the benchmark runs in its container")
+    note = llm_image_note(llm_image_info())
+    if note:
+        print(f"warning: {note}; this benchmark runs the old one", file=sys.stderr)
     r = llm_gate_exec(c, ["--bench-args"] + ([a.model] if a.model else [])
                       + (["--instance", a.instance] if a.instance else []))
     if r.returncode:
