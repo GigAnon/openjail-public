@@ -1,0 +1,106 @@
+rc=0
+{
+  "format": "openjail-info/1",
+  "project": {
+    "root": "/tmp/ojcli-golden/jail",
+    "jail_dir": true,
+    "hash": "ee532272",
+    "toml": "/tmp/ojcli-golden/jail/config/openjail.toml",
+    "tool": "opencode",
+    "workspace": "/tmp/ojcli-golden/jail/workspace",
+    "workdir": "/workspace"
+  },
+  "engine": {
+    "name": "docker",
+    "version": null,
+    "usable": false,
+    "rootless": null,
+    "chosen_by": "OPENJAIL_ENGINE",
+    "other": "podman"
+  },
+  "state": {
+    "dir": "<HOME>/.local/share/openjail/ee532272",
+    "exists": false,
+    "dirs": [
+      {
+        "name": "home",
+        "host": "<HOME>/.local/share/openjail/ee532272/home",
+        "container": "/home/openjail",
+        "exists": false,
+        "used_by": "opencode"
+      },
+      {
+        "name": "claude-home",
+        "host": "<HOME>/.local/share/openjail/ee532272/claude-home",
+        "container": "/home/openjail",
+        "exists": false,
+        "used_by": "claude"
+      },
+      {
+        "name": "pi-home",
+        "host": "<HOME>/.local/share/openjail/ee532272/pi-home",
+        "container": "/home/openjail",
+        "exists": false,
+        "used_by": "pi"
+      },
+      {
+        "name": "tmp",
+        "host": "<HOME>/.local/share/openjail/ee532272/tmp",
+        "container": "/tmp",
+        "exists": false,
+        "used_by": "all"
+      }
+    ],
+    "log": {
+      "host": "<HOME>/.local/share/openjail/ee532272/home/.local/share/opencode/log/opencode.log",
+      "exists": false
+    }
+  },
+  "mounts": {
+    "config_root": null,
+    "config_source": "default ~/.config/opencode",
+    "config_error": null,
+    "config_entries": [],
+    "identity": [
+      "<HOME>/.cache/openjail/passwd-<uid>-<gid>",
+      "<HOME>/.cache/openjail/group-<uid>-<gid>"
+    ],
+    "extra": [
+      {
+        "host": "<HOME>/models",
+        "container": "/models",
+        "rw": false,
+        "exists": true
+      },
+      {
+        "host": "<HOME>/models",
+        "container": "/data",
+        "rw": true,
+        "exists": true
+      }
+    ],
+    "gpu": null
+  },
+  "env": [],
+  "path": null,
+  "limits": {
+    "memory": "8g",
+    "memory-swap": "8g",
+    "cpus": "2",
+    "pids-limit": "4096",
+    "shm-size": "1g"
+  },
+  "security": [
+    "--read-only",
+    "--cap-drop ALL",
+    "no-new-privileges",
+    "--pull never"
+  ],
+  "image": {
+    "base": null,
+    "base_in_other_engine": null,
+    "project": null
+  },
+  "running": [],
+  "ports": []
+}

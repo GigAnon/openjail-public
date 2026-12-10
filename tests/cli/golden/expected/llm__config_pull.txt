@@ -1,0 +1,151 @@
+rc=0
+info: LLM config read from <HOME>/.config/openjail/llm.toml; to share it with the other users of docker, move it into a volume: `openjail llm config push <HOME>/.config/openjail/llm.toml` (models_dir must then be an absolute path)
+# openjail-llm: one inference container per host (`openjail llm ...`).
+# `openjail llm init` writes this file (./llm.toml); `openjail llm config push FILE` installs it in the volume
+# openjail-llm-config, shared by every user of the engine and mounted read-only into the container (`config pull` gets
+# it back, `config rollback` returns to the previous version). With $OPENJAIL_LLM_CONFIG, that file is used instead
+# (its directory mounted). [container] and [limits] are read by the openjail script (`openjail llm restart` applies
+# them); [gate], [server], [models.*] and [instances.*] by the gate inside the container, which re-reads them at each
+# model load (`openjail llm reload` applies them at once).
+
+[container]
+# amd: ROCm image.
+# nvidia-host (recommended on NVIDIA): CUDA image; the /dev/nvidia* nodes are passed and the host's own driver
+#   libraries (libcuda and a few others, found with ldconfig) mounted read-only. No container toolkit, no root,
+#   follows driver updates, and mounts far less than the toolkit (no graphics, video, Xorg or OpenCL files).
+# nvidia: --gpus all, needs the NVIDIA container toolkit configured for Docker (root).
+# nvidia-cdi: --device nvidia.com/gpu=all, needs a CDI spec (/etc/cdi/nvidia.yaml, regenerated after driver updates).
+# none: CPU image.
+# Pick GPUs with env CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (check the numbering first).
+gpu = "amd"
+# Host directory with the GGUF files, mounted read-only at /models. An absolute path (the config is shared: ~ would
+# depend on who runs openjail); readable by whoever runs `openjail llm up` (the container runs as that user).
+models_dir = "/path/to/models"
+# Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
+# image = "openjail/llm:rocm"
+# Inference port (without [instances]), published on <IP> (plain opencode on this host) and on the docker0 bridge
+# address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
+# the gate has no API keys yet.
+port = 11435
+bind = ["<IP>", "docker0"]
+# Control port (/gate/*), published on <IP> only.
+control_port = 11436
+# "host": /gate/* only on the control port (default).
+# "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (e.g. a GPU job in a jail).
+control = "host"
+# Extra environment for llama-server, e.g. which GPUs it sees (check the numbering first).
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+
+# Same keys as a project's [limits] (memory, memory_swap, cpus, pids, shm); unset keys default to 3/4 of
+# the host's RAM and CPUs, 4096 processes and a 1 GiB /dev/shm (NCCL needs it for CUDA tensor split), "none" removes
+# a limit (shm: back to the engine's 64 MiB).
+# llama-server's host memory counts against `memory`: the prompt cache (--cache-ram in a model's args, MiB), the
+# vision projector, its buffers, and the model file's page cache (reclaimable). A prompt cache close to the limit gets
+# llama-server killed by the out-of-memory killer when it saves a slot (e.g. a subagent returning to its parent);
+# `openjail llm status` shows the peak, the limit and the kills.
+# memory_swap = memory + swap: with swap on the host, the prompt cache's cold entries page out to disk instead of the
+# container being killed (`openjail llm init` sets it to memory + --cache-ram).
+[limits]
+# memory = "24g"
+# memory_swap = "32g"
+
+[gate]
+# State when the container starts: running, or paused (nothing loads until a resume).
+default_state = "running"
+# Pause lease (seconds) for POST /gate/pause without ?ttl=; 0 = such pauses never expire.
+default_ttl = 3600
+# Unload the model after this many seconds without inference; 0 = never.
+idle_unload = 0
+# Seconds allowed for a model load (a 29 GB GGUF from a cold page cache takes a while).
+load_timeout = 900
+# Seconds a pause+unload waits for running requests before answering 409 "busy".
+drain_timeout = 120
+# Seconds between SIGTERM and SIGKILL when stopping llama-server.
+stop_timeout = 30
+# Log a gap of this many seconds without upstream bytes mid-response (0 = off).
+stall_log = 30
+# After a failed load, requests get 503 for this long instead of starting it again.
+failure_backoff = 30
+# Endpoints beyond the default inference allowlist, as "METHOD /path".
+# extra_paths = ["POST /tokenize"]
+
+[server]
+# Arguments for every model. --model, --host, --port, --alias and --no-webui are set by the gate;
+# the agent tools (--tools, --agent, MCP), downloads (-hf, --model-url) and --sleep-idle-seconds are refused.
+# --cache-ram: host RAM for llama-server's prompt cache, in MiB (llama.cpp's default 8192; -1 unlimited, 0 off). It
+# keeps earlier prompts' state, so a session coming back to its slot (opencode: subagent -> parent) is not processed
+# again. It counts against [limits] memory: close to the limit, llama-server gets OOM-killed when it saves a slot.
+# With [instances], each one has its own cache: they add up. A 100K-token Qwen3.8-27B state with q8_0 KV is ~6 GB.
+# host: (`openjail llm init` writes this host's RAM and the value it suggests here)
+args = ["--flash-attn", "on", "--jinja", "--cache-ram", "8192"]
+
+# One table per model; with several (and no [instances]), exactly one has default = true (the model loaded on demand).
+# `openjail llm config` prints each model's llama-server command line and warnings, without starting anything.
+# Keys (all optional except file):
+#   file              GGUF file, relative to models_dir (or an absolute path inside the container, under /models)
+#   ctx               context per slot, in tokens (llama-server gets --ctx-size ctx x parallel)
+#   parallel          slots (concurrent requests); unset, llama-server makes 4 slots sharing one pool
+#   shared_kv         true: the slots share one pool of ctx x parallel tokens, one slot may use it all
+#   kv                KV cache type: f16 (llama.cpp's default), q8_0, q4_0, bf16, ...
+#   split             how the weights spread over GPUs: layer, row, tensor, none
+#   tensor_split      shares per GPU, e.g. [1, 1]. With split = "tensor", keep them equal: attention and its KV cache
+#                     are split in whole KV heads, so an uneven ratio moves whole heads (llm/README.md)
+#   gpu_layers        "all" or a number
+#   mtp               true: speculative decoding with the model's own MTP block (GGUFs that keep it)
+#   template          chat template file, relative to models_dir
+#   mmproj            vision projector file, relative to models_dir; image_min_tokens: minimum tokens per image
+#   fit               true: llama.cpp's auto-fit (default off: what is set here is what loads, or the load fails)
+#   env               environment for llama-server, e.g. { HIP_VISIBLE_DEVICES = "1,0" }
+#   extends           another model's name: start from its keys (default is not inherited; args replaces)
+#   args              any other llama-server flags (not those a key above sets: one source per setting)
+[models.qwen38]
+file = "Qwen3.8-27B-Uncensored-Q8_0.gguf"
+default = true
+ctx = 262144
+parallel = 1
+kv = "q8_0"
+split = "layer"
+gpu_layers = "all"
+template = "qwen3.8-froggeric.jinja"
+
+# Measured best on 2x RX 7900 XTX (llm/BENCHMARKS.md): tensor split + MTP + q8_0 KV at 262K with vision fits with
+# 2.5-3 GB free per card; ~57 tok/s generation (layer split: ~22), 28-29 tok/s at 214K tokens of context. The projector
+# goes to the first device: HIP_VISIBLE_DEVICES = "1,0" puts it on GPU1 (GPU0 drives the display). To use it, move
+# default = true here.
+# [models.qwen38-fast]
+# extends = "qwen38"
+# split = "tensor"
+# tensor_split = [1, 1]
+# mtp = true
+# mmproj = "mmproj-Qwen3.8-27B-Uncensored-F16.gguf"
+# image_min_tokens = 1024
+# env = { HIP_VISIBLE_DEVICES = "1,0" }
+
+# Instances: several llama-servers in this container, behind the same gate, each with its own inference port,
+# pause lease and loaded model (e.g. a big model on two GPUs and a small one on a third). Each lists the [models.*]
+# it may load (a model can be listed by several); without [instances], one instance serves every model on `port`.
+# Keys:
+#   models    model names (required)
+#   default   the one loaded on demand (optional with a single model, or when one listed model has default = true)
+#   port      its inference port, published as is (required; [container] port is then not used)
+#   env       environment for its llama-server, over the model's env: GPU selection belongs here
+#   args      llama-server flags for every model of this instance, after the model's (e.g. ["--cache-ram", "4096"]);
+#             not those a model key sets
+#   ctx, parallel, shared_kv, kv, split, tensor_split, gpu_layers, mtp, template, mmproj, image_min_tokens, fit:
+#             the model keys, for every model of this instance (the instance's value wins over the model's), e.g. the
+#             same model with split = "tensor" on two GPUs here and parallel = 2 with less ctx on a third elsewhere
+# `openjail llm pause/resume/unload` act on every instance unless given --instance; `load` finds the instance from the
+# model, or needs --instance when several serve it. Adding an instance or changing a port: `openjail llm restart`.
+# Instances that share a GPU (or select none) compete for its VRAM: the gate warns. Their prompt caches (--cache-ram,
+# llama.cpp's default 8192 MiB each) add up against [limits] memory.
+# [instances.main]
+# models = ["qwen38", "qwen38-fast"]
+# default = "qwen38"
+# port = 11435
+# env = { HIP_VISIBLE_DEVICES = "0,1" }
+#
+# [instances.small]
+# models = ["qwen3-4b"]
+# port = 11437
+# env = { HIP_VISIBLE_DEVICES = "2" }
+# args = ["--cache-ram", "2048"]

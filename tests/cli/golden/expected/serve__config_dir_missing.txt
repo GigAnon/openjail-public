@@ -1,0 +1,2 @@
+rc=1
+config dir not found: /tmp/ojcli-golden/jail/nope

@@ -1,0 +1,2 @@
+rc=1
+[limits] memory = 'lots': use a size with a unit, e.g. "8g", or "none"

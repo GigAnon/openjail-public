@@ -1,0 +1,3 @@
+rc=2
+usage: openjail gc [-h] [--days DAYS]
+openjail gc: error: argument --days: invalid int value: 'x'

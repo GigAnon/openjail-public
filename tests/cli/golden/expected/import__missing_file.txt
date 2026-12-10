@@ -1,0 +1,3 @@
+rc=2
+usage: openjail import [-h] file
+openjail import: error: the following arguments are required: file

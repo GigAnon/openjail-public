@@ -1,0 +1,2 @@
+rc=1
+info: LLM config read from <HOME>/.config/openjail/llm.toml; to share it with the other users of docker, move it into a volume: `openjail llm config push <HOME>/.config/openjail/llm.toml` (models_dir must then be an absolute path)
