@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Fake container engine for the openjail CLI tests (stdlib only).
+
+Installed as `docker`; `podman` is a symlink to this file and behaves the same, with Podman's
+version and info. Called by openjail through PATH. See README.md next to this file.
+
+Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
+  --version                      docker: "Docker version 27.0.0, build fake"; podman: "podman version 5.0.0"
+  version [-f T]                 Client/Server version
+  info [-f T]                    engine info (docker: ServerVersion, SecurityOptions, ...; podman: host.security...)
+  ps [-a] [-q] [-f F]... [--format T]
+  inspect [-f T] [--type T] NAME|ID...        containers first, then images
+  image inspect [-f T] REF...
+  image ls|images [-a] [-q] [-f F]... [--format T] [REF...]
+  image rm|rmi [-f] REF...
+  run [options] IMAGE [CMD...]   -d adds a running container; foreground records an exited one (removed with --rm);
+                                 the command is NOT executed. Options: see RUN_BOOL / RUN_VAL below.
+  start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted
+  rm [-f] NAME...
+  exec [-d] [-i] [-t] [-e K=V] [-w DIR] [-u USER] NAME CMD...    answered from the exec rules
+  logs [-n N] [-f] [-t] [--since X] NAME         the container's "logs" text (state), tail applied
+  cp SRC DST                     checks that the NAME: side exists; copies nothing
+  pull REF                       present locally: ok; missing: error (never pulls)
+  tag SRC DST
+  save [-m] [-o FILE] REF...     writes a fake archive (JSON) to stdout or FILE
+  load [-i FILE] [-q]            reads a fake archive from FILE or stdin
+  build ...                      logs and succeeds (registers no image)
+  port NAME [PRIVATE]
+  network inspect [-f T] NAME... (bridge, host, none)
+  volume create [--label K=V] [-d D] [NAME]
+  volume inspect [-f T] NAME...
+  volume ls [-q] [-f F]... [--format T]
+  volume rm [-f] NAME...
+
+Env: FAKE_ENGINE_LOG (append one line per call), FAKE_ENGINE_STATE (JSON state, see README.md).
+"""
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import sys
+
+PROG = os.path.basename(sys.argv[0])
+PODMAN = PROG == "podman"
+VERSION = "5.0.0" if PODMAN else "27.0.0"
+DEFAULT_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ST = {}
+PATH_STATE = None
+
+
+class Rc(Exception):
+    """Stop with this exit code; msg goes to stderr."""
+
+    def __init__(self, rc, msg=""):
+        super().__init__(msg)
+        self.rc, self.msg = rc, msg
+
+
+def unsupported(what):
+    return Rc(2, f"fake engine: unsupported {what}")
+
+
+def err(msg):
+    return Rc(1, ("Error: " if PODMAN else "Error response from daemon: ") + msg)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+# ---- Go templates: the subset openjail uses -----------------------------------------------------------------------
+
+class TplError(Exception):
+    pass
+
+
+TOKEN = re.compile(r"\{\{(.*?)\}\}", re.S)
+
+
+def parse_tpl(src):
+    root, stack, pos = [], [[]], 0
+    stack = [root]
+    for m in TOKEN.finditer(src):
+        if m.start() > pos:
+            stack[-1].append(("text", src[pos:m.start()]))
+        pos = m.end()
+        e = m.group(1).strip()
+        if e.startswith("range "):
+            body = []
+            stack[-1].append(("range", e[6:].strip(), body))
+            stack.append(body)
+        elif e == "end":
+            if len(stack) == 1:
+                raise TplError(src)
+            stack.pop()
+        else:
+            stack[-1].append(("expr", e))
+    if len(stack) != 1 or "{{" in src[pos:] or "}}" in src[pos:]:
+        raise TplError(src)
+    if pos < len(src):
+        root.append(("text", src[pos:]))
+    return root
+
+
+def lookup(dot, path):
+    """Go field names (capitalised) also find lower-case JSON keys: Podman's info JSON is lower-case, its templates are not."""
+    if path == ".":
+        return dot
+    cur = dot
+    for p in path[1:].split("."):
+        if not isinstance(cur, dict):
+            return None
+        for key in (p, p[:1].lower() + p[1:]):
+            if key in cur:
+                cur = cur[key]
+                break
+        else:
+            return None
+    return cur
+
+
+def show(v):
+    if v is None:
+        return "<no value>"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, dict):  # docker ps prints a label map as k=v,k=v
+        return ",".join(f"{k}={x}" for k, x in sorted(v.items()))
+    if isinstance(v, (list, tuple)):
+        raise TplError("list")
+    return str(v)
+
+
+def ev(e, dot):
+    m = re.fullmatch(r"json (\.[\w.]*)", e)
+    if m:
+        return json.dumps(lookup(dot, m.group(1)), separators=(",", ":"))
+    m = re.fullmatch(r'index (\.[\w.]*) "([^"]*)"', e)
+    if m:
+        v = lookup(dot, m.group(1)) or {}
+        if not isinstance(v, dict):
+            raise TplError(e)
+        return str(v.get(m.group(2), ""))
+    m = re.fullmatch(r'\.Label "([^"]*)"', e)
+    if m:
+        return str((lookup(dot, ".Labels") or {}).get(m.group(1), ""))
+    if re.fullmatch(r"\.[\w.]*", e):
+        return show(lookup(dot, e))
+    raise TplError(e)
+
+
+def render(nodes, dot):
+    out = []
+    for n in nodes:
+        if n[0] == "text":
+            out.append(n[1].replace("\\t", "\t").replace("\\n", "\n"))
+        elif n[0] == "expr":
+            out.append(ev(n[1], dot))
+        else:
+            seq = lookup(dot, n[1]) if re.fullmatch(r"\.[\w.]*", n[1]) else None
+            seq = list(seq.values()) if isinstance(seq, dict) else (seq or [])
+            if not isinstance(seq, list):
+                raise TplError(n[1])
+            for item in seq:
+                out.append(render(n[2], item))
+    return "".join(out)
+
+
+def tpl(fmt, dot):
+    if fmt.startswith("table "):
+        raise Rc(2, f"fake engine: unsupported template: {fmt}")
+    try:
+        return render(parse_tpl(fmt), dot)
+    except TplError:
+        raise Rc(2, f"fake engine: unsupported template: {fmt}")
+
+
+# ---- argument parsing ---------------------------------------------------------------------------------------------
+
+def parse(args, bools=(), vals=(), multi=(), short=None, stop_at_pos=False):
+    """Options by long name (short letters through `short`). Returns (flags, positionals): flags[long] is True for a
+    boolean, a string for a value (last wins), a list for a multi-value option. Unknown options are unsupported."""
+    short = short or {}
+    flags, pos = {}, []
+    i = 0
+
+    def take(name, val):
+        if name in multi:
+            flags.setdefault(name, []).append(val)
+        else:
+            flags[name] = val
+
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos.extend(args[i:])
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in bools:
+                flags[name] = True
+            elif name in vals:
+                if not eq:
+                    if i >= len(args):
+                        raise unsupported(f"option without value: {a}")
+                    val = args[i]
+                    i += 1
+                take(name, val)
+            else:
+                raise unsupported(f"option: {name}")
+        elif a.startswith("-") and len(a) > 1:
+            for k, ch in enumerate(a[1:]):
+                name = short.get(ch)
+                if name is None:
+                    raise unsupported(f"option: -{ch}")
+                if name in bools:
+                    flags[name] = True
+                elif name in vals:
+                    rest = a[2 + k:]
+                    if rest:
+                        val = rest
+                    elif i < len(args):
+                        val = args[i]
+                        i += 1
+                    else:
+                        raise unsupported(f"option without value: -{ch}")
+                    take(name, val)
+                    break
+                else:
+                    raise unsupported(f"option: -{ch}")
+        else:
+            pos.append(a)
+            if stop_at_pos:
+                pos.extend(args[i:])
+                break
+    return flags, pos
+
+
+def norm_ref(ref):
+    last = ref.rsplit("/", 1)[-1]
+    return ref if ":" in last or "@" in ref else ref + ":latest"
+
+
+def image_id(ref, img):
+    return img.get("id") or "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
+
+
+def label_ok(labels, spec):
+    lk, eq, lv = spec.partition("=")
+    return lk in labels and (not eq or labels[lk] == lv)
+
+
+def check_filter(f, allowed):
+    k, _, v = f.partition("=")
+    if k not in allowed or "=" not in f and k != "label":
+        raise unsupported(f"filter: {f}")
+    return k, v
+
+
+# ---- state ----------------------------------------------------------------------------------------------------------
+
+def load_state():
+    st = {"containers": [], "images": {}, "exec": [], "fail": [], "volumes": {}}
+    if PATH_STATE and os.path.exists(PATH_STATE):
+        with open(PATH_STATE) as f:
+            loaded = json.load(f)
+        st.update(loaded)
+    for k, v in (("containers", []), ("images", {}), ("exec", []), ("fail", []), ("volumes", {})):
+        st.setdefault(k, v)
+    return st
+
+
+def save_state(before):
+    if not PATH_STATE:
+        return
+    after = json.dumps(ST, sort_keys=True)
+    if after == before:
+        return
+    tmp = f"{PATH_STATE}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(ST, indent=2) + "\n")
+    os.replace(tmp, PATH_STATE)
+
+
+def find_container(name):
+    for c in ST["containers"]:
+        if c["name"] == name or (len(name) >= 3 and c["id"].startswith(name)):
+            return c
+    return None
+
+
+def container_state(c):
+    return "running" if c["running"] else "exited"
+
+
+def find_image(ref):
+    key = norm_ref(ref)
+    return key if key in ST["images"] else None
+
+
+def require_container(name):
+    c = find_container(name)
+    if c is None:
+        raise err(f"No such container: {name}")
+    return c
+
+
+def container_ip(c):
+    if not c["running"]:
+        return ""
+    return f"172.17.0.{ST['containers'].index(c) + 2}"
+
+
+def container_object(c):
+    ref = find_image(c["image"])
+    return {
+        "Id": c["id"], "Name": "/" + c["name"], "Created": c["created"],
+        "Image": image_id(ref, ST["images"][ref]) if ref else c["image"],
+        "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"]},
+        "State": {"Status": container_state(c), "Running": c["running"], "ExitCode": 0, "StartedAt": c["created"]},
+        "NetworkSettings": {"Ports": c["ports"], "Networks": {"bridge": {"IPAddress": container_ip(c)}}},
+        "Mounts": c["mounts"],
+    }
+
+
+def image_object(ref):
+    img = ST["images"][ref]
+    return {"Id": image_id(ref, img), "RepoTags": [ref], "Created": img.get("created", "1970-01-01T00:00:00Z"),
+            "Architecture": "amd64", "Os": "linux",
+            "Config": {"Labels": img.get("labels") or {}, "Env": img.get("env") or [DEFAULT_PATH]}}
+
+
+def container_row(c):
+    return {"ID": c["id"][:12], "Names": c["name"], "Image": c["image"], "Command": "", "CreatedAt": c["created"],
+            "Status": "Up" if c["running"] else "Exited (0)", "State": container_state(c), "Ports": "",
+            "Labels": c["labels"], "Networks": "bridge", "Size": "0B", "RunningFor": "", "Mounts": ""}
+
+
+def image_row(ref):
+    img = ST["images"][ref]
+    repo, _, tag = ref.rpartition(":")
+    return {"Repository": repo, "Tag": tag, "ID": image_id(ref, img).split(":")[-1][:12],
+            "Size": "0B", "CreatedAt": img.get("created", ""), "Labels": img.get("labels") or {}}
+
+
+def emit(objs, fmt, short=None, plain=None):
+    """Rows or objects: a Go template per item, `short` ids (-q), or the default text (tab-separated rows)."""
+    if short is not None:
+        return "".join(s + "\n" for s in short)
+    if fmt is not None:
+        return "".join(tpl(fmt, o) + "\n" for o in objs)
+    return plain or json.dumps(objs, indent=4) + "\n"
+
+
+def info_object():
+    if PODMAN:
+        return {"host": {"security": {"rootless": True, "seccompEnabled": True, "apparmorEnabled": False,
+                                      "selinuxEnabled": False, "seccompProfilePath": "/usr/share/containers/seccomp.json"},
+                         "cgroupVersion": "v2", "logDriver": "journald", "ociRuntime": {"name": "crun"}},
+                "version": {"Version": VERSION}}
+    return {"ServerVersion": VERSION, "CgroupVersion": "2", "LoggingDriver": "json-file",
+            "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
+            "Runtimes": {"runc": {"path": "runc"}}, "Warnings": [], "Name": "fake"}
+
+
+# ---- commands -------------------------------------------------------------------------------------------------------
+
+def cmd_version(args):
+    f, _ = parse(args, vals={"--format"}, short={"f": "--format"})
+    obj = {"Client": {"Version": VERSION}, "Server": {"Version": VERSION}}
+    if f.get("--format") is None:
+        return f"Client:\n Version: {VERSION}\nServer:\n Version: {VERSION}\n"
+    return tpl(f["--format"], obj) + "\n"
+
+
+def cmd_info(args):
+    f, _ = parse(args, vals={"--format"}, short={"f": "--format"})
+    obj = info_object()
+    if f.get("--format") is None:
+        return json.dumps(obj, indent=2) + "\n"
+    return tpl(f["--format"], obj) + "\n"
+
+
+def cmd_ps(args):
+    f, _ = parse(args, bools={"--all", "--quiet"}, vals={"--filter", "--format"}, multi={"--filter"},
+                 short={"a": "--all", "q": "--quiet", "f": "--filter"})
+    rows = []
+    for c in ST["containers"]:
+        if not (f.get("--all") or c["running"]):
+            continue
+        ok = True
+        for spec in f.get("--filter", []):
+            k, v = check_filter(spec, ("label", "name", "status"))
+            if k == "label":
+                ok = ok and label_ok(c["labels"], v)
+            elif k == "name":
+                ok = ok and bool(re.search(v, c["name"]))
+            else:
+                ok = ok and container_state(c) == v
+        if ok:
+            rows.append(c)
+    if f.get("--quiet"):
+        return emit([], None, short=[c["id"][:12] for c in rows])
+    if f.get("--format") is None:
+        head = "CONTAINER ID\tIMAGE\tSTATUS\tNAMES\n"
+        return head + "".join(f"{c['id'][:12]}\t{c['image']}\t{container_row(c)['Status']}\t{c['name']}\n" for c in rows)
+    return emit([container_row(c) for c in rows], f["--format"])
+
+
+def cmd_inspect(args, images_only=False):
+    f, pos = parse(args, bools={"--size"}, vals={"--format", "--type"}, short={"f": "--format", "s": "--size"})
+    if not pos:
+        raise unsupported("inspect without a name")
+    objs = []
+    for name in pos:
+        if images_only:
+            ref = find_image(name)
+            if ref is None:
+                raise Rc(1, f"Error: No such image: {name}")
+            objs.append(image_object(ref))
+            continue
+        c = find_container(name)
+        if c is not None:
+            objs.append(container_object(c))
+            continue
+        ref = find_image(name)
+        if ref is None:
+            raise Rc(1, f"Error: No such object: {name}")
+        objs.append(image_object(ref))
+    return emit(objs, f.get("--format"))
+
+
+def cmd_image_ls(args):
+    f, pos = parse(args, bools={"--all", "--quiet", "--no-trunc"}, vals={"--filter", "--format"}, multi={"--filter"},
+                   short={"a": "--all", "q": "--quiet", "f": "--filter"})
+    wanted = {norm_ref(p) for p in pos} | {p for p in pos}
+    refs = []
+    for ref in ST["images"]:
+        repo = ref.rpartition(":")[0]
+        if pos and ref not in wanted and repo not in pos:
+            continue
+        ok = True
+        for spec in f.get("--filter", []):
+            k, v = check_filter(spec, ("label", "reference"))
+            if k == "label":
+                ok = ok and label_ok(ST["images"][ref].get("labels") or {}, v)
+            else:
+                ok = ok and fnmatch.fnmatch(ref, v)
+        if ok:
+            refs.append(ref)
+    if f.get("--quiet"):
+        return emit([], None, short=[image_id(r, ST["images"][r]).split(":")[-1][:12] for r in refs])
+    if f.get("--format") is None:
+        return "REPOSITORY\tTAG\tIMAGE ID\n" + "".join(
+            f"{r.rpartition(':')[0]}\t{r.rpartition(':')[2]}\t{image_row(r)['ID']}\n" for r in refs)
+    return emit([image_row(r) for r in refs], f["--format"])
+
+
+def cmd_image(args):
+    if not args:
+        raise unsupported("image command")
+    sub, rest = args[0], args[1:]
+    if sub == "inspect":
+        return cmd_inspect(rest, images_only=True)
+    if sub == "ls":
+        return cmd_image_ls(rest)
+    if sub in ("rm", "rmi"):
+        return cmd_rmi(rest)
+    raise unsupported(f"image {sub}")
+
+
+def cmd_rmi(args):
+    f, pos = parse(args, bools={"--force"}, short={"f": "--force"})
+    out = ""
+    for ref in pos:
+        key = find_image(ref)
+        if key is None:
+            raise err(f"No such image: {ref}")
+        del ST["images"][key]
+        out += f"Untagged: {key}\n"
+    return out
+
+
+def cmd_start(args, stop=False):
+    f, pos = parse(args, vals={"--time", "--signal"}, multi=set(), short={"t": "--time", "s": "--signal"})
+    if not pos:
+        raise unsupported(f"{'stop' if stop else 'start'} without a name")
+    out = ""
+    for name in pos:
+        c = require_container(name)
+        c["running"] = not stop and True
+        if stop and c.get("rm"):
+            ST["containers"].remove(c)
+        out += name + "\n"
+    return out
+
+
+def cmd_kill(args):
+    return cmd_start(args, stop=True)
+
+
+def cmd_rm(args):
+    f, pos = parse(args, bools={"--force", "-v"}, short={"f": "--force", "v": "-v"})
+    out = ""
+    for name in pos:
+        c = require_container(name)
+        if c["running"] and not f.get("--force"):
+            raise Rc(1, f'{"Error response from daemon: " if not PODMAN else "Error: "}cannot remove container "{name}": '
+                        "container is running: stop the container before removing or force remove")
+        ST["containers"].remove(c)
+        out += name + "\n"
+    return out
+
+
+def cmd_run(args):
+    bools = {"--detach", "--interactive", "--tty", "--rm", "--init", "--read-only", "--privileged"}
+    vals = {"--name", "--label", "--env", "--volume", "--publish", "--workdir", "--user", "--pull", "--entrypoint",
+            "--network", "--net", "--cap-drop", "--cap-add", "--security-opt", "--memory", "--memory-swap", "--cpus",
+            "--pids-limit", "--shm-size", "--device", "--gpus", "--add-host", "--ulimit", "--group-add", "--userns",
+            "--tmpfs", "--hostname", "--restart", "--platform", "--log-driver", "--stop-signal", "--env-file",
+            "--cgroupns", "--ipc", "--pid", "--dns", "--runtime", "--sysctl", "--oom-score-adj", "--cidfile",
+            "--stop-timeout", "--health-cmd", "--annotation", "--label-file", "--mount"}
+    multi = {"--label", "--env", "--volume", "--publish", "--cap-drop", "--cap-add", "--security-opt", "--device",
+             "--add-host", "--ulimit", "--group-add", "--tmpfs", "--dns", "--sysctl", "--annotation", "--mount"}
+    short = {"d": "--detach", "i": "--interactive", "t": "--tty", "e": "--env", "v": "--volume", "p": "--publish",
+             "w": "--workdir", "u": "--user", "l": "--label", "h": "--hostname", "m": "--memory"}
+    f, pos = parse(args, bools=bools, vals=vals, multi=multi, short=short, stop_at_pos=True)
+    if f.get("--mount"):
+        raise unsupported("run --mount")
+    if not pos:
+        raise unsupported("run without an image")
+    ref = norm_ref(pos[0])
+    name = f.get("--name") or "fake_" + secrets.token_hex(4)
+    if find_container(name) is not None and find_container(name)["name"] == name:
+        raise Rc(125, f'{"docker: Error response from daemon: " if not PODMAN else "Error: "}Conflict. The container name '
+                      f'"/{name}" is already in use. You have to remove (or rename) that container to be able to reuse that name.')
+    if find_image(ref) is None:
+        raise Rc(125, f"Unable to find image '{ref}' locally\n" + err(f"No such image: {ref}").msg)
+    labels = {}
+    for spec in f.get("--label", []):
+        k, _, v = spec.partition("=")
+        labels[k] = v
+    env = []
+    for spec in f.get("--env", []):
+        env.append(spec if "=" in spec else f"{spec}={os.environ.get(spec, '')}")
+    mounts, ports = [], {}
+    for spec in f.get("--volume", []):
+        parts = spec.split(":")
+        if len(parts) < 2:
+            raise unsupported(f"run -v {spec}")
+        mounts.append({"Type": "bind", "Source": parts[0], "Destination": parts[1], "RW": "ro" not in parts[2:]})
+    for spec in f.get("--publish", []):
+        parts = spec.split(":")
+        cont = parts[-1]
+        port, _, proto = cont.partition("/")
+        host_ip, host_port = ("", "") if len(parts) == 1 else (parts[0] if len(parts) == 3 else "", parts[-2])
+        ports.setdefault(f"{port}/{proto or 'tcp'}", []).append({"HostIp": host_ip, "HostPort": host_port})
+    detach = bool(f.get("--detach"))
+    c = {"name": name, "id": secrets.token_hex(32), "image": ref, "labels": labels, "running": detach,
+         "ports": ports, "env": env, "mounts": mounts, "created": now()}
+    if f.get("--rm"):
+        c["rm"] = True
+    if not (f.get("--rm") and not detach):  # foreground --rm: the command is not run, so nothing is kept
+        ST["containers"].append(c)
+    return c["id"] + "\n" if detach else ""
+
+
+def cmd_exec(args):
+    f, pos = parse(args, bools={"--detach", "--interactive", "--tty", "--privileged"},
+                   vals={"--env", "--workdir", "--user"}, multi={"--env"},
+                   short={"d": "--detach", "i": "--interactive", "t": "--tty", "e": "--env", "w": "--workdir",
+                          "u": "--user"}, stop_at_pos=True)
+    if not pos:
+        raise unsupported("exec without a container")
+    name, cmd = pos[0], pos[1:]
+    c = require_container(name)
+    if not c["running"]:
+        raise err(f"container {c['name']} is not running")
+    line = " ".join(cmd)
+    for rule in ST["exec"]:
+        if re.search(rule["match"], line):
+            sys.stdout.write(rule.get("stdout", ""))
+            raise Rc(int(rule.get("rc", 0)), rule.get("stderr", ""))
+    return ""
+
+
+def cmd_logs(args):
+    f, pos = parse(args, bools={"--follow", "--timestamps"}, vals={"--tail", "--since"},
+                   short={"n": "--tail", "f": "--follow", "t": "--timestamps"})
+    if not pos:
+        raise unsupported("logs without a name")
+    c = require_container(pos[0])
+    text = c.get("logs", "")
+    tail = f.get("--tail")
+    if tail not in (None, "all"):
+        lines = text.splitlines(keepends=True)
+        text = "".join(lines[-int(tail):]) if int(tail) else ""
+    return text
+
+
+def cmd_cp(args):
+    _, pos = parse(args, bools={"-a", "-L"}, short={"a": "-a", "L": "-L"})
+    if len(pos) != 2:
+        raise unsupported("cp form")
+    for side in pos:
+        if ":" in side and not side.startswith(("/", ".")):
+            require_container(side.partition(":")[0])
+    return ""
+
+
+def cmd_pull(args):
+    _, pos = parse(args, bools={"--quiet"}, short={"q": "--quiet"}, vals={"--platform"})
+    if len(pos) != 1:
+        raise unsupported("pull form")
+    ref = norm_ref(pos[0])
+    if find_image(ref) is None:
+        raise err(f"pull access denied for {pos[0]}: this fake engine never pulls")
+    return f"Status: Image is up to date for {ref}\n"
+
+
+def cmd_tag(args):
+    _, pos = parse(args)
+    if len(pos) != 2:
+        raise unsupported("tag form")
+    src = find_image(pos[0])
+    if src is None:
+        raise err(f"No such image: {pos[0]}")
+    ST["images"][norm_ref(pos[1])] = json.loads(json.dumps(ST["images"][src]))
+    return ""
+
+
+def cmd_save(args):
+    f, pos = parse(args, bools={"-m"}, vals={"--output"}, short={"m": "-m", "o": "--output"})
+    archive = {"fake-engine-archive": 1, "images": {}}
+    for ref in pos:
+        key = find_image(ref)
+        if key is None:
+            raise err(f"No such image: {ref}")
+        archive["images"][key] = ST["images"][key]
+    text = json.dumps(archive, indent=2) + "\n"
+    if f.get("--output"):
+        with open(f["--output"], "w") as fh:
+            fh.write(text)
+        return ""
+    return text
+
+
+def cmd_load(args):
+    f, _ = parse(args, bools={"--quiet"}, vals={"--input"}, short={"q": "--quiet", "i": "--input"})
+    src = f.get("--input")
+    data = open(src).read() if src else sys.stdin.read()
+    try:
+        archive = json.loads(data)
+    except ValueError:
+        archive = None
+    if not isinstance(archive, dict) or "fake-engine-archive" not in archive:
+        raise Rc(1, "fake engine: input is not a fake engine archive")
+    out = ""
+    for ref, img in archive["images"].items():
+        ST["images"][ref] = img
+        out += f"Loaded image: {ref}\n"
+    return out
+
+
+def cmd_port(args):
+    _, pos = parse(args)
+    if not pos:
+        raise unsupported("port without a name")
+    c = require_container(pos[0])
+    want = pos[1] if len(pos) > 1 else None
+    out = ""
+    for key in sorted(c["ports"]):
+        if want and key.split("/")[0] != want.split("/")[0]:
+            continue
+        for m in c["ports"][key]:
+            out += f"{key} -> {m.get('HostIp') or '0.0.0.0'}:{m.get('HostPort', '')}\n"
+    return out
+
+
+NETWORKS = {
+    "bridge": {"Name": "bridge", "Driver": "bridge", "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}},
+    "host": {"Name": "host", "Driver": "host", "IPAM": {"Config": []}},
+    "none": {"Name": "none", "Driver": "null", "IPAM": {"Config": []}},
+}
+
+
+def cmd_network(args):
+    if not args or args[0] != "inspect":
+        raise unsupported(f"network {args[0] if args else ''}")
+    f, pos = parse(args[1:], vals={"--format"}, short={"f": "--format"})
+    objs = []
+    for n in pos:
+        if n not in NETWORKS:
+            raise err(f"No such network: {n}")
+        objs.append(NETWORKS[n])
+    return emit(objs, f.get("--format"))
+
+
+def cmd_volume(args):
+    if not args:
+        raise unsupported("volume command")
+    sub, rest = args[0], args[1:]
+    vols = ST["volumes"]
+    if sub == "create":
+        f, pos = parse(rest, vals={"--label", "--driver"}, multi={"--label"}, short={"d": "--driver"})
+        name = pos[0] if pos else "vol_" + secrets.token_hex(4)
+        labels = dict(spec.partition("=")[::2] for spec in f.get("--label", []))
+        vols.setdefault(name, {"labels": labels})
+        return name + "\n"
+    if sub == "inspect":
+        f, pos = parse(rest, vals={"--format"}, short={"f": "--format"})
+        objs = []
+        for n in pos:
+            if n not in vols:
+                raise Rc(1, f"Error: No such volume: {n}")
+            objs.append({"Name": n, "Driver": "local", "Scope": "local", "Labels": vols[n].get("labels") or {},
+                         "Mountpoint": f"/var/lib/docker/volumes/{n}/_data"})
+        return emit(objs, f.get("--format"))
+    if sub == "ls":
+        f, _ = parse(rest, bools={"--quiet"}, vals={"--filter", "--format"}, multi={"--filter"},
+                     short={"q": "--quiet", "f": "--filter"})
+        names = []
+        for n, v in vols.items():
+            ok = True
+            for spec in f.get("--filter", []):
+                k, val = check_filter(spec, ("label", "name"))
+                ok = ok and (label_ok(v.get("labels") or {}, val) if k == "label" else bool(re.search(val, n)))
+            if ok:
+                names.append(n)
+        if f.get("--quiet"):
+            return emit([], None, short=names)
+        if f.get("--format") is None:
+            return "VOLUME NAME\n" + "".join(n + "\n" for n in names)
+        return emit([{"Name": n, "Labels": vols[n].get("labels") or {}} for n in names], f["--format"])
+    if sub == "rm":
+        f, pos = parse(rest, bools={"--force"}, short={"f": "--force"})
+        out = ""
+        for n in pos:
+            if n not in vols:
+                raise Rc(1, f"Error: No such volume: {n}")
+            del vols[n]
+            out += n + "\n"
+        return out
+    raise unsupported(f"volume {sub}")
+
+
+def cmd_build(args):
+    return ""
+
+
+DISPATCH = {
+    "version": cmd_version, "info": cmd_info, "ps": cmd_ps, "inspect": cmd_inspect, "image": cmd_image,
+    "images": cmd_image_ls, "run": cmd_run, "start": cmd_start, "stop": lambda a: cmd_start(a, stop=True),
+    "kill": cmd_kill, "rm": cmd_rm, "rmi": cmd_rmi, "exec": cmd_exec, "logs": cmd_logs, "cp": cmd_cp,
+    "pull": cmd_pull, "tag": cmd_tag, "save": cmd_save, "load": cmd_load, "build": cmd_build, "port": cmd_port,
+    "network": cmd_network, "volume": cmd_volume,
+}
+
+
+def main():
+    global ST, PATH_STATE
+    argv = sys.argv[1:]
+    line = " ".join([PROG, shlex.join(argv)]).rstrip()
+    log = os.environ.get("FAKE_ENGINE_LOG")
+    if log:
+        with open(log, "a") as fh:
+            fh.write(line + "\n")
+    PATH_STATE = os.environ.get("FAKE_ENGINE_STATE") or None
+    ST = load_state()
+    before = json.dumps(ST, sort_keys=True)
+    try:
+        for rule in ST["fail"]:
+            if re.search(rule["match"], line):
+                sys.stderr.write(rule.get("stderr", ""))
+                return int(rule.get("rc", 1))
+        if argv == ["--version"]:
+            sys.stdout.write("Docker version 27.0.0, build fake\n" if not PODMAN else f"podman version {VERSION}\n")
+            return 0
+        if not argv:
+            raise unsupported("no subcommand")
+        handler = DISPATCH.get(argv[0])
+        if handler is None:
+            raise unsupported(f"subcommand: {argv[0]}")
+        sys.stdout.write(handler(argv[1:]))
+        save_state(before)
+        return 0
+    except Rc as e:
+        if e.msg:
+            sys.stderr.write(e.msg if e.msg.endswith("\n") else e.msg + "\n")
+        save_state(before)
+        return e.rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

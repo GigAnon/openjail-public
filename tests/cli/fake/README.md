@@ -1,0 +1,43 @@
+# Fake container engine
+
+`docker` is a stdlib Python script; `podman` is a symlink to it. Put this directory first on PATH
+(`OPENJAIL_ENGINE=docker` in the test env) and openjail talks to the fake instead of a real engine.
+
+## Env
+
+- `FAKE_ENGINE_LOG`: each call appends one line: `<program> <argv joined with shlex.join>`, even failing calls.
+- `FAKE_ENGINE_STATE`: JSON state file, read at every call, rewritten only when it changed. Unset: empty, not saved.
+
+## State
+
+    {"containers": [{"name", "id", "image", "labels": {}, "running": true, "ports": {}, "env": [],
+                     "mounts": [], "created": "...", "rm": false, "logs": "..."}],
+     "images": {"openjail/opencode:latest": {"labels": {}, "id": "sha256:...", "env": ["PATH=..."]}},
+     "volumes": {"name": {"labels": {}}},
+     "exec": [{"match": "<regex on the exec command, args joined by spaces>", "stdout": "", "stderr": "", "rc": 0}],
+     "fail": [{"match": "<regex on the logged call line>", "stderr": "...", "rc": 1}]}
+
+Missing keys default to empty. `exec` rules: first match wins, default rc 0. `fail` rules: checked
+before anything runs; the call is logged and not executed.
+
+Archives (`save`/`load`) are JSON: `{"fake-engine-archive": 1, "images": {...}}`.
+
+## Supported calls
+
+`--version`, `version`, `info`, `ps`, `inspect`, `image inspect|ls|rm`, `images`, `run`, `start`, `stop`,
+`kill`, `rm`, `rmi`, `exec`, `logs`, `cp`, `pull`, `tag`, `save`, `load`, `build` (logs, succeeds, adds no
+image), `port`, `network inspect`, `volume create|inspect|ls|rm`. Options outside these tables exit 2.
+
+`run` does not execute the command: `-d` records a running container, a foreground run records an exited
+one (not kept with `--rm`). `stop`/`kill` remove `--rm` containers.
+
+## Templates
+
+Only the Go-template subset openjail uses: `{{.A.B}}`, `{{json .X}}`, `{{index .Config.Labels "k"}}`,
+`{{.Label "k"}}`, `{{range .X}}...{{end}}`, and literal `\t`/`\n`. Other templates exit 2 with
+`fake engine: unsupported template: ...`. A plain label map prints as `k=v,k2=v2`.
+
+To add a template: extend `ev()` (single expressions) or `parse_tpl()` (blocks) in `fake/docker`, then add
+a case to `tests/cli/test_fake_engine.py`.
+
+Unsupported calls and options fail loudly (exit 2, `fake engine: unsupported ...`).
