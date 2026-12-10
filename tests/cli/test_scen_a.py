@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -18,7 +19,6 @@ import shlex
 import subprocess
 import sys
 import unittest
-import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -39,9 +39,11 @@ def load_openjail():
     was = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        with warnings.catch_warnings():  # SourceFileLoader.load_module is deprecated; it is the loader asked for
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return importlib.machinery.SourceFileLoader(name, str(OPENJAIL)).load_module()
+        loader = importlib.machinery.SourceFileLoader(name, str(OPENJAIL))  # exec_module: load_module is deprecated
+        spec = importlib.util.spec_from_loader(name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
     finally:
         sys.dont_write_bytecode = was
         sys.modules.pop(name, None)

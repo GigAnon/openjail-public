@@ -1,0 +1,2 @@
+rc=1
+usage: openjail exec COMMAND [ARGS...]

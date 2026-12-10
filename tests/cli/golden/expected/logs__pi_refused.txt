@@ -1,0 +1,2 @@
+rc=1
+`logs` is opencode-only (not available with --pi)

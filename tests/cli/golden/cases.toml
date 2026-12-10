@@ -5,7 +5,7 @@
 #   serve, run, reload, stop, exec, bash, join, opencode, claude, pi, web, logs, reload-opencode, plugin, audit,
 #   chamber (start/status/stop/logs with a configured OpenChamber), export (crashes in dry run: the image list runs
 #   for real), llm (the gate on 127.0.0.1:11436 and the llm container are queried), info --sizes, and the config
-#   cases that go through serve (cfg__gpu_invalid, cfg__openchamber_autostart).
+#   cases that go through serve.
 #
 # Harness flags (--claude, --pi) go before the subcommand. Placeholders in args, env, toml and files: <jail>, <home>.
 # `files` keys: "~/x" -> the fake HOME; anything else -> the jail dir (a leading "<jail>/" is allowed). An empty env
@@ -753,3 +753,24 @@ args = ["llm", "build", "--backend", "rocm", "--rocm-runtime", "trim"]
 name = "llm__bench_batched"
 expect_rc = 1
 args = ["llm", "bench", "--batched", "1,2"]
+
+# ---------------------------------------------------------------- gap cases (tests/cli/REVIEW.md, OPENCODE_ONLY matrix, exec)
+[[case]]
+name = "logs__pi_refused"
+expect_rc = 1
+args = ["--pi", "logs"]
+
+[[case]]
+name = "plugin__claude_refused"
+expect_rc = 1
+args = ["--claude", "plugin", "add", "x@1.0.0"]
+
+[[case]]
+name = "reload_opencode__claude_refused"
+expect_rc = 1
+args = ["--claude", "reload-opencode"]
+
+[[case]]
+name = "exec__no_args"
+expect_rc = 1
+args = ["exec"]

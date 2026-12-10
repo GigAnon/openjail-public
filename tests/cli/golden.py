@@ -13,7 +13,6 @@ Stdlib only, Python 3.11 or later. Nothing is written outside /tmp/ojcli-golden 
 """
 import argparse
 import difflib
-import getpass
 import os
 import re
 import shutil
@@ -34,6 +33,9 @@ JAIL = WORK / "jail"
 BIN = WORK / "bin"  # stub engines: they shadow any real docker/podman, and dry runs never call them
 TIMEOUT = 120
 FIXED_MTIME = 1_700_000_000
+# The login name openjail sees in every case. A fixed, unlikely name: it can never collide with a harness word
+# (claude, pi, opencode, home ...) in the output, and the output does not depend on the machine's login or host name.
+USER_NAME = "ojtestuser"
 
 # [limits] written into every config that does not set its own [limits] table: the defaults come from the host's RAM
 # and CPUs, which would make the output differ between machines.
@@ -67,7 +69,7 @@ def subst(text):
 
 def base_env(case_env):
     env = {"PATH": f"{BIN}:/usr/bin:/bin", "HOME": str(HOME), "LANG": "C.UTF-8",
-           "OPENJAIL_ENGINE": "docker", "GIT_CONFIG_NOSYSTEM": "1"}
+           "OPENJAIL_ENGINE": "docker", "GIT_CONFIG_NOSYSTEM": "1", "LOGNAME": USER_NAME, "USER": USER_NAME}
     for k, v in (case_env or {}).items():
         env[k] = subst(v)
     # an empty value unsets a variable for openjail (it reads these with os.environ.get and truthiness)
@@ -139,7 +141,11 @@ def pin_mtimes(*roots):
 
 
 def normalise(text):
-    """Remove what differs between machines and between runs; the rest must match exactly."""
+    """Remove what differs between machines and between runs; the rest must match exactly.
+
+    The login and host names of the machine running the suite are deliberately not replaced: they could equal a word
+    that is part of the output (a user called `claude` would rewrite `--claude`). The sandbox sets USER_NAME instead,
+    and no dry-run output carries the host name."""
     text = text.replace(str(HOME), "<HOME>").replace(str(REPO), "<REPO>")
     text = text.replace(sys.executable, "<PYTHON>")
     text = re.sub(r"(?m)^ +[~^ ]*[~^][~^ ]*\n", "", text)  # traceback caret lines (their layout differs by version)
@@ -154,15 +160,7 @@ def normalise(text):
     text = re.sub(r"argcomplete: (installed|NOT installed)", "argcomplete: <ARGCOMPLETE>", text)
     text = re.sub(r"(\d+ GiB of RAM|--cache-ram \d+ MiB)", "<RAM>", text)
     text = re.sub(r"(memory(?:_swap)? )\d+[gm]\b", r"\1<MEM>", text)
-    node = os.uname().nodename
-    if len(node) >= 3:
-        text = text.replace(node, "<HOST>")
-    try:
-        user = getpass.getuser()
-    except Exception:  # no login name in this environment: nothing to hide
-        user = ""
-    if len(user) >= 3 and user not in ("root", "openjail"):
-        text = re.sub(rf"\b{re.escape(user)}\b", "<USER>", text)
+    text = re.sub(rf"\b{USER_NAME}\b", "<USER>", text)  # only the sandbox login name (see base_env)
     return text
 
 
