@@ -1,0 +1,15 @@
+rc=0
+openjail uninstall: what openjail put on this host
+
+containers (0; all users' on this Docker host):
+images (0):
+volumes (0):
+directories (yours):
+
+left in place (not openjail's to delete):
+  this script and the directory it is in: <REPO>
+  your projects (workspaces, config/openjail.toml of jail dirs)
+  Docker's build cache, shared with everything else on this host: `docker builder prune` (all of it)
+  changes made as root for openjail, if any: firewall rules for docker0, the NVIDIA container toolkit / CDI spec
+
+nothing to remove

@@ -1,0 +1,2 @@
+rc=1
+no LLM config: `openjail llm init` writes a template, `openjail llm config push FILE` installs it

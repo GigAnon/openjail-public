@@ -1,0 +1,2 @@
+rc=0
+docker ps -a --filter label=openjail=1

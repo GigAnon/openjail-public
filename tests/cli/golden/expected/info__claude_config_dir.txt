@@ -1,0 +1,20 @@
+rc=0
+project    /tmp/ojcli-golden/jail (jail dir; hash ee532272)   toml: /tmp/ojcli-golden/jail/config/openjail.toml   tool: Claude Code
+workspace  /tmp/ojcli-golden/jail/workspace -> /workspace
+engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too
+
+state      <HOME>/.local/share/openjail/ee532272   (not created yet: first start)
+  home         -> /home/openjail  opencode, not created yet
+  claude-home  -> /home/openjail  claude, not created yet
+  pi-home      -> /home/openjail  pi, not created yet
+  tmp          -> /tmp            not created yet
+
+config     /tmp/ojcli-golden/jail/claude-cfg (claude_config_dir / ~/.claude), read-only: settings.json, CLAUDE.md, agents/, skills/
+identity   <HOME>/.cache/openjail/passwd-<uid>-<gid>, group-<uid>-<gid> (ro)
+env        none (names only)
+limits     memory <MEM> (no swap), cpus 2, pids 4096, /dev/shm 1g
+security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
+
+image      unknown: the engine is not usable
+
+running    nothing for this project

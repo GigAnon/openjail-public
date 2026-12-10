@@ -1,0 +1,6 @@
+rc=2
+usage: openjail build [-h] [--version X.Y.Z] [--plugin SPEC] [--claude]
+                      [--claude-channel {stable,latest}]
+                      [--claude-version X.Y.Z] [--pi-package NAME@X.Y.Z]
+                      [--pi]
+openjail build: error: argument --claude-channel: invalid choice: 'nightly' (choose from 'stable', 'latest')

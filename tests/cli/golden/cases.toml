@@ -1,0 +1,755 @@
+# Golden CLI cases: each runs `openjail --dry-run <args>` (see tests/cli/golden.py).
+#
+# NEEDS FAKE ENGINE (stateful; recorded as they are today, a refusal or an engine-state message is a valid baseline;
+# give these a fake engine later so they show the real plan):
+#   serve, run, reload, stop, exec, bash, join, opencode, claude, pi, web, logs, reload-opencode, plugin, audit,
+#   chamber (start/status/stop/logs with a configured OpenChamber), export (crashes in dry run: the image list runs
+#   for real), llm (the gate on 127.0.0.1:11436 and the llm container are queried), info --sizes, and the config
+#   cases that go through serve (cfg__gpu_invalid, cfg__openchamber_autostart).
+#
+# Harness flags (--claude, --pi) go before the subcommand. Placeholders in args, env, toml and files: <jail>, <home>.
+# `files` keys: "~/x" -> the fake HOME; anything else -> the jail dir (a leading "<jail>/" is allowed). An empty env
+# value unsets that variable for openjail.
+
+# ---------------------------------------------------------------- serve, run, reload, stop, exec, bash, join
+[[case]]
+name = "serve__default"
+args = ["serve"]
+
+[[case]]
+name = "serve__claude"
+args = ["--claude", "serve"]
+
+[[case]]
+name = "serve__pi"
+args = ["--pi", "serve"]
+
+[[case]]
+name = "serve__image_flag"
+args = ["--image", "example.test/oj:dev", "serve"]
+
+[[case]]
+name = "serve__env_flags"
+args = ["-e", "FOO=bar", "-e", "BARE", "serve"]
+
+[[case]]
+name = "serve__cwd_subdir"
+cwd = "workspace/src"
+args = ["serve"]
+
+[[case]]
+name = "serve__pi_cwd_subdir"
+cwd = "workspace/src"
+args = ["--pi", "serve"]
+
+[[case]]
+name = "serve__config_dir_flag"
+files = { "opencode-cfg/opencode.jsonc" = "{}\n" }
+args = ["--config-dir", "<jail>/opencode-cfg", "serve"]
+
+[[case]]
+name = "serve__config_dir_missing"
+expect_rc = 1
+args = ["--config-dir", "<jail>/nope", "serve"]
+
+[[case]]
+name = "serve__flag_after_subcommand"
+expect_rc = 2
+args = ["serve", "--pi"]
+
+[[case]]
+name = "serve__claude_and_pi"
+expect_rc = 1
+args = ["--claude", "--pi", "serve"]
+
+[[case]]
+name = "claude__with_pi_conflict"
+expect_rc = 1
+args = ["--pi", "claude"]
+
+[[case]]
+name = "run__default"
+args = ["run"]
+
+[[case]]
+name = "run__claude"
+args = ["--claude", "run"]
+
+[[case]]
+name = "run__pi"
+args = ["--pi", "run"]
+
+[[case]]
+name = "reload__default"
+args = ["reload"]
+
+[[case]]
+name = "reload__claude"
+args = ["--claude", "reload"]
+
+[[case]]
+name = "reload__pi"
+args = ["--pi", "reload"]
+
+[[case]]
+name = "stop__default"
+args = ["stop"]
+
+[[case]]
+name = "stop__claude"
+args = ["--claude", "stop"]
+
+[[case]]
+name = "stop__pi"
+args = ["--pi", "stop"]
+
+[[case]]
+name = "stop__named"
+args = ["stop", "openjail-jail-beef"]
+
+[[case]]
+name = "exec__default"
+args = ["exec", "ls", "-la", "/workspace"]
+
+[[case]]
+name = "exec__pi"
+args = ["--pi", "exec", "true"]
+
+[[case]]
+name = "exec__claude"
+args = ["--claude", "exec", "true"]
+
+[[case]]
+name = "bash__default"
+args = ["bash"]
+
+[[case]]
+name = "bash__named"
+args = ["bash", "openjail-jail-beef"]
+
+[[case]]
+name = "bash__pi"
+args = ["--pi", "bash"]
+
+[[case]]
+name = "join__default"
+args = ["join"]
+
+[[case]]
+name = "join__pi"
+args = ["--pi", "join"]
+
+# ---------------------------------------------------------------- opencode-only commands
+[[case]]
+name = "opencode__default"
+args = ["opencode", "--model", "provider/model"]
+
+[[case]]
+name = "opencode__claude_refused"
+expect_rc = 1
+args = ["--claude", "opencode"]
+
+[[case]]
+name = "opencode__pi_refused"
+expect_rc = 1
+args = ["--pi", "opencode"]
+
+[[case]]
+name = "claude__default"
+args = ["claude", "-p", "hello"]
+
+[[case]]
+name = "pi__default"
+args = ["pi"]
+
+[[case]]
+name = "pi__args"
+args = ["pi", "--model", "x"]
+
+[[case]]
+name = "plugin__add"
+args = ["plugin", "add", "a@1.0.0", "b"]
+
+[[case]]
+name = "plugin__pi_refused"
+expect_rc = 1
+args = ["--pi", "plugin", "add", "x"]
+
+[[case]]
+name = "reload_opencode__default"
+args = ["reload-opencode"]
+
+[[case]]
+name = "reload_opencode__pi_refused"
+expect_rc = 1
+args = ["--pi", "reload-opencode"]
+
+[[case]]
+name = "logs__default"
+args = ["logs"]
+
+[[case]]
+name = "logs__follow"
+args = ["logs", "-f", "-n", "20"]
+
+[[case]]
+name = "logs__claude_refused"
+expect_rc = 1
+args = ["--claude", "logs"]
+
+[[case]]
+name = "web__default"
+args = ["web"]
+
+[[case]]
+name = "web__claude_refused"
+expect_rc = 1
+args = ["--claude", "web"]
+
+[[case]]
+name = "web__pi_refused"
+expect_rc = 1
+args = ["--pi", "web"]
+
+[[case]]
+name = "web__with_password"
+toml = """
+web_password = "not-a-real-password"
+"""
+args = ["web"]
+
+# ---------------------------------------------------------------- chamber
+[[case]]
+name = "chamber__no_config"
+expect_rc = 1
+args = ["chamber"]
+
+[[case]]
+name = "chamber__no_config_logs"
+expect_rc = 1
+args = ["chamber", "logs"]
+
+[[case]]
+name = "chamber__claude_refused"
+expect_rc = 1
+args = ["--claude", "chamber"]
+
+[[case]]
+name = "chamber__start"
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = '''
+openchamber = "ui.AppImage"
+web_password = "not-a-real-password"
+openchamber_port = 3100
+openchamber_bind = "0.0.0.0"
+openchamber_autostart = true
+'''
+args = ["chamber"]
+
+[[case]]
+name = "chamber__status"
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = """
+openchamber = "ui.AppImage"
+web_password = "not-a-real-password"
+"""
+args = ["chamber", "status"]
+
+[[case]]
+name = "chamber__logs_follow"
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = """
+openchamber = "ui.AppImage"
+web_password = "not-a-real-password"
+"""
+args = ["chamber", "logs", "-f", "-n", "5"]
+
+[[case]]
+name = "chamber__pi"
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = """
+openchamber = "ui.AppImage"
+web_password = "not-a-real-password"
+"""
+args = ["--pi", "chamber"]
+
+[[case]]
+name = "chamber__no_password"
+expect_rc = 1
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = """
+openchamber = "ui.AppImage"
+"""
+args = ["chamber"]
+
+[[case]]
+name = "chamber__bad_port"
+expect_rc = 1
+files = { "config/ui.AppImage" = "fake appimage\n" }
+toml = """
+openchamber = "ui.AppImage"
+web_password = "x"
+openchamber_port = 0
+"""
+args = ["chamber"]
+
+[[case]]
+name = "chamber__missing_appimage"
+expect_rc = 1
+toml = """
+openchamber = "missing.AppImage"
+web_password = "x"
+"""
+args = ["chamber"]
+
+# ---------------------------------------------------------------- doctor, audit, list, gc
+[[case]]
+name = "doctor__default"
+args = ["doctor"]
+
+[[case]]
+name = "doctor__claude"
+args = ["--claude", "doctor"]
+
+[[case]]
+name = "doctor__pi"
+args = ["--pi", "doctor"]
+
+[[case]]
+name = "audit__default"
+args = ["audit"]
+
+[[case]]
+name = "audit__json"
+args = ["audit", "--json"]
+
+[[case]]
+name = "audit__pi"
+args = ["--pi", "audit"]
+
+[[case]]
+name = "list__default"
+args = ["list"]
+
+[[case]]
+name = "list__all"
+args = ["list", "-a"]
+
+[[case]]
+name = "list__claude"
+args = ["--claude", "list"]
+
+[[case]]
+name = "list__outside_jail"
+cwd = "../.."
+args = ["list"]
+
+[[case]]
+name = "gc__default"
+args = ["gc"]
+
+[[case]]
+name = "gc__days"
+args = ["gc", "--days", "30"]
+
+[[case]]
+name = "gc__pi"
+args = ["--pi", "gc"]
+
+[[case]]
+name = "gc__days_not_a_number"
+expect_rc = 2
+args = ["gc", "--days", "x"]
+
+# ---------------------------------------------------------------- info
+[[case]]
+name = "info__default"
+args = ["info"]
+
+[[case]]
+name = "info__json"
+args = ["info", "--json"]
+
+[[case]]
+name = "info__claude_json"
+args = ["--claude", "info", "--json"]
+
+[[case]]
+name = "info__pi_json"
+args = ["--pi", "info", "--json"]
+
+[[case]]
+name = "info__claude"
+args = ["--claude", "info"]
+
+[[case]]
+name = "info__pi"
+args = ["--pi", "info"]
+
+[[case]]
+name = "info__plain_dir_flag"
+files = { "~/plain/.keep" = "" }
+args = ["-C", "<home>/plain", "info"]
+
+[[case]]
+name = "info__project_missing"
+expect_rc = 1
+args = ["-C", "<home>/nope", "info"]
+
+[[case]]
+name = "info__cwd_subdir"
+cwd = "workspace/src"
+args = ["info"]
+
+[[case]]
+name = "info__mounts"
+files = { "~/models/.keep" = "" }
+toml = '''
+[[mounts]]
+src = "~/models"
+dst = "/models"
+
+[[mounts]]
+src = "~/models"
+dst = "/data"
+rw = true
+'''
+args = ["info", "--json"]
+
+[[case]]
+name = "info__mount_missing"
+expect_rc = 1
+toml = """
+[[mounts]]
+src = "~/nope"
+dst = "/nope"
+"""
+args = ["serve"]
+
+[[case]]
+name = "info__env_and_reserved"
+toml = '''
+[env]
+PYTHONUNBUFFERED = "1"
+HOME = "/nope"
+MY_SETTING = "value"
+GIT_AUTHOR_NAME = "Ada Example"
+GIT_AUTHOR_EMAIL = "ada@example.com"
+'''
+args = ["-e", "EXTRA=1", "info", "--json"]
+
+[[case]]
+name = "info__git_placeholder"
+args = ["info"]
+
+[[case]]
+name = "info__ports_path"
+toml = '''
+path = ["/tools/bin", "/opt/x"]
+ports = ["5173", "127.0.0.1:8080:80", "0.0.0.0:9000:9000", "[::1]:7000:7000"]
+'''
+args = ["info", "--json"]
+
+[[case]]
+name = "info__config_dir_absolute"
+files = { "opencode-cfg/opencode.jsonc" = "{}\n" }
+toml = """
+config_dir = "<jail>/opencode-cfg"
+"""
+args = ["info"]
+
+[[case]]
+name = "info__config_dir_relative"
+files = { "config/opencode-cfg/opencode.jsonc" = "{}\n" }
+toml = """
+config_dir = "opencode-cfg"
+"""
+args = ["info"]
+
+[[case]]
+name = "info__config_dir_missing"
+expect_rc = 1
+toml = """
+config_dir = "/nonexistent/opencode"
+"""
+args = ["serve"]
+
+[[case]]
+name = "info__opencode_folder"
+files = { "opencode/opencode.jsonc" = "{}\n" }
+args = ["info"]
+
+[[case]]
+name = "info__claude_config_dir"
+files = { "claude-cfg/settings.json" = "{}\n", "claude-cfg/CLAUDE.md" = "# notes\n", "claude-cfg/agents/a.md" = "a\n", "claude-cfg/skills/s/SKILL.md" = "s\n" }
+toml = """
+claude_config_dir = "<jail>/claude-cfg"
+"""
+args = ["--claude", "info"]
+
+[[case]]
+name = "info__claude_home_defaults"
+files = { "~/.claude/settings.json" = "{}\n", "~/.claude/CLAUDE.md" = "# notes\n", "~/.claude/agents/x.md" = "x\n", "~/.claude/skills/y/SKILL.md" = "y\n", "~/.claude/commands/c.md" = "c\n" }
+args = ["--claude", "info", "--json"]
+
+[[case]]
+name = "info__pi_folder"
+files = { "pi/settings.json" = "{}\n", "pi/models.json" = "{}\n", "pi/extensions/pi-permission-system/config.json" = "{}\n" }
+args = ["--pi", "info", "--json"]
+
+[[case]]
+name = "info__pi_config_dir_explicit"
+files = { "~/.pi/agent/models.json" = "{}\n" }
+toml = """
+pi_config_dir = "~/.pi/agent"
+"""
+args = ["--pi", "info"]
+
+[[case]]
+name = "info__limits_custom"
+toml = '''
+[limits]
+memory = "4g"
+memory_swap = "6g"
+cpus = 1.5
+pids = 512
+shm = "256m"
+'''
+args = ["info", "--json"]
+
+[[case]]
+name = "info__limits_none"
+toml = """
+[limits]
+memory = "none"
+pids = "none"
+"""
+args = ["info"]
+
+[[case]]
+name = "info__limits_unknown_key"
+expect_rc = 1
+toml = """
+[limits]
+bogus = 1
+"""
+args = ["serve"]
+
+[[case]]
+name = "info__limits_bad_size"
+expect_rc = 1
+toml = """
+[limits]
+memory = "lots"
+"""
+args = ["serve"]
+
+[[case]]
+name = "info__engine_podman_by_toml"
+toml = """
+engine = "podman"
+"""
+args = ["info", "--json"]
+
+[[case]]
+name = "info__engine_env_wins"
+env = { OPENJAIL_ENGINE = "docker" }
+toml = """
+engine = "podman"
+"""
+args = ["info"]
+
+[[case]]
+name = "info__engine_invalid"
+expect_rc = 1
+env = { OPENJAIL_ENGINE = "" }
+toml = """
+engine = "kubernetes"
+"""
+args = ["info"]
+
+[[case]]
+name = "info__bad_toml"
+expect_rc = 1
+toml = """
+x = [
+"""
+args = ["info"]
+
+[[case]]
+name = "info__unknown_top_key"
+toml = """
+bogus = 1
+"""
+args = ["info"]
+
+[[case]]
+name = "info__sizes"
+args = ["info", "--sizes"]
+
+# ---------------------------------------------------------------- build, export, import, uninstall, completion, init
+[[case]]
+name = "build__default"
+args = ["build"]
+
+[[case]]
+name = "build__version"
+args = ["build", "--version", "2.2.6"]
+
+[[case]]
+name = "build__plugins"
+args = ["build", "--plugin", "foo@1.0.0", "--plugin", "bar"]
+
+[[case]]
+name = "build__plugin_none"
+args = ["build", "--plugin", ""]
+
+[[case]]
+name = "build__image_flag"
+args = ["--image", "example.test/oj:dev", "build"]
+
+[[case]]
+name = "build__claude"
+args = ["build", "--claude"]
+
+[[case]]
+name = "build__claude_channel_version"
+args = ["build", "--claude", "--claude-channel", "latest", "--claude-version", "1.2.3"]
+
+[[case]]
+name = "build__claude_channel_bad"
+expect_rc = 2
+args = ["build", "--claude-channel", "nightly"]
+
+[[case]]
+name = "build__pi"
+args = ["build", "--pi"]
+
+[[case]]
+name = "build__pi_package"
+args = ["build", "--pi-package", "x@1.0.0"]
+
+[[case]]
+name = "export__default"
+args = ["export"]
+
+[[case]]
+name = "export__with_project"
+args = ["export", "--with-project", "-o", "out.tar"]
+
+[[case]]
+name = "export__claude_refused"
+expect_rc = 1
+args = ["--claude", "export"]
+
+[[case]]
+name = "import__default"
+args = ["import", "x.tar"]
+
+[[case]]
+name = "import__missing_file"
+expect_rc = 2
+args = ["import"]
+
+[[case]]
+name = "uninstall__default"
+args = ["uninstall"]
+
+[[case]]
+name = "uninstall__yes_keep_data"
+args = ["uninstall", "--yes", "--keep-data"]
+
+[[case]]
+name = "completion__default"
+args = ["completion"]
+
+[[case]]
+name = "init__new_dir"
+args = ["init", "<jail>/fresh"]
+
+[[case]]
+name = "init__default_dir"
+args = ["init"]
+
+# ---------------------------------------------------------------- help
+[[case]]
+name = "help__top"
+args = ["--help"]
+
+[[case]]
+name = "help__no_command"
+expect_rc = 2
+args = []
+
+[[case]]
+name = "help__unknown_command"
+expect_rc = 2
+args = ["nosuch"]
+
+# ---------------------------------------------------------------- llm (needs fake engine for the gate and container)
+[[case]]
+name = "llm__init"
+args = ["llm", "init", "llm-out.toml"]
+
+[[case]]
+name = "llm__init_exists"
+expect_rc = 1
+files = { "workspace/llm.toml" = "x\n" }
+args = ["llm", "init", "llm.toml"]
+
+[[case]]
+name = "llm__status_no_config"
+expect_rc = 1
+args = ["llm", "status"]
+
+[[case]]
+name = "llm__config_pull"
+copy = { "~/.config/openjail/llm.toml" = "llm/llm.example.toml" }
+args = ["llm", "config", "pull"]
+
+[[case]]
+name = "llm__config_check"
+copy = { "~/.config/openjail/llm.toml" = "llm/llm.example.toml" }
+args = ["llm", "config", "check"]
+
+[[case]]
+name = "llm__up"
+expect_rc = 1
+copy = { "~/.config/openjail/llm.toml" = "llm/llm.example.toml" }
+args = ["llm", "up"]
+
+[[case]]
+name = "llm__status"
+copy = { "~/.config/openjail/llm.toml" = "llm/llm.example.toml" }
+args = ["llm", "status", "--json"]
+
+[[case]]
+name = "llm__logs_alias"
+args = ["llm", "log", "-n", "50"]
+
+[[case]]
+name = "llm__restart"
+args = ["llm", "restart"]
+
+[[case]]
+name = "llm__pause_unload"
+expect_rc = 1
+args = ["llm", "pause", "--unload", "--ttl", "600"]
+
+[[case]]
+name = "llm__resume_load"
+expect_rc = 1
+args = ["llm", "resume", "--load", "default"]
+
+[[case]]
+name = "llm__build_cpu"
+args = ["llm", "build", "--backend", "cpu"]
+
+[[case]]
+name = "llm__build_rocm_trim"
+args = ["llm", "build", "--backend", "rocm", "--rocm-runtime", "trim"]
+
+[[case]]
+name = "llm__bench_batched"
+expect_rc = 1
+args = ["llm", "bench", "--batched", "1,2"]

@@ -1,0 +1,2 @@
+rc=1
+mount source not found: <HOME>/nope

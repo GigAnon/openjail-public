@@ -1,0 +1,2 @@
+rc=1
+no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), then openjail reload
