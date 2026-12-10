@@ -195,4 +195,5 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
 ## Not done yet
 
 The config in a Docker volume, `audit` coverage, API keys for a LAN bind, `network =
-"host"`.
+"host"`. A router (one port for every model, forwarding to other endpoints, metering, a handbrake): design in
+[ROUTER.md](ROUTER.md).
