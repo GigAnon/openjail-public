@@ -1,0 +1,181 @@
+# One container per project: audit (no code yet)
+
+Branch `merge-harness-containers`, written against main `21392e6` (2026-12-10). Function names are those of the
+`openjail` script at that commit. Nothing here is implemented.
+
+## Goal
+
+Today each harness (opencode, Claude Code, Pi) gets its own container and its own home for a project. Replace that
+with one container per project, one home, every harness the image holds available in it.
+
+Why (operator, 2026-12-10):
+
+1. **Tools installed in `$HOME` break across harnesses.** A venv in `/workspace` that points at a uv-managed Python
+   (`~/.local/share/uv`), or Playwright's browsers (`~/.cache/ms-playwright`), exist only in the home of the harness
+   that installed them; the same paths are missing in the other containers.
+2. **One harness cannot run another.** Claude Code is the way to use a Claude subscription without per-token billing;
+   having it hand work to opencode or Pi (local model) is a reasonable workflow, impossible across containers.
+3. **OpenChamber collides on its port.** An image with opencode and Pi: `openjail run` starts OpenChamber on
+   `openchamber_port` for opencode, and `openjail pi` then cannot start Pi's (port in use) until the other container
+   is stopped by hand.
+
+## What it costs (accepted trade-offs, to document)
+
+- **Credentials share a home.** Claude Code's login (`~/.claude.json`, `~/.claude/`), Pi's `auth.json` and opencode's
+  provider keys become readable by any agent in the jail. Goal 2 requires it: a harness started by another runs as the
+  same user in the same container.
+- **One cgroup for all.** `[limits]` (memory, pids, cpus, shm) now bound the harnesses together; before, each container
+  had its own. Several busy sessions hit the limit sooner.
+- **`reload`/`stop` act on every harness of the project**: they recreate or stop the one container, ending running
+  Pi tmux windows, Claude Code sessions and the opencode service together.
+
+## Current design, where the harness decides
+
+`TOOL` (global, set by `--claude`/`--pi` or the `claude`/`pi` subcommands, `main`) is read in about 70 places. It
+decides two different things, which the change separates:
+
+- **A. Container identity and home** (goes away): `TOOL_HOMES`, container name prefix and `openjail.tool` label
+  (`run_args`), `project_containers`, `running_tools`, `follow_running`, `pick`, `other_engine_guard`, `state_dirs`,
+  `cmd_reload`, `cmd_stop`, `project_running` (info), `cmd_list`.
+- **B. Which harness a command runs or checks** (stays): `exec_opencode` (execs `TOOL`), `cmd_pi`/`cmd_claude`,
+  `doctor` and `info` subject, image checks in `run_args` (`openjail.claude`/`openjail.pi` labels), `cmd_build`
+  flags, `OPENCODE_ONLY`.
+
+## Changes, by area
+
+### 1. Container identity (`run_args`, `project_containers`, `pick`, `follow_running`, `running_tools`)
+
+- One name prefix (`openjail-<project>-<hex>`); the `openjail.tool` label is replaced by `openjail.tools` listing the
+  harnesses in the image (from its labels: opencode unless `openjail.opencode=0`, `openjail.claude=1`, `openjail.pi=1`).
+- `project_containers` returns the project's container whatever the harness; `follow_running`, `running_tools` and
+  the "also running: --pi for it" hints in `pick` disappear.
+- `other_engine_guard`: per project, not per tool.
+- Image checks in `run_args` move from "the container's harness" to "the harness this command runs": `openjail
+  claude` on an image without Claude Code still refuses, with the same message.
+
+### 2. Home and state (`TOOL_HOMES`, `state_dirs`, `prepare_home`, `STATE_NAMES`)
+
+- One home: `<data>/<hash>/home`. `TOOL_HOMES` and `STATE_NAMES` go.
+- `prepare_home` today cleans and creates the mount stubs of one config dir (`.config/opencode`, `.claude` or
+  `.pi/agent`) and writes Pi's settings when the harness is Pi. Merged: it does this for every harness in the image,
+  and `pi_settings` runs whenever the image has Pi.
+- The opencode seed (`SEED`: baked plugins copied into the home) runs once per home as today.
+
+### 3. Config mounts and fingerprint (`config_entries`, `config_mounts`, `fingerprint`, `tool_root`, `tool_source`)
+
+- Mounts become the union over the image's harnesses. Container paths do not collide (`~/.config/opencode/*`,
+  `~/.claude/<CLAUDE_ENTRIES>`, `~/.pi/agent/<PI_ENTRIES>`).
+- The fingerprint covers every mounted config root and Pi's `settings.json`, so a change to any harness's config
+  says "reload".
+- A harness whose config root is missing keeps today's behaviour (runs on its defaults; `doctor` warns).
+
+### 4. Starting (`start_server`, `cmd_opencode`, `cmd_claude`, `cmd_pi`)
+
+- `start_server`: one container (`sleep infinity`, as today for every harness); then, if the image has opencode, the
+  seed and `opencode service start`; OpenChamber autostart per section 6.
+- `cmd_opencode` (the throwaway `run --rm` TUI when nothing runs) becomes "start the project container, exec opencode",
+  like `cmd_claude`; check whether anyone relies on the throwaway container (`role=tui`).
+- `cmd_pi` (tmux) and `cmd_claude` unchanged apart from `start_server`.
+
+### 5. Stop, reload and lifecycle (`cmd_stop`, `cmd_reload`, `warn_pi_windows`)
+
+- `stop`/`reload` act on the one container. `--claude`/`--pi` on them are accepted and ignored with a note (no
+  breakage of existing scripts).
+- `reload` must say what it ends: Pi windows (`warn_pi_windows`, existing), and running Claude Code sessions
+  (new: list `claude` processes in the container), opencode's running sessions (the service).
+
+### 6. OpenChamber: one instance per harness (`chamber_cfg`, `chamber_run_args`, `chamber_start`, `chamber_launch`, `cmd_chamber`)
+
+Two OpenChamber instances in the same container, one attached to the opencode service, one to the Pi connector:
+
+| | opencode instance | Pi instance |
+|---|---|---|
+| started by | `openjail chamber` | `openjail --pi chamber` (as today) |
+| host port | `openchamber_port` (default 3000) | new `openchamber_pi_port` (default: `openchamber_port` + 1) |
+| port in the container | 3000 (`OC_PORT`) | new, e.g. 3001 |
+| data dir | `~/.config/openchamber` (as today) | `~/.config/openchamber-pi` via `OPENCHAMBER_DATA_DIR` (read by OpenChamber 2.7.2, `server/index.js`) |
+| log | `OC_LOG` | new `openchamber-pi-ui.log` (the connector keeps `OC_PI_LOG`) |
+| process match | `OC_PGREP` | needs the port in the pattern: both run the same `cli.js serve` |
+
+- Ports are published when the container is created: with Pi and opencode in the image, both ports are checked
+  (`port_check`) and published at start, even if only one instance is used. A Pi-only image keeps using
+  `openchamber_port` for Pi (no change for those configs).
+- `CHAMBER_SEED` writes into the instance's data dir, not a fixed `~/.config/openchamber`.
+- `openchamber_bind`, `web_password` and the AppImage mount stay shared.
+- `openchamber_autostart`: today one instance (the container's harness). Merged: decision needed (section "Open
+  decisions").
+- `status`/`stop`/`logs` take the instance from `--pi` (default: opencode's; Pi's on a Pi-only image).
+- Claude Code: OpenChamber does not drive it; unchanged.
+
+### 7. Migration of existing projects (new, runs once per project)
+
+Existing projects have up to three homes. On the first start with the new version, with no container of the project
+running (else: refuse and say `openjail stop`, or let `reload` stop them first, as it does today):
+
+1. Keep `home/` as the base.
+2. From `claude-home/` and `pi-home/`, move every entry that `home/` lacks (`.claude/`, `.claude.json`, `.pi/`...).
+   Directories present in both (`.cache`, `.local/share`, `.config`) are merged file by file, never overwriting;
+   files present in both stay where they are (examples: `.gitconfig`, `.bashrc`, `.local/state/openjail-seeded`).
+3. Pi's OpenChamber data (`pi-home/.config/openchamber`) goes to `home/.config/openchamber-pi`, so each instance keeps
+   its settings and paired devices.
+4. Rename the leftovers to `claude-home.merged/` and `pi-home.merged/`, print what was left there and why, and leave
+   symlinks `claude-home -> home`, `pi-home -> home` so an older openjail started on this project afterwards still
+   finds its state (it would otherwise create empty homes and look logged out).
+5. Write a marker (`<hash>/merged`) so it runs once.
+
+Nothing is deleted. `uninstall` removes the `.merged` folders with the rest.
+
+### 8. Commands that report (`cmd_info`, `cmd_list`, `doctor_project`, `doctor_image`, `audit_container`)
+
+- `info`: one home; state dirs list (`home`, `tmp`, the `.merged` leftovers if any); config roots of every harness;
+  OpenChamber ports for each instance.
+- `list`: column `TOOLS` (from `openjail.tools`) instead of `TOOL`.
+- `doctor`: checks the config root of every harness in the image (today: the active one); providers per harness as
+  today (`doctor_providers`, `doctor_pi_providers`).
+- `audit`: a new INFO line that credentials of all harnesses share the home; `R5` service checks unchanged.
+- `git_identity_problems`: its hint about "each agent's own home" becomes wrong; reword.
+
+### 9. Cross-harness use (goal 2): what works after the merge, what is left to the user
+
+- In the container: `opencode run "..."` (uses the running service), `pi -p "..."` (print mode, outside tmux), `claude
+  -p "..."`. Each sees the same config, credentials and workspace.
+- Not openjail's job, to document: Claude Code's permissions must allow those commands (its `settings.json`), and
+  the calling agent's prompt must say when to use them. An agent setup converted for Claude Code could provide that later.
+
+### 10. Tests and docs
+
+- Tests:
+  - `tests/podman/run.sh`: start a project, run opencode, Claude Code (needs the image flag; stub-able) and Pi in the same
+    container; `stop`/`reload` once for all.
+  - `tests/pi/run.sh`: reads `pi-home` from `info --json` (lines 128, 166): becomes `home`.
+  - `tests/pi/openchamber_check.py`: both instances on their ports, at the same time.
+  - New: migration test with three prepared homes (conflicting `.gitconfig`, disjoint `.claude`/`.pi`, Pi OpenChamber
+    data), checked file by file, plus the symlinks.
+  - `tests/completion.sh`: flags unchanged; re-run.
+- Docs: README sections "Claude Code", "Pi", "OpenChamber", "Where things are", "What it does" (homes), "Jail dir"
+  (`openchamber_pi_port`), "Podman" if it names homes; release notes (migration, the shared-credentials and shared-limits
+  trade-offs, the new port key).
+
+## Open decisions (operator)
+
+1. **`openchamber_autostart`** with both instances possible: start the instance of the harness the command runs
+   (`openjail run` -> opencode's, `openjail pi` -> Pi's), both, or a value (`true`, `"opencode"`, `"pi"`, `"both"`)?
+2. **Legacy containers at first start**: refuse with "`openjail stop` first", or stop them automatically (ends their
+   sessions)? `reload` stops them either way.
+3. **`openchamber_pi_port` default**: `openchamber_port + 1`, or required when the image has both harnesses?
+4. **`cmd_opencode`'s throwaway container** (`role=tui`, removed on exit when nothing runs): keep it for opencode, or
+   always use the project container like Claude Code and Pi?
+
+## Not verified
+
+- That OpenChamber 2.7.2 keeps `preferences.json` (not only `settings.json`) under `OPENCHAMBER_DATA_DIR`.
+- That two OpenChamber processes from the same extracted AppImage run side by side (shared `/opt/openchamber`,
+  read-only: expected fine).
+- What Claude Code writes outside `~/.claude` and `~/.claude.json` in its home (the migration moves whatever is there
+  anyway, so this only matters for the conflict report).
+
+## Size
+
+Roughly: section 1-5 a few hundred lines changed in `openjail` (mostly removals), section 6 about a hundred, section 7
+a new function of about a hundred plus its test, sections 8-10 docs and tests. On this branch; merged on the
+operator's go.
