@@ -23,7 +23,8 @@ Why (operator, 2026-12-10):
 
 - **Credentials share a home.** Claude Code's login (`~/.claude.json`, `~/.claude/`), Pi's `auth.json` and opencode's
   provider keys become readable by any agent in the jail. Goal 2 requires it: a harness started by another runs as the
-  same user in the same container.
+  same user in the same container. Section 10 adds deny rules in each harness against accidental reads; a determined
+  agent still gets them (same uid). The egress allowlist is what limits where they could go.
 - **One cgroup for all.** `[limits]` (memory, pids, cpus, shm) now bound the harnesses together; before, each container
   had its own. Several busy sessions hit the limit sooner.
 - **`reload`/`stop` act on every harness of the project**: they recreate or stop the one container, ending running
@@ -142,7 +143,55 @@ Nothing is deleted. `uninstall` removes the `.merged` folders with the rest.
 - Not openjail's job, to document: Claude Code's permissions must allow those commands (its `settings.json`), and
   the calling agent's prompt must say when to use them. An agent setup converted for Claude Code could provide that later.
 
-### 10. Tests and docs
+### 10. Hardening: each harness denies the credential files (new)
+
+The jail is the boundary; this is a guardrail inside it. Since all harnesses share one home after the merge, openjail
+writes deny rules into each harness's own permission config, so that an agent does not read or print a credential
+file by accident (a `grep -r` over the home, "show me your config", a debug dump into a log or a commit). It does
+not stop an agent that sets out to read them: every harness checks its own tools and the shell commands it can parse,
+and none sees a Python or Node script that opens the file itself. Documented as such ("hygiene, not isolation").
+
+Denied paths (default set, read and write; each harness reads its own credentials in its own process, not through its
+tools, so denying them does not break sign-in; to check per harness):
+
+| Harness | Credentials |
+|---|---|
+| Claude Code | `~/.claude/.credentials.json`, `~/.claude.json` |
+| opencode | `~/.local/share/opencode/auth.json` |
+| Pi | `~/.pi/agent/auth.json` |
+
+Plus the files openjail itself places in the home that hold secrets, if any (to list during implementation).
+Every harness gets the whole list, its own files included.
+
+Where the rules go, per harness:
+
+- **Claude Code**: the user's `settings.json` is mounted read-only from the host (`CLAUDE_ENTRIES`), so openjail
+  cannot add to it. Use the managed settings file instead (Linux: `/etc/claude-code/managed-settings.json`, to
+  verify), generated per container and bind-mounted read-only; managed deny rules merge with the user's and cannot be
+  re-allowed by them. Rules: `Read(...)` and `Edit(...)` per path (absolute: `//home/...` syntax). Claude Code also
+  applies Read denies to the file commands it recognises in Bash (`cat`, `head`, `tail`, `sed`, `tee`, redirections).
+  Its OS sandbox (`sandbox.filesystem.denyRead`) would enforce this for every command, but it needs bubblewrap and
+  unprivileged user namespaces, which the jail's seccomp profile blocks; without `failIfUnavailable` it silently runs
+  unsandboxed. Not used; not worth opening namespaces for.
+- **Pi**: `pi-permission-system`'s cross-cutting `path` rules (all tools and bash tokens, symlink-resolved).
+  `pi_settings` already writes `extensions/pi-permission-system/config.json` when the user has none
+  (`PI_PERMISSIONS_DEFAULT`); add the `path` denies there. When the user mounts their own config, write a merged copy
+  (theirs plus the denies, ours last) instead of mounting theirs, as for `settings.json`. Check how `path` composes
+  with per-agent frontmatter `permission:` (most-restrictive-wins per the extension's docs: a deny should hold).
+- **opencode**: `permission` in the config. `external_directory` covers file tools only; bash patterns match the
+  command text. Not verified on 2.2.0: per-path `read`/`edit` rules, and how to add rules without touching the user's
+  mounted `opencode.jsonc` (an extra config file through `OPENCODE_CONFIG` or similar, merged with theirs; check that
+  a later user rule cannot re-allow, since opencode's last matching rule wins).
+
+Config key: `[hardening] deny_credentials = true` (default on), plus `deny_paths = [...]` for the user's own
+additions (e.g. a mounted `~/.ssh`), applied to every harness the same way. `doctor` reports which harnesses got the
+rules (and why one did not: user config not mergeable, harness not in the image). `audit` gets an INFO line.
+
+Tests: generated configs per harness (unit level, no model); in the Podman bench, each harness's own read tool is
+refused on `auth.json` (scripted: Pi with the fake model, Claude Code and opencode only if stub-able), and each
+harness still signs in.
+
+### 11. Tests and docs
 
 - Tests:
   - `tests/podman/run.sh`: start a project, run opencode, Claude Code (needs the image flag; stub-able) and Pi in the same
@@ -171,11 +220,14 @@ Nothing is deleted. `uninstall` removes the `.merged` folders with the rest.
 - That OpenChamber 2.7.2 keeps `preferences.json` (not only `settings.json`) under `OPENCHAMBER_DATA_DIR`.
 - That two OpenChamber processes from the same extracted AppImage run side by side (shared `/opt/openchamber`,
   read-only: expected fine).
+- Section 10: the credential paths of each harness in the image's versions; Claude Code's managed settings path on
+  Linux and that its denies merge with the user's; opencode per-path rules and an extra config file on 2.2.0; that
+  denying a harness's own credential file leaves its sign-in working.
 - What Claude Code writes outside `~/.claude` and `~/.claude.json` in its home (the migration moves whatever is there
   anyway, so this only matters for the conflict report).
 
 ## Size
 
 Roughly: section 1-5 a few hundred lines changed in `openjail` (mostly removals), section 6 about a hundred, section 7
-a new function of about a hundred plus its test, sections 8-10 docs and tests. On this branch; merged on the
-operator's go.
+a new function of about a hundred plus its test, section 10 about a hundred plus per-harness checks, sections 8, 9
+and 11 docs and tests. On this branch; merged on the operator's go.
