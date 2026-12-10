@@ -19,6 +19,9 @@
 
 Missing keys default to empty. `exec` rules: first match wins, default rc 0. `fail` rules: checked
 before anything runs; the call is logged and not executed.
+Optional: a container may carry `"host_config": {...}` (the HostConfig that `inspect` returns, default `{}`); a
+`fail` rule may carry `"stdout"` (printed before its rc is returned, e.g. malformed JSON); `FAKE_ENGINE_ROOTLESS=1`
+adds `name=rootless` to Docker's SecurityOptions (`0` makes Podman's info report rootful; default rootless).
 
 Archives (`save`/`load`) are JSON: `{"fake-engine-archive": 1, "images": {...}}`.
 
