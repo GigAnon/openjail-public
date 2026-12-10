@@ -321,10 +321,11 @@ def container_object(c):
     return {
         "Id": c["id"], "Name": "/" + c["name"], "Created": c["created"],
         "Image": image_id(ref, ST["images"][ref]) if ref else c["image"],
-        "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"]},
+        "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"], "User": c.get("user", "")},
         "State": {"Status": container_state(c), "Running": c["running"], "ExitCode": 0, "StartedAt": c["created"]},
         "NetworkSettings": {"Ports": c["ports"], "Networks": {"bridge": {"IPAddress": container_ip(c)}}},
         "Mounts": c["mounts"],
+        "HostConfig": c.get("host_config", {}),  # state key "host_config": the parts of HostConfig openjail reads
     }
 
 
@@ -359,12 +360,14 @@ def emit(objs, fmt, short=None, plain=None):
 
 def info_object():
     if PODMAN:
-        return {"host": {"security": {"rootless": True, "seccompEnabled": True, "apparmorEnabled": False,
+        rootless = os.environ.get("FAKE_ENGINE_ROOTLESS") != "0"  # Podman: rootless unless FAKE_ENGINE_ROOTLESS=0
+        return {"host": {"security": {"rootless": rootless, "seccompEnabled": True, "apparmorEnabled": False,
                                       "selinuxEnabled": False, "seccompProfilePath": "/usr/share/containers/seccomp.json"},
                          "cgroupVersion": "v2", "logDriver": "journald", "ociRuntime": {"name": "crun"}},
                 "version": {"Version": VERSION}}
+    rootless = ["name=rootless"] if os.environ.get("FAKE_ENGINE_ROOTLESS") == "1" else []  # env: rootless Docker
     return {"ServerVersion": VERSION, "CgroupVersion": "2", "LoggingDriver": "json-file",
-            "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
+            "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"] + rootless,
             "Runtimes": {"runc": {"path": "runc"}}, "Warnings": [], "Name": "fake"}
 
 
@@ -777,6 +780,7 @@ def main():
         for rule in ST["fail"]:
             if re.search(rule["match"], line):
                 sys.stderr.write(rule.get("stderr", ""))
+                sys.stdout.write(rule.get("stdout", ""))  # a rule may also give the stdout (e.g. malformed JSON)
                 return int(rule.get("rc", 1))
         if argv == ["--version"]:
             sys.stdout.write("Docker version 27.0.0, build fake\n" if not PODMAN else f"podman version {VERSION}\n")
