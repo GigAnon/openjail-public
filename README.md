@@ -577,7 +577,7 @@ openjail is mostly glue. It stands on these open source projects (and their own 
   [Docker](https://www.docker.com) (Moby), [Debian](https://www.debian.org) and [Ubuntu](https://ubuntu.com) base
   images, [Node.js](https://nodejs.org).
 - **In the image:** git, [ripgrep](https://github.com/BurntSushi/ripgrep), [fd](https://github.com/sharkdp/fd),
-  [jq](https://github.com/jqlang/jq), [tmux](https://github.com/tmux/tmux), Xvfb, Python, the Liberation fonts.
+  [jq](https://github.com/jqlang/jq), [tmux](https://github.com/tmux/tmux), Xvfb, Python, GCC and the Debian build tools, the Liberation fonts.
 - **Around it:** [argcomplete](https://github.com/kislyuk/argcomplete) for shell completion.
 
 Patched or forked copies (`pi/patches/`, the forks under GigAnon) carry changes we intend to offer upstream.
