@@ -1,4 +1,5 @@
 rc=0
+warning: unknown key 'bogus' in <WORK>/jail/config/openjail.toml
 project    <WORK>/jail (jail dir; hash <HASH>)   toml: <WORK>/jail/config/openjail.toml
 workspace  <WORK>/jail/workspace -> /workspace
 engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too

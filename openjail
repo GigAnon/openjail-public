@@ -412,6 +412,7 @@ def pi_context(d, extra=()):
             print(f"dry run: would take {what} {commit[:12]} from "
                   + (os.environ[env] if os.environ.get(env) else PI_CONNECTOR_URL.format(repo=repo, commit=commit))
                   + " (checked by its file hash); nothing downloaded")
+        pi_summary(extra)
         return pi_labels(extra)
     print(f"Node.js {NODE_PIN}")
     data = fetch(NODE_URL.format(v=NODE_PIN))
@@ -427,10 +428,14 @@ def pi_context(d, extra=()):
         pi_hub(d / "hub")
     print(f"Pi themes {PI_THEMES_COMMIT[:12]} ({PI_THEMES_REPO}), default {PI_THEME_DEFAULT}")
     pi_themes(d / "themes")
+    pi_summary(extra)
+    return pi_labels(extra)
+
+
+def pi_summary(extra):
     v, pkgs = pi_baked()
     pkgs = sorted({*pkgs, *(n for n, _ in extra)})
     print(f"Pi {v}; packages: {', '.join(pkgs)}" + (f" (added: {', '.join(f'{n}@{x}' for n, x in extra)})" if extra else ""))
-    return pi_labels(extra)
 
 
 def pi_labels(extra):
