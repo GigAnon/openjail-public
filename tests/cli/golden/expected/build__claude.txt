@@ -1,0 +1,6 @@
+rc=0
+opencode 2.2.7 (openjail's pinned version; --version latest for the newest)
+docker build --build-arg CLAUDE=1 --build-arg CLAUDE_CHANNEL=stable --label openjail.claude=1 -t openjail/opencode:2.2.7 -t openjail/opencode:latest --label org.opencontainers.image.version=2.2.7 --label openjail.tmux=1 <TMP>
+docker run --rm --pull never openjail/opencode:2.2.7 claude --version
+Claude Code version unknown
+docker run --rm --pull never openjail/opencode:2.2.7 opencode --version

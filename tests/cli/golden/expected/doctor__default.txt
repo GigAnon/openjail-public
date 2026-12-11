@@ -1,0 +1,15 @@
+rc=1
+openjail doctor: python <pyver>, data dir <HOME>/.local/share/openjail
+
+FAIL  docker daemon: daemon not reachable
+      -> start the Docker service
+PASS  data dir: <HOME>/.local/share/openjail is writable and executable
+PASS  workspace: <WORK>/jail/workspace is writable and executable
+
+project: <WORK>/jail (jail dir)
+WARN  config root: none found (default ~/.config/opencode)
+      -> opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/
+WARN  git identity: still the template's placeholder
+      -> set GIT_AUTHOR_*/GIT_COMMITTER_* in openjail.toml (or git config on the host before openjail init)
+
+1 problem(s), 2 warning(s)

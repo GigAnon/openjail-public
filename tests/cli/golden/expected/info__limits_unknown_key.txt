@@ -1,0 +1,2 @@
+rc=1
+[limits] in openjail.toml: known keys are cpus, memory, memory_swap, pids, shm

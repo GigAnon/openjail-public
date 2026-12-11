@@ -1,0 +1,21 @@
+rc=1
+Traceback (most recent call last):
+  File "<REPO>/openjail", line <N>, in <module>
+    main()
+  File "<REPO>/openjail", line <N>, in main
+    PRJ = Project(start)
+  File "<REPO>/openjail", line <N>, in __init__
+    self.cfg = tomllib.loads((self.jail / "config" / "openjail.toml").read_text())
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in loads
+    pos = key_value_rule(src, pos, out, header, parse_float)
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in key_value_rule
+    pos, key, value = parse_key_value_pair(src, pos, parse_float)
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in parse_key_value_pair
+    pos, value = parse_value(src, pos, parse_float)
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in parse_value
+    return parse_array(src, pos, parse_float)
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in parse_array
+    pos, val = parse_value(src, pos, parse_float)
+  File "<PYLIB>/tomllib/_parser.py", line <N>, in parse_value
+    raise suffixed_err(src, pos, "Invalid value")
+tomllib.TOMLDecodeError: Invalid value (at end of document)

@@ -1,0 +1,4 @@
+rc=0
+opencode 2.2.6
+docker build -t openjail/opencode:2.2.6 -t openjail/opencode:latest --label org.opencontainers.image.version=2.2.6 --label openjail.tmux=1 <TMP>
+docker run --rm --pull never openjail/opencode:2.2.6 opencode --version

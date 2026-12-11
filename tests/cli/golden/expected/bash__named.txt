@@ -1,0 +1,2 @@
+rc=0
+docker exec -it -w /workspace openjail-jail-<hex> bash

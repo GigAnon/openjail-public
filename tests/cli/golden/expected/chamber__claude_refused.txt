@@ -1,0 +1,2 @@
+rc=1
+OpenChamber drives opencode (or Pi, through the connector), not Claude Code

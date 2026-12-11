@@ -1,0 +1,2 @@
+rc=1
+`web` is opencode-only (not available with --pi)

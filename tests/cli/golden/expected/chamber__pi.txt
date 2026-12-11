@@ -1,0 +1,4 @@
+rc=0
+docker run --rm --init --pull never --name openjail-pi-jail-<hex> --label openjail=1 --label openjail.project=<HASH> --label openjail.role=server --label openjail.path=<WORK>/jail --label openjail.tool=pi --label openjail.fp=<FP> --user <uid>:<gid> --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 8g --memory-swap 8g --cpus 2 --pids-limit 4096 --shm-size 1g --add-host host.docker.internal:host-gateway -e HOME=/home/openjail -w /workspace -v <WORK>/jail/workspace:/workspace -v <HOME>/.local/share/openjail/<HASH>/pi-home:/home/openjail -v <HOME>/.local/share/openjail/<HASH>/tmp:/tmp -v <HOME>/.cache/openjail/passwd-<uid>-<gid>:/etc/passwd:ro -v <HOME>/.cache/openjail/group-<uid>-<gid>:/etc/group:ro -e USER=openjail -v <extracted AppImage>:/opt/openchamber:ro -p 127.0.0.1:3000:3000 -d openjail/opencode:latest sleep infinity
+openjail-pi-jail-<hex>
+would start OpenChamber in openjail-pi-jail-<hex>: http://127.0.0.1:3000/

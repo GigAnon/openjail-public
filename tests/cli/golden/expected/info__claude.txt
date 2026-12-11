@@ -1,0 +1,20 @@
+rc=0
+project    <WORK>/jail (jail dir; hash <HASH>)   toml: <WORK>/jail/config/openjail.toml   tool: Claude Code
+workspace  <WORK>/jail/workspace -> /workspace
+engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too
+
+state      <HOME>/.local/share/openjail/<HASH>   (not created yet: first start)
+  home         -> /home/openjail  opencode, not created yet
+  claude-home  -> /home/openjail  claude, not created yet
+  pi-home      -> /home/openjail  pi, not created yet
+  tmp          -> /tmp            not created yet
+
+config     none (claude_config_dir / ~/.claude): Claude Code runs with the image's managed settings only
+identity   <HOME>/.cache/openjail/passwd-<uid>-<gid>, group-<uid>-<gid> (ro)
+env        GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL, GIT_COMMITTER_NAME, OPENCODE_DISABLE_FREE_MODELS, PYTHONUNBUFFERED (names only)
+limits     memory 8g (no swap), cpus 2, pids 4096, /dev/shm 1g
+security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
+
+image      unknown: the engine is not usable
+
+running    nothing for this project

@@ -1,0 +1,4 @@
+rc=0
+docker build --build-arg BACKEND=rocm --build-arg LLAMA_CPP_REF=v1.1.1 --build-arg GATE_VERSION=4 --build-arg LLAMA_CPP_COMMIT=1579b02545274244eb159d204218d8dfab37baf0 --build-arg ROCM_RUNTIME=trim -t openjail/llm:v1.1.1-rocm10.0.0-trim -t openjail/llm:rocm-trim --label org.opencontainers.image.version=v1.1.1 <REPO>/llm
+docker run --rm --pull never --entrypoint /opt/llama/llama-server openjail/llm:v1.1.1-rocm10.0.0-trim --version
+tags: openjail/llm:v1.1.1-rocm10.0.0-trim, openjail/llm:rocm-trim

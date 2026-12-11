@@ -1,0 +1,2 @@
+rc=0
+docker exec <container> tail -n 20 -f /home/openjail/.local/share/opencode/log/opencode.log

@@ -1,0 +1,2 @@
+rc=0
+docker exec <container> tail -n 5 -f /home/openjail/.local/state/openchamber.log

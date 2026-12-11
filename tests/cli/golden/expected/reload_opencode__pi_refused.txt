@@ -1,0 +1,2 @@
+rc=1
+`reload-opencode` is opencode-only (not available with --pi)

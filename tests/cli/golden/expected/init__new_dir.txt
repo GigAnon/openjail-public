@@ -1,0 +1,4 @@
+rc=0
+jail dir: <WORK>/jail/fresh
+  config/openjail.toml  (never mounted)
+  workspace/            (mounted at /workspace)

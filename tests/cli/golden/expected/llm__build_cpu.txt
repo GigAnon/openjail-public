@@ -1,0 +1,4 @@
+rc=0
+docker build --build-arg BACKEND=cpu --build-arg LLAMA_CPP_REF=v1.1.1 --build-arg GATE_VERSION=4 --build-arg LLAMA_CPP_COMMIT=1579b02545274244eb159d204218d8dfab37baf0 -t openjail/llm:v1.1.1-cpu -t openjail/llm:cpu --label org.opencontainers.image.version=v1.1.1 <REPO>/llm
+docker run --rm --pull never --entrypoint /opt/llama/llama-server openjail/llm:v1.1.1-cpu --version
+tags: openjail/llm:v1.1.1-cpu, openjail/llm:cpu
