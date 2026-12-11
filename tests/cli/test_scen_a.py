@@ -382,9 +382,7 @@ class TestC37Reload(Scen):
         self.assertIn("stop refused", r.stderr)
         self.assertEqual(len(self.runs()), runs_before)  # the stop error ends the reload; nothing is started
 
-    @unittest.expectedFailure
     def test_a_failed_stop_gives_a_message_not_a_traceback(self):
-        # known bug: docker("stop", check=True) in cmd_reload lets CalledProcessError escape as a traceback
         self.add_fail_rules({"match": "^docker stop ", "stderr": "stop refused\n", "rc": 1})
         r = self.oj("reload")
         self.assertNotEqual(r.returncode, 0)

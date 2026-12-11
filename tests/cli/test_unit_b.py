@@ -95,7 +95,6 @@ class TestC56JsonAndJsoncHelpers(UnitCase):
     def test_unterminated_block_comment_drops_the_rest(self):
         self.assertEqual(json.loads(mod.strip_jsonc('{"a": 1} /* never closed')), {"a": 1})
 
-    @unittest.expectedFailure  # known bug (other): the trailing-comma pass rewrites string contents too
     def test_comma_before_a_brace_inside_a_string_is_kept(self):
         self.assertEqual(json.loads(mod.strip_jsonc('{"a": "x,}"}')), {"a": "x,}"})
 
@@ -205,7 +204,6 @@ class TestC57EnvAndSizeHelpers(UnitCase):
         out = mod.limit_args({"memory": "4g", "memory_swap": "-1", "cpus": 0.5, "pids": 1, "shm": "none"})
         self.assertEqual(out[:4], ["--memory", "4g", "--memory-swap", "-1"])
 
-    @unittest.expectedFailure  # known bug (other): cpus = nan passes both checks and reaches `docker run --cpus nan`
     def test_nan_cpus_is_refused(self):
         with self.assertRaises(SystemExit) as cm:
             mod.limit_args({"cpus": "nan", "pids": 1, "shm": "1g", "memory": "none"})
@@ -758,7 +756,6 @@ class TestC63Project(UnitCase):
         _, err = stderr_of(mod.Project, jail)
         self.assertIn("is a git repository", err)
 
-    @unittest.expectedFailure  # known bug: a malformed openjail.toml is an uncaught TOMLDecodeError, not a message
     def test_a_malformed_toml_is_a_message(self):
         jail = make_jail(self.base, toml="this is = = not toml\n")
         with self.assertRaises(SystemExit) as cm:

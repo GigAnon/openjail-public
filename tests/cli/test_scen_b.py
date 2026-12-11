@@ -78,7 +78,6 @@ class TestC44PluginAdd(BCase):
         self.assertIn("no plugin entry found in /tmp/openjail-stage/opencode/opencode.json", r.stderr)
         self.assertNotIn("Add to the opencode config", r.stdout)
 
-    @unittest.expectedFailure  # known bug: a failing `opencode plugin add` raises CalledProcessError (traceback)
     def test_failed_install_is_a_message_not_a_traceback(self):
         self.serve()
         self.add_exec(r"opencode plugin add", rc=1, stderr="no such package\n")
@@ -487,7 +486,6 @@ class TestC52Import(BCase):
         self.assertIn("openjail/llm:rocm", json.loads(self.state.read_text())["images"])
 
     def test_a_missing_archive_is_refused_by_the_engine(self):
-        # known bug (test_gap_rest.ImportMissingArchive): the engine's line is followed by openjail's traceback
         path = Path(self._tmp.name) / "nope.json"
         r = self.oj("import", str(path))
         self.assertEqual(r.returncode, 1)
@@ -553,7 +551,6 @@ class TestC53Uninstall(BCase):
 
 
 class TestC54Labelled(BCase):
-    @unittest.expectedFailure  # known bug: `ps` failing (daemon down) raises CalledProcessError from labelled()
     def test_daemon_down_is_a_message_not_a_traceback(self):
         self.add_fail(r"^docker ps ", rc=1, stderr="Cannot connect to the Docker daemon\n")
         r = self.oj("serve")

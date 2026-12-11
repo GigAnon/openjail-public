@@ -615,7 +615,6 @@ class ExportDryRunWithAnEngineError(RCase):
 class ImportMissingArchive(RCase):
     """REVIEW section 2 LOW (import of a missing archive): the engine refuses; openjail should say so without a traceback."""
 
-    @unittest.expectedFailure  # known bug: `docker()` runs `load` with check=True, so the engine's refusal is a traceback
     def test_missing_archive_is_a_message_not_a_traceback(self):
         path = Path(self._tmp.name) / "nope.json"
         r = self.oj("import", str(path))
