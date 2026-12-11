@@ -1,2 +1,2 @@
 rc=0
-would write /tmp/ojcli-golden/jail/workspace/llm-out.toml
+would write <WORK>/jail/workspace/llm-out.toml

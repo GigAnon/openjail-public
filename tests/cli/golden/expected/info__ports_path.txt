@@ -2,12 +2,12 @@ rc=0
 {
   "format": "openjail-info/1",
   "project": {
-    "root": "/tmp/ojcli-golden/jail",
+    "root": "<WORK>/jail",
     "jail_dir": true,
-    "hash": "ee532272",
-    "toml": "/tmp/ojcli-golden/jail/config/openjail.toml",
+    "hash": "<HASH>",
+    "toml": "<WORK>/jail/config/openjail.toml",
     "tool": "opencode",
-    "workspace": "/tmp/ojcli-golden/jail/workspace",
+    "workspace": "<WORK>/jail/workspace",
     "workdir": "/workspace"
   },
   "engine": {
@@ -19,40 +19,40 @@ rc=0
     "other": "podman"
   },
   "state": {
-    "dir": "<HOME>/.local/share/openjail/ee532272",
+    "dir": "<HOME>/.local/share/openjail/<HASH>",
     "exists": false,
     "dirs": [
       {
         "name": "home",
-        "host": "<HOME>/.local/share/openjail/ee532272/home",
+        "host": "<HOME>/.local/share/openjail/<HASH>/home",
         "container": "/home/openjail",
         "exists": false,
         "used_by": "opencode"
       },
       {
         "name": "claude-home",
-        "host": "<HOME>/.local/share/openjail/ee532272/claude-home",
+        "host": "<HOME>/.local/share/openjail/<HASH>/claude-home",
         "container": "/home/openjail",
         "exists": false,
         "used_by": "claude"
       },
       {
         "name": "pi-home",
-        "host": "<HOME>/.local/share/openjail/ee532272/pi-home",
+        "host": "<HOME>/.local/share/openjail/<HASH>/pi-home",
         "container": "/home/openjail",
         "exists": false,
         "used_by": "pi"
       },
       {
         "name": "tmp",
-        "host": "<HOME>/.local/share/openjail/ee532272/tmp",
+        "host": "<HOME>/.local/share/openjail/<HASH>/tmp",
         "container": "/tmp",
         "exists": false,
         "used_by": "all"
       }
     ],
     "log": {
-      "host": "<HOME>/.local/share/openjail/ee532272/home/.local/share/opencode/log/opencode.log",
+      "host": "<HOME>/.local/share/openjail/<HASH>/home/.local/share/opencode/log/opencode.log",
       "exists": false
     }
   },
@@ -93,9 +93,9 @@ rc=0
   },
   "running": [],
   "ports": [
-    "<IP>:5173 -> 5173",
-    "<IP>:8080 -> 80",
-    "<IP>:9000 -> 9000",
+    "127.0.0.1:5173 -> 5173",
+    "127.0.0.1:8080 -> 80",
+    "0.0.0.0:9000 -> 9000",
     "::1:7000 -> 7000"
   ]
 }

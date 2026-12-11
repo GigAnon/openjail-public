@@ -491,8 +491,11 @@ class TestC52Import(BCase):
         self.assertIn("openjail/llm:rocm", json.loads(self.state.read_text())["images"])
 
     def test_a_missing_archive_is_refused_by_the_engine(self):
-        r = self.oj("import", str(Path(self._tmp.name) / "nope.json"))
-        self.assertNotEqual(r.returncode, 0)
+        # known bug (test_gap_rest.ImportMissingArchive): the engine's line is followed by openjail's traceback
+        path = Path(self._tmp.name) / "nope.json"
+        r = self.oj("import", str(path))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"Error response from daemon: open {path}: no such file or directory", r.stderr.splitlines())
 
 
 class TestC53Uninstall(BCase):

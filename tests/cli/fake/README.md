@@ -17,6 +17,9 @@
      "exec": [{"match": "<regex on the exec command, args joined by spaces>", "stdout": "", "stderr": "", "rc": 0}],
      "fail": [{"match": "<regex on the logged call line>", "stderr": "...", "rc": 1}]}
 
+`FAKE_ENGINE_STATE_PODMAN`: when the program is `podman`, the state file of Podman alone (docker and podman then hold
+different containers); `FAKE_ENGINE_SECCOMP`: the seccomp profile path Podman's `info` reports.
+
 Missing keys default to empty. `exec` rules: first match wins, default rc 0. `fail` rules: checked
 before anything runs; the call is logged and not executed.
 Optional: a container may carry `"host_config": {...}` (the HostConfig that `inspect` returns, default `{}`); a

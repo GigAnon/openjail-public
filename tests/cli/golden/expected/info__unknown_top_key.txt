@@ -1,19 +1,19 @@
 rc=0
-project    /tmp/ojcli-golden/jail (jail dir; hash ee532272)   toml: /tmp/ojcli-golden/jail/config/openjail.toml
-workspace  /tmp/ojcli-golden/jail/workspace -> /workspace
+project    <WORK>/jail (jail dir; hash <HASH>)   toml: <WORK>/jail/config/openjail.toml
+workspace  <WORK>/jail/workspace -> /workspace
 engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too
 
-state      <HOME>/.local/share/openjail/ee532272   (not created yet: first start)
+state      <HOME>/.local/share/openjail/<HASH>   (not created yet: first start)
   home         -> /home/openjail  opencode, not created yet
   claude-home  -> /home/openjail  claude, not created yet
   pi-home      -> /home/openjail  pi, not created yet
   tmp          -> /tmp            not created yet
-  opencode log: <HOME>/.local/share/openjail/ee532272/home/.local/share/opencode/log/opencode.log (none yet)
+  opencode log: <HOME>/.local/share/openjail/<HASH>/home/.local/share/opencode/log/opencode.log (none yet)
 
 config     none (default ~/.config/opencode): opencode runs with its defaults
 identity   <HOME>/.cache/openjail/passwd-<uid>-<gid>, group-<uid>-<gid> (ro)
 env        none (names only)
-limits     memory <MEM> (no swap), cpus 2, pids 4096, /dev/shm 1g
+limits     memory 8g (no swap), cpus 2, pids 4096, /dev/shm 1g
 security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
 
 image      unknown: the engine is not usable

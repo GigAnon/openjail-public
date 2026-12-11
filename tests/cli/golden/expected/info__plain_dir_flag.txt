@@ -1,19 +1,19 @@
 rc=0
-project    <HOME>/plain (plain directory, no openjail.toml above it; hash 26d91ec8)
+project    <HOME>/plain (plain directory, no openjail.toml above it; hash <HASH>)
 workspace  <HOME>/plain -> /workspace
 engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too
 
-state      <HOME>/.local/share/openjail/26d91ec8   (not created yet: first start)
+state      <HOME>/.local/share/openjail/<HASH>   (not created yet: first start)
   home         -> /home/openjail  opencode, not created yet
   claude-home  -> /home/openjail  claude, not created yet
   pi-home      -> /home/openjail  pi, not created yet
   tmp          -> /tmp            not created yet
-  opencode log: <HOME>/.local/share/openjail/26d91ec8/home/.local/share/opencode/log/opencode.log (none yet)
+  opencode log: <HOME>/.local/share/openjail/<HASH>/home/.local/share/opencode/log/opencode.log (none yet)
 
 config     none (default ~/.config/opencode): opencode runs with its defaults
 identity   <HOME>/.cache/openjail/passwd-<uid>-<gid>, group-<uid>-<gid> (ro)
 env        none (names only)
-limits     memory <MEM> (no swap), cpus 1, pids 4096, /dev/shm 1g   (defaults from this host)
+limits <HOST DEFAULTS>
 security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
 
 image      unknown: the engine is not usable

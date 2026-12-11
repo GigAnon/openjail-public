@@ -774,3 +774,34 @@ args = ["--claude", "reload-opencode"]
 name = "exec__no_args"
 expect_rc = 1
 args = ["exec"]
+
+# ---------------------------------------------------------------- run-line mounts per agent, per-tool refusals (REVIEW r2)
+[[case]]
+name = "serve__claude_config"
+files = { "claude-cfg/settings.json" = "{}\n", "claude-cfg/CLAUDE.md" = "# notes\n", "claude-cfg/agents/a.md" = "a\n", "claude-cfg/notes.txt" = "not mounted\n" }
+toml = """
+claude_config_dir = "<jail>/claude-cfg"
+"""
+args = ["--claude", "serve"]
+
+[[case]]
+name = "serve__pi_config"
+files = { "pi/settings.json" = "{}\n", "pi/models.json" = "{}\n", "pi/extensions/pi-permission-system/config.json" = "{}\n", "pi/extensions/guard.ts" = "export {};\n", "pi/stray.txt" = "x\n" }
+args = ["--pi", "serve"]
+
+[[case]]
+name = "export__pi"
+args = ["--pi", "export"]
+
+[[case]]
+name = "import__pi"
+args = ["--pi", "import", "x.tar"]
+
+[[case]]
+name = "build__pi_only"
+args = ["--pi", "build"]
+
+[[case]]
+name = "build__pi_plugin_refused"
+expect_rc = 1
+args = ["--pi", "build", "--plugin", "x@1.0.0"]

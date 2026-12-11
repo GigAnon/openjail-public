@@ -26,9 +26,13 @@ class SmokeCase(unittest.TestCase):
         self.state = base / "state.json"
         self.log = base / "log"
         self.state.write_text(json.dumps({"images": {IMG: {"labels": self.labels, "id": "sha256:" + "c" * 64}}}))
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "OPENJAIL_"))}
-        env.update({"HOME": str(self.home), "OPENJAIL_ENGINE": "docker",
-                    "PATH": f"{FAKE_DIR}{os.pathsep}{os.environ.get('PATH', '')}",
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "OPENJAIL_", "GIT_"))}
+        # PATH: the fake engine and python3 only, so no host git, ss or ip is reached (BCase narrows it further)
+        smoke_bin = base / "smoke-bin"
+        smoke_bin.mkdir()
+        (smoke_bin / "python3").symlink_to(sys.executable)
+        env.update({"HOME": str(self.home), "OPENJAIL_ENGINE": "docker", "GIT_CONFIG_NOSYSTEM": "1",
+                    "PATH": f"{FAKE_DIR}{os.pathsep}{smoke_bin}",
                     "FAKE_ENGINE_STATE": str(self.state), "FAKE_ENGINE_LOG": str(self.log)})
         self.env = env
         r = subprocess.run([sys.executable, str(REPO / "openjail"), "init", str(self.jail)],

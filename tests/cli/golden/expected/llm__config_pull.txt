@@ -23,12 +23,12 @@ gpu = "amd"
 models_dir = "/path/to/models"
 # Image; default: openjail/llm:rocm, :cuda or :cpu from gpu.
 # image = "openjail/llm:rocm"
-# Inference port (without [instances]), published on <IP> (plain opencode on this host) and on the docker0 bridge
+# Inference port (without [instances]), published on 127.0.0.1 (plain opencode on this host) and on the docker0 bridge
 # address (jails reach it as host.docker.internal:<port>). Add a LAN address only behind a firewall:
 # the gate has no API keys yet.
 port = 11435
-bind = ["<IP>", "docker0"]
-# Control port (/gate/*), published on <IP> only.
+bind = ["127.0.0.1", "docker0"]
+# Control port (/gate/*), published on 127.0.0.1 only.
 control_port = 11436
 # "host": /gate/* only on the control port (default).
 # "jail": /gate/* also on the inference port, so jailed clients can pause/unload the LLM (e.g. a GPU job in a jail).

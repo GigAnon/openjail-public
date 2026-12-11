@@ -207,8 +207,9 @@ class TestC57EnvAndSizeHelpers(UnitCase):
 
     @unittest.expectedFailure  # known bug (other): cpus = nan passes both checks and reaches `docker run --cpus nan`
     def test_nan_cpus_is_refused(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as cm:
             mod.limit_args({"cpus": "nan", "pids": 1, "shm": "1g", "memory": "none"})
+        self.assertEqual(cm.exception.code, "[limits] cpus = 'nan': a number above 0, or \"none\"")
 
 
 class TestC58PiExtensionsAndStray(UnitCase):
@@ -760,8 +761,9 @@ class TestC63Project(UnitCase):
     @unittest.expectedFailure  # known bug: a malformed openjail.toml is an uncaught TOMLDecodeError, not a message
     def test_a_malformed_toml_is_a_message(self):
         jail = make_jail(self.base, toml="this is = = not toml\n")
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as cm:
             mod.Project(jail)
+        self.assertTrue(str(cm.exception.code).startswith(str(jail / "config" / "openjail.toml") + ":"), cm.exception.code)
 
 
 class TestC64InfoTextAndAudit(UnitCase):

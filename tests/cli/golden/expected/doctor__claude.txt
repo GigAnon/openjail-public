@@ -4,9 +4,9 @@ openjail doctor: python <pyver>, data dir <HOME>/.local/share/openjail
 FAIL  docker daemon: daemon not reachable
       -> start the Docker service
 PASS  data dir: <HOME>/.local/share/openjail is writable and executable
-PASS  workspace: /tmp/ojcli-golden/jail/workspace is writable and executable
+PASS  workspace: <WORK>/jail/workspace is writable and executable
 
-project: /tmp/ojcli-golden/jail (jail dir)
+project: <WORK>/jail (jail dir)
 WARN  config root: none found (claude_config_dir / ~/.claude)
       -> opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/
 WARN  git identity: still the template's placeholder

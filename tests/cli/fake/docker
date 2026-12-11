@@ -32,7 +32,9 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
   volume ls [-q] [-f F]... [--format T]
   volume rm [-f] NAME...
 
-Env: FAKE_ENGINE_LOG (append one line per call), FAKE_ENGINE_STATE (JSON state, see README.md).
+Env: FAKE_ENGINE_LOG (append one line per call), FAKE_ENGINE_STATE (JSON state, see README.md),
+FAKE_ENGINE_STATE_PODMAN (when run as podman: its own state file, so the two engines can hold different containers),
+FAKE_ENGINE_SECCOMP (Podman's reported seccomp profile path; default /usr/share/containers/seccomp.json).
 """
 import datetime
 import fnmatch
@@ -362,7 +364,7 @@ def info_object():
     if PODMAN:
         rootless = os.environ.get("FAKE_ENGINE_ROOTLESS") != "0"  # Podman: rootless unless FAKE_ENGINE_ROOTLESS=0
         return {"host": {"security": {"rootless": rootless, "seccompEnabled": True, "apparmorEnabled": False,
-                                      "selinuxEnabled": False, "seccompProfilePath": "/usr/share/containers/seccomp.json"},
+                                      "selinuxEnabled": False, "seccompProfilePath": os.environ.get("FAKE_ENGINE_SECCOMP", "/usr/share/containers/seccomp.json")},
                          "cgroupVersion": "v2", "logDriver": "journald", "ociRuntime": {"name": "crun"}},
                 "version": {"Version": VERSION}}
     rootless = ["name=rootless"] if os.environ.get("FAKE_ENGINE_ROOTLESS") == "1" else []  # env: rootless Docker
@@ -656,6 +658,8 @@ def cmd_save(args):
 def cmd_load(args):
     f, _ = parse(args, bools={"--quiet"}, vals={"--input"}, short={"q": "--quiet", "i": "--input"})
     src = f.get("--input")
+    if src and not os.path.exists(src):
+        raise err(f"open {src}: no such file or directory")
     data = open(src).read() if src else sys.stdin.read()
     try:
         archive = json.loads(data)
@@ -773,7 +777,7 @@ def main():
     if log:
         with open(log, "a") as fh:
             fh.write(line + "\n")
-    PATH_STATE = os.environ.get("FAKE_ENGINE_STATE") or None
+    PATH_STATE = (os.environ.get("FAKE_ENGINE_STATE_PODMAN") if PODMAN else None) or os.environ.get("FAKE_ENGINE_STATE") or None
     ST = load_state()
     before = json.dumps(ST, sort_keys=True)
     try:

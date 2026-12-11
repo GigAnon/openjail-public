@@ -1,4 +1,4 @@
 rc=0
-jail dir: /tmp/ojcli-golden/jail/fresh
+jail dir: <WORK>/jail/fresh
   config/openjail.toml  (never mounted)
   workspace/            (mounted at /workspace)

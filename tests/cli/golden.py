@@ -9,15 +9,19 @@ jail created by `openjail init`, a stub engine that is never used by dry runs) a
     python3 tests/cli/golden.py -k serve        # cases whose name contains "serve"
     python3 tests/cli/golden.py --update        # rewrite the expected files (and drop stale ones)
 
-Stdlib only, Python 3.11 or later. Nothing is written outside /tmp/ojcli-golden and the expected/ folder.
+Stdlib only, Python 3.11 or later. Nothing is written outside a private temp folder (removed at exit) and the
+expected/ folder. Each process has its own sandbox, so two runs at once do not clobber each other.
 """
 import argparse
+import atexit
 import difflib
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -27,7 +31,10 @@ OPENJAIL = REPO / "openjail"
 CASES_FILE = HERE / "golden" / "cases.toml"
 EXPECTED = HERE / "golden" / "expected"
 
-WORK = Path("/tmp/ojcli-golden")
+WORK = Path(tempfile.mkdtemp(prefix="ojcli-golden-"))  # per process: the paths in the output are normalised
+atexit.register(shutil.rmtree, WORK, ignore_errors=True)
+INIT_SNAP = WORK.parent / (WORK.name + "-init")  # `openjail init` once per process, copied into each case
+atexit.register(shutil.rmtree, INIT_SNAP, ignore_errors=True)
 HOME = WORK / "home"
 JAIL = WORK / "jail"
 BIN = WORK / "bin"  # stub engines: they shadow any real docker/podman, and dry runs never call them
@@ -104,15 +111,25 @@ def ensure_limits(text):
     return text
 
 
+def init_jail():
+    """`openjail init` into JAIL. It writes only the jail folder (nothing under HOME), so the first run of the process is
+    kept and copied for the other cases: the same files, without a Python start per case."""
+    if INIT_SNAP.exists():
+        shutil.copytree(INIT_SNAP, JAIL)
+        return
+    init = run_openjail(["init", str(JAIL)], cwd=str(WORK), env=sandbox_env({}))
+    if init.returncode != 0:
+        raise RuntimeError(f"openjail init failed: {init.stdout}")
+    shutil.copytree(JAIL, INIT_SNAP)
+
+
 def build_sandbox(case):
     """Fresh HOME and jail for one case; returns the environment to run openjail in."""
     shutil.rmtree(WORK, ignore_errors=True)
     HOME.mkdir(parents=True)
     prepare_stubs()
     env = sandbox_env(case.get("env"))
-    init = run_openjail(["init", str(JAIL)], cwd=str(WORK), env=sandbox_env({}))
-    if init.returncode != 0:
-        raise RuntimeError(f"openjail init failed: {init.stdout}")
+    init_jail()
     toml = JAIL / "config" / "openjail.toml"
     text = subst(case["toml"]) if "toml" in case else toml.read_text()
     toml.write_text(ensure_limits(text))
@@ -140,15 +157,25 @@ def pin_mtimes(*roots):
         os.utime(root, (FIXED_MTIME, FIXED_MTIME))
 
 
+def project_hash():
+    """The data-dir hash of this run's jail (openjail's phash: sha1 of the jail path), which depends on the sandbox."""
+    return hashlib.sha1(str(JAIL.resolve()).encode()).hexdigest()[:8]
+
+
 def normalise(text):
     """Remove what differs between machines and between runs; the rest must match exactly.
 
     The login and host names of the machine running the suite are deliberately not replaced: they could equal a word
     that is part of the output (a user called `claude` would rewrite `--claude`). The sandbox sets USER_NAME instead,
-    and no dry-run output carries the host name."""
-    text = text.replace(str(HOME), "<HOME>").replace(str(REPO), "<REPO>")
+    and no dry-run output carries the host name. Addresses are replaced only when they depend on the machine: the
+    bind addresses 0.0.0.0 and 127.0.0.1 stay, since they are what a run line or a message promises."""
+    text = text.replace(str(HOME), "<HOME>").replace(str(WORK), "<WORK>").replace(str(REPO), "<REPO>")
     text = text.replace(sys.executable, "<PYTHON>")
+    text = re.sub(rf"\b{project_hash()}\b", "<HASH>", text)  # the project hash: data dir, labels
+    text = re.sub(r'(hash[": ]+|openjail/)[0-9a-f]{8}\b', r"\1<HASH>", text)  # other projects' hashes (plain dirs)
+    text = re.sub(r"openjail\.fp=[0-9a-f]{10}\b", "openjail.fp=<FP>", text)  # covers the sandbox path too
     text = re.sub(r"(?m)^ +[~^ ]*[~^][~^ ]*\n", "", text)  # traceback caret lines (their layout differs by version)
+    text = re.sub(r"(, line )\d+(, in )", r"\1<N>\2", text)  # traceback frames: no script line numbers
     text = re.sub(r"/[^\s\"']*/python3\.\d+/", "<PYLIB>/", text)
     text = re.sub(r"\bpython \d+\.\d+\.\d+", "python <pyver>", text)
     text = re.sub(r"(openjail-[a-z0-9-]+?-(?:(?:claude|pi)-)?)[0-9a-f]{4}\b", r"\1<hex>", text)  # container names
@@ -156,10 +183,10 @@ def normalise(text):
     text = re.sub(r"--user \d+:\d+", "--user <uid>:<gid>", text)
     text = re.sub(r"\b(passwd|group)-\d+-\d+\b", r"\1-<uid>-<gid>", text)
     text = re.sub(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?", "<TS>", text)
-    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", text)
+    text = re.sub(r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", text)
     text = re.sub(r"argcomplete: (installed|NOT installed)", "argcomplete: <ARGCOMPLETE>", text)
     text = re.sub(r"(\d+ GiB of RAM|--cache-ram \d+ MiB)", "<RAM>", text)
-    text = re.sub(r"(memory(?:_swap)? )\d+[gm]\b", r"\1<MEM>", text)
+    text = re.sub(r"(?m)^limits .*\(defaults from this host\)$", "limits <HOST DEFAULTS>", text)  # RAM and CPUs of the host
     text = re.sub(rf"\b{USER_NAME}\b", "<USER>", text)  # only the sandbox login name (see base_env)
     return text
 
