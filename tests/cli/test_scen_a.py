@@ -255,11 +255,9 @@ class TestC35MixedTools(Scen):
                 r = self.oj(*cmd)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("name needed; running for this project (opencode): none "
-                              "(also running: claude, pi; --claude for it)", r.stderr)
+                              "(also running: claude, pi; --claude or --pi for it)", r.stderr)
 
-    @unittest.expectedFailure
     def test_hint_offers_every_other_tools_flag(self):
-        # known bug: pick() builds the hint from other[0] only, so with two other tools running --pi is never offered
         self.oj("--claude", "serve")
         self.oj("--pi", "serve")
         r = self.oj("exec", "ls")

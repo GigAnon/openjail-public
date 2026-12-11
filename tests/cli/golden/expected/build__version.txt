@@ -1,4 +1,5 @@
 rc=0
 opencode 2.2.6
+dry run: would download https://opencode.ai/files/bin/2.2.6/opencode-linux-x64.tar.gz and take the 'opencode' file from it; nothing downloaded
 docker build -t openjail/opencode:2.2.6 -t openjail/opencode:latest --label org.opencontainers.image.version=2.2.6 --label openjail.tmux=1 <TMP>
 docker run --rm --pull never openjail/opencode:2.2.6 opencode --version

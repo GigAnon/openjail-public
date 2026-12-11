@@ -402,6 +402,17 @@ def pi_context(d, extra=()):
     if (HERE / "pi" / "patches").is_dir():  # openjail's changes to installed packages, applied in the stage
         shutil.copytree(HERE / "pi" / "patches", d / "patches")
     (d / "extra-packages").write_text("".join(f"{n}@{v}\n" for n, v in extra))
+    if DRY:  # the downloads it would make (nothing is fetched); the labels do not need them
+        print(f"dry run: would download Node.js {NODE_PIN} from {NODE_URL.format(v=NODE_PIN)} (SHA-256 checked)")
+        for what, repo, commit, env in [("openchamber-pi-connector", PI_CONNECTOR_REPO, PI_CONNECTOR_COMMIT,
+                                          "OPENJAIL_PI_CONNECTOR_TARBALL"),
+                                         *([("pi-subagents-hub", PI_HUB_REPO, PI_HUB_COMMIT, "OPENJAIL_PI_HUB_TARBALL")]
+                                           if pi_hub_from_source() else []),
+                                         ("awesome-pi-themes", PI_THEMES_REPO, PI_THEMES_COMMIT, "OPENJAIL_PI_THEMES_TARBALL")]:
+            print(f"dry run: would take {what} {commit[:12]} from "
+                  + (os.environ[env] if os.environ.get(env) else PI_CONNECTOR_URL.format(repo=repo, commit=commit))
+                  + " (checked by its file hash); nothing downloaded")
+        return pi_labels(extra)
     print(f"Node.js {NODE_PIN}")
     data = fetch(NODE_URL.format(v=NODE_PIN))
     got = hashlib.sha256(data).hexdigest()
@@ -419,11 +430,18 @@ def pi_context(d, extra=()):
     v, pkgs = pi_baked()
     pkgs = sorted({*pkgs, *(n for n, _ in extra)})
     print(f"Pi {v}; packages: {', '.join(pkgs)}" + (f" (added: {', '.join(f'{n}@{x}' for n, x in extra)})" if extra else ""))
+    return pi_labels(extra)
+
+
+def pi_labels(extra):
+    """The image labels of the pi stage (no download)."""
+    v, pkgs = pi_baked()
+    pkgs = sorted({*pkgs, *(n for n, _ in extra)})
     return ["openjail.pi=1", f"openjail.pi.version={v}", f"openjail.node.version={NODE_PIN}",
             "openjail.pi.packages=" + " ".join(pkgs), "openjail.pi.extra=" + " ".join(f"{n}@{x}" for n, x in extra),
             f"openjail.pi.connector={PI_CONNECTOR_REPO}@{PI_CONNECTOR_COMMIT}",
             f"openjail.pi.themes={PI_THEMES_REPO}@{PI_THEMES_COMMIT}"] + (
-            [f"openjail.pi.hub={PI_HUB_REPO}@{PI_HUB_COMMIT}"] if hub else [])
+            [f"openjail.pi.hub={PI_HUB_REPO}@{PI_HUB_COMMIT}"] if pi_hub_from_source() else [])
 
 
 def cmd_build(a):
@@ -434,14 +452,19 @@ def cmd_build(a):
                  "(`openjail build --pi` for opencode and Pi)")
     v = None
     if with_opencode:
-        v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
+        if a.version == "latest" and DRY:
+            v = "<latest>"  # the newest version is looked up by a real build
+        else:
+            v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
         print(f"opencode {v}" + (" (openjail's pinned version; --version latest for the newest)" if not a.version else ""))
     else:
         print("opencode: not included (Pi only; `openjail build --pi` for both)")
     with tempfile.TemporaryDirectory() as ctx:
         ctx = Path(ctx)
         (ctx / "bin").mkdir()  # the Dockerfile copies bin/ into /usr/local/bin: opencode, or nothing
-        if with_opencode:
+        if with_opencode and DRY:
+            print(f"dry run: would download {BIN_URL.format(v=v)} and take the 'opencode' file from it; nothing downloaded")
+        elif with_opencode:
             tgz = ctx / "opencode.tgz"
             tgz.write_bytes(fetch(BIN_URL.format(v=v)))
             with tarfile.open(tgz) as t:
@@ -541,6 +564,26 @@ def template():
                            mem=lim["memory"] or "8g", cpus=lim["cpus"])
 
 
+# Keys of openjail.toml that the code reads (the PRJ.cfg.get(...) calls): keep in step with them. [limits] is checked by
+# limit_args (an unknown key there is an error), [env] takes any variable name.
+TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_config_dir", "pi_tmux_prefix",
+             "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_autostart", "ports",
+             "env", "limits", "mounts"}
+MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
+
+
+def check_toml_keys(cfg, where):
+    """One warning line per key openjail does not read (a typo would otherwise be silently ignored)."""
+    for k in cfg:
+        if k not in TOML_KEYS:
+            print(f"warning: unknown key '{k}' in {where}", file=sys.stderr)
+    mounts = cfg.get("mounts")
+    for m in mounts if isinstance(mounts, list) else []:
+        for k in m if isinstance(m, dict) else []:
+            if k not in MOUNT_KEYS:
+                print(f"warning: unknown key 'mounts.{k}' in {where}", file=sys.stderr)
+
+
 class Project:
     """A jail dir (<root>/config/openjail.toml + <root>/workspace/), found by walking up; else the plain
     directory itself is the workspace and there is no project config."""
@@ -554,6 +597,7 @@ class Project:
         else:
             self.root = self.jail
             self.cfg = tomllib.loads((self.jail / "config" / "openjail.toml").read_text())
+            check_toml_keys(self.cfg, self.jail / "config" / "openjail.toml")
             self.workspace = (self.jail / "workspace").resolve()
             if not self.workspace.is_dir():
                 sys.exit(f"{self.jail}/workspace is not a directory (openjail init creates it)")
@@ -1001,9 +1045,6 @@ def data_dir():
     return Path(d).expanduser().resolve()
 
 
-STATE_NAMES = {"home": "home", "claude-home": "claude-home", "tmp": "tmp"}  # dir name per old volume kind
-
-
 def state_dirs():
     """This project's home (one per tool) and /tmp (shared), created as the calling user."""
     base = data_dir() / PRJ.hash
@@ -1296,7 +1337,7 @@ def pick(name, follow=False):
     running = project_containers()
     if len(running) != 1:
         other = [t for t in running_tools() if t != TOOL]
-        hint = f" (also running: {', '.join(other)}; --{other[0]} for it)" if other and not TOOL_FLAG else ""
+        hint = f" (also running: {', '.join(other)}; {' or '.join(f'--{t}' for t in other)} for it)" if other and not TOOL_FLAG else ""
         sys.exit(f"name needed; running for this project ({TOOL}): " + (", ".join(running) or "none") + hint)
     return running[0]
 
@@ -2444,15 +2485,19 @@ def cmd_doctor(a):
     d = Report()
     print(f"openjail doctor: python {sys.version.split()[0]}, data dir {data_dir()}\n")
     ok = doctor_docker(d)
-    doctor_exec(d, "data dir", data_dir(), "openjail keeps each project's home and /tmp here: it must allow running "
-                "programs (set OPENJAIL_DATA_DIR to an exec-capable place)")
-    if PRJ.workspace.is_dir():
-        doctor_exec(d, "workspace", PRJ.workspace, "agents run scripts from the workspace")
-    free = shutil.disk_usage(data_dir()).free
+    if DRY:  # the exec probes write and run a file, the container probes start and exec into one: none is run
+        print("dry run: skipping the exec probes (data dir, workspace), the container probes and the model providers")
+    else:
+        doctor_exec(d, "data dir", data_dir(), "openjail keeps each project's home and /tmp here: it must allow running "
+                    "programs (set OPENJAIL_DATA_DIR to an exec-capable place)")
+        if PRJ.workspace.is_dir():
+            doctor_exec(d, "workspace", PRJ.workspace, "agents run scripts from the workspace")
+    room = next(x for x in (data_dir(), *data_dir().parents) if x.exists())  # a dry run has not created the data dir
+    free = shutil.disk_usage(room).free
     if free < 2 << 30:
         d.say("WARN", "disk", f"{free >> 20} MiB free under {data_dir()}")
     doctor_project(d, a, ok)
-    if ok and doctor_image(d, a):
+    if ok and doctor_image(d, a) and not DRY:
         doctor_container(d, a)
     if ok:
         doctor_llm(d)
@@ -2495,13 +2540,6 @@ class Audit:
     def text(self, line=""):
         if not self.json:
             print(line)
-
-
-def human(n):
-    for u in "bkmgt":
-        if n < 1024 or u == "t":
-            return f"{n:g}{u}" if u != "b" else f"{n}b"
-        n /= 1024
 
 
 def sensitive_source(src):
@@ -2809,21 +2847,6 @@ def cmd_audit(a):
 
 
 # ------------------------------------------------------------------------------------------------------ info
-
-
-def dir_size(p):
-    """Bytes under p (files only, symlinks not followed); None if unreadable."""
-    total = 0
-    try:
-        for root, dirs, files in os.walk(p):
-            for f in files:
-                try:
-                    total += os.lstat(os.path.join(root, f)).st_size
-                except OSError:
-                    pass
-    except OSError:
-        return None
-    return total
 
 
 def image_facts(img, eng=None):
@@ -3174,13 +3197,33 @@ def image_summary(tags):
     return f"- {', '.join(f'`{t}`' for t in tags)} ({kind}): opencode {ver}; baked plugins: {plugins}{claude}{pi}"
 
 
+def engine_run(*args):
+    """A read-only engine call (run under --dry-run too). None when no engine is installed and this is a dry run."""
+    try:
+        return subprocess.run([engine(), *args], capture_output=True, text=True)
+    except OSError:
+        if DRY:
+            return None
+        sys.exit(f"{engine()} not found on PATH: export needs the engine (install Docker or Podman)")
+
+
+def engine_ok(r, what):
+    """The stdout of an engine_run result; a failed call is a message (exit 1), an absent engine in a dry run is ''."""
+    if r is None:
+        return ""
+    if r.returncode:
+        err = (r.stderr.strip().splitlines() or ["no output"])[-1]
+        sys.exit(f"export: {what} failed: {err}")
+    return r.stdout
+
+
 def cmd_export(a):
-    """One tar for an offline host: this script, a short README and the docker image archive."""
+    """One tar for an offline host: this script, a short README and the docker image archive. --dry-run reads the
+    engine (which images exist) and prints what would be written; it writes nothing."""
     global PRJ
-    out = subprocess.run([engine(), "image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
-                         capture_output=True, text=True, check=True).stdout.split("\n")
-    want = subprocess.run([engine(), "image", "inspect", "-f", "{{.Id}}", a.image],
-                          capture_output=True, text=True, check=True).stdout.strip()
+    out = engine_ok(engine_run("image", "ls", IMAGE, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"),
+                    f"listing {IMAGE} images").split("\n")
+    want = engine_ok(engine_run("image", "inspect", "-f", "{{.Id}}", a.image), f"inspecting {a.image}").strip()
     ids = {l.split()[0]: l.split()[1] for l in out if l.strip()}
     base = [t for t, i in ids.items() if want.split(":")[-1].startswith(i)] or [a.image]
     if a.with_project:
@@ -3189,15 +3232,20 @@ def cmd_export(a):
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
     for img in a.llm or []:
-        r = subprocess.run([engine(), "image", "inspect", "-f", '{{index .Config.Labels "openjail.llm"}}', img],
-                           capture_output=True, text=True)
-        if r.returncode or r.stdout.strip() != "1":
+        r = engine_run("image", "inspect", "-f", '{{index .Config.Labels "openjail.llm"}}', img)
+        if r is not None and (r.returncode or r.stdout.strip() != "1"):
             sys.exit(f"--llm {img}: not an openjail LLM image (`openjail llm build`; `docker image ls openjail/llm`)")
         base.append(img)
     by_id = {}
     for t in base:  # tags of the same image share one line
-        i = subprocess.run([engine(), "image", "inspect", "-f", "{{.Id}}", t], capture_output=True, text=True).stdout
+        r = engine_run("image", "inspect", "-f", "{{.Id}}", t)
+        i = r.stdout if r is not None else ""
         by_id.setdefault(i.strip() or t, []).append(t)
+    if DRY:
+        print(f"dry run: would save {', '.join(base)} to {Path(a.output).resolve()} "
+              f"(with README.md, the openjail script{', an LLM folder' if a.llm else ''}"
+              f"{', this project' if a.with_project else ''}); nothing written")
+        return
     contents = "\n## Image contents\n\n" + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n"
     print("exporting:\n" + contents.split("\n\n", 1)[1], file=sys.stderr)
     out_path = Path(a.output).resolve()
@@ -4848,6 +4896,24 @@ def cmd_completion(a):
     print("  or for every argcomplete-enabled program: activate-global-python-argcomplete --user")
 
 
+PASS_THROUGH = ("opencode", "claude", "pi", "exec")  # the words that hand the rest of the line to a harness or exec
+
+
+def split_command(p, argv):
+    """(argv up to the command word, the words after it). A pass-through word ends the parsed part only in command
+    position: after the global options and the values they take. The value-taking options are read from the parser
+    (nargs != 0), so `-C pi serve` and `-e pi serve` keep their command."""
+    takes = {o for act in p._actions if act.option_strings and act.nargs != 0 for o in act.option_strings}
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        w = argv[i]
+        value = w in takes or (w.startswith("--") and "=" not in w and any(o.startswith(w) for o in takes))
+        i += 2 if value else 1
+    if i < len(argv) and argv[i] in PASS_THROUGH:
+        return argv[: i + 1], argv[i + 1:]
+    return argv, []
+
+
 def main():
     global DRY, PRJ
     p = build_parser()
@@ -4857,11 +4923,7 @@ def main():
             argcomplete.autocomplete(p, always_complete_options=False)  # options only after "-"
         except Exception:  # not installed, or too old for this Python: no completion, and no traceback in the shell
             sys.exit(1)
-    argv, rest = sys.argv[1:], []
-    words = [i for i, w in enumerate(argv) if w in ("opencode", "claude", "pi", "exec")]
-    if words:  # everything after it belongs to opencode (or the command), --help included
-        i = words[0]
-        argv, rest = argv[: i + 1], argv[i + 1:]
+    argv, rest = split_command(p, sys.argv[1:])
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run

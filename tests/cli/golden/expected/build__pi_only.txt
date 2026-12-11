@@ -1,9 +1,8 @@
 rc=0
 opencode: not included (Pi only; `openjail build --pi` for both)
-Node.js 24.22.3
-openchamber-pi-connector d3eb1133d2b0 (GigAnon/openchamber-pi-connector)
-pi-subagents-hub 9eebe44a6430 (GigAnon/pi-subagents-hub)
-Pi themes a268b1aca442 (isashi/awesome-pi-themes), default verdigris-nocturne
-Pi 1.7.0; packages: @gotgenes/pi-permission-system, pi-context-inspector, pi-subagents-hub
+dry run: would download Node.js 24.22.3 from https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.gz (SHA-256 checked)
+dry run: would take openchamber-pi-connector d3eb1133d2b0 from https://codeload.github.com/GigAnon/openchamber-pi-connector/tar.gz/d3eb1133d2b0fc68c8d8fe93e8b6b958bc41d0d4 (checked by its file hash); nothing downloaded
+dry run: would take pi-subagents-hub 9eebe44a6430 from https://codeload.github.com/GigAnon/pi-subagents-hub/tar.gz/9eebe44a643020f67b349a3d17a511d50e868ecc (checked by its file hash); nothing downloaded
+dry run: would take awesome-pi-themes a268b1aca442 from https://codeload.github.com/isashi/awesome-pi-themes/tar.gz/a268b1aca442d348705e7733dc3db9af927079e0 (checked by its file hash); nothing downloaded
 docker build --build-arg PLUGINS= --label openjail.pi=1 --label openjail.pi.version=1.7.0 --label openjail.node.version=24.22.3 --label openjail.pi.packages=@gotgenes/pi-permission-system pi-context-inspector pi-subagents-hub --label openjail.pi.extra= --label openjail.pi.connector=GigAnon/openchamber-pi-connector@d3eb1133d2b0fc68c8d8fe93e8b6b958bc41d0d4 --label openjail.pi.themes=isashi/awesome-pi-themes@a268b1aca442d348705e7733dc3db9af927079e0 --label openjail.pi.hub=GigAnon/pi-subagents-hub@9eebe44a643020f67b349a3d17a511d50e868ecc --label openjail.opencode=0 -t openjail/opencode:pi-1.7.0 -t openjail/opencode:latest --label org.opencontainers.image.version=pi-1.7.0 --label openjail.tmux=1 <TMP>
 docker run --rm --pull never openjail/opencode:pi-1.7.0 pi --version

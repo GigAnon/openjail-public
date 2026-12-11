@@ -154,7 +154,6 @@ class DashCNamedLikeAHarnessWord(BCase):
     """REVIEW section 1 (argv-split quirk, MED): the argv split cuts at the first harness word, so `-C pi serve`
     (a project directory called pi) loses its command."""
 
-    @unittest.expectedFailure  # known bug: `-C pi serve` is cut at `pi` and fails with "the following arguments are required: cmd"
     def test_project_dir_named_pi_is_accepted_by_dash_c(self):
         base = self.home.parent
         pdir = base / "pi"

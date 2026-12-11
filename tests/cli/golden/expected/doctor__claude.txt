@@ -3,8 +3,7 @@ openjail doctor: python <pyver>, data dir <HOME>/.local/share/openjail
 
 FAIL  docker daemon: daemon not reachable
       -> start the Docker service
-PASS  data dir: <HOME>/.local/share/openjail is writable and executable
-PASS  workspace: <WORK>/jail/workspace is writable and executable
+dry run: skipping the exec probes (data dir, workspace), the container probes and the model providers
 
 project: <WORK>/jail (jail dir)
 WARN  config root: none found (claude_config_dir / ~/.claude)

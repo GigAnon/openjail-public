@@ -239,7 +239,6 @@ class TestC46Doctor(BCase):
         self.assertIn(f"docker rm -f {name}", calls)
 
 
-    @unittest.expectedFailure  # known bug (other): --dry-run is not honoured by doctor: it execs into and removes a container
     def test_dry_run_makes_no_exec_or_removal(self):
         self.oj("--dry-run", "doctor")
         self.assertFalse([c for c in self.calls() if c.startswith(("docker exec ", "docker rm "))])
@@ -439,7 +438,6 @@ class TestC51Export(BCase):
         self.assertFalse(out.exists())
         self.assertEqual(list(out.parent.glob("*.part")), [])
 
-    @unittest.expectedFailure  # known bug (other): export of a missing image raises CalledProcessError, no message
     def test_missing_image_is_a_message_not_a_traceback(self):
         self.edit_state(lambda st: st.update(images={}))
         r = self.oj("export", "-o", str(Path(self._tmp.name) / "bundle.tar"))
@@ -447,14 +445,12 @@ class TestC51Export(BCase):
         self.assertNotIn("Traceback", r.stderr)
 
 
-    @unittest.expectedFailure  # known bug (other): --dry-run is not honoured by export: it writes the bundle
     def test_dry_run_writes_nothing(self):
         out = Path(self._tmp.name) / "bundle.tar"
         r = self.oj("--dry-run", "export", "-o", str(out))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(out.exists())
 
-    @unittest.expectedFailure  # known bug (other): --dry-run export without an engine raises FileNotFoundError
     def test_dry_run_without_an_engine_is_a_message_not_a_traceback(self):
         empty = Path(self._tmp.name) / "nobin"
         empty.mkdir()

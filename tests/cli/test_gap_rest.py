@@ -449,20 +449,18 @@ class PodmanStartSequence(RCase):
 
 class ArgvWords(RCase):
     """REVIEW section 3 MED: the argv split cuts at the first standalone opencode|claude|pi|exec word. A word inside a
-    longer token does not cut (control); a value that is exactly one of those words does (known bugs)."""
+    longer token does not cut (control); a value that is exactly one of those words does (fixed: the command word counts only in command position)."""
 
     def test_control_an_env_value_that_contains_pi_does_not_cut_the_argv(self):
         r = self.oj("-e", "FOO=pi", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(has_pair(self.runs()[0], "-e", "FOO=pi"))
 
-    @unittest.expectedFailure  # known bug: `-e pi serve` (a bare variable named pi) is cut after `pi`: "the following arguments are required: cmd"
     def test_bare_env_name_pi_before_the_command_is_passed(self):
         r = self.oj("-e", "pi", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.runs()), 1)
 
-    @unittest.expectedFailure  # known bug: `--image exec serve` is cut after `exec`: a usage error, not the missing-image message
     def test_image_named_exec_gets_the_missing_image_message(self):
         r = self.oj("--image", "exec", "serve")
         self.assertEqual(r.returncode, 1)
@@ -607,7 +605,6 @@ class InitTemplate(RCase):
 class ExportDryRunWithAnEngineError(RCase):
     """REVIEW section 2 MED (export goldens pin a traceback): `--dry-run export` runs `image ls` for real."""
 
-    @unittest.expectedFailure  # known bug: `image ls` (check=True) raises CalledProcessError, a traceback, in the dry run
     def test_dry_run_export_with_a_failing_engine_is_a_message_not_a_traceback(self):
         self.add_fail("^docker image ls", stderr="cannot list images\n")
         r = self.oj("--dry-run", "export")

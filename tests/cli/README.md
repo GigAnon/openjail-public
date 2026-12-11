@@ -21,4 +21,4 @@ Known bugs are tests of the desired behaviour marked `@unittest.expectedFailure`
 one turns it into an unexpected success, then remove the decorator.
 
 Not covered here (real engine needed): `tests/podman/run.sh`, `tests/pi/run.sh`, `tests/completion.sh`.
-`build` cases in the golden set download the pinned releases (network).
+`build` cases in the golden set need no network: `--dry-run build` prints the URLs it would download and downloads nothing.
