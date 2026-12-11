@@ -607,7 +607,6 @@ class InitTemplate(RCase):
 class ExportDryRunWithAnEngineError(RCase):
     """REVIEW section 2 MED (export goldens pin a traceback): `--dry-run export` runs `image ls` for real."""
 
-    @unittest.expectedFailure  # known bug: `image ls` (check=True) raises CalledProcessError, a traceback, in the dry run
     def test_dry_run_export_with_a_failing_engine_is_a_message_not_a_traceback(self):
         self.add_fail("^docker image ls", stderr="cannot list images\n")
         r = self.oj("--dry-run", "export")
@@ -618,7 +617,6 @@ class ExportDryRunWithAnEngineError(RCase):
 class ImportMissingArchive(RCase):
     """REVIEW section 2 LOW (import of a missing archive): the engine refuses; openjail should say so without a traceback."""
 
-    @unittest.expectedFailure  # known bug: `docker()` runs `load` with check=True, so the engine's refusal is a traceback
     def test_missing_archive_is_a_message_not_a_traceback(self):
         path = Path(self._tmp.name) / "nope.json"
         r = self.oj("import", str(path))
