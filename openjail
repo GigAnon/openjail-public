@@ -9,6 +9,7 @@ import glob
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -154,10 +155,15 @@ def podman():
     return engine() == "podman"
 
 
-def docker(*a, **kw):
+def docker(*a, client_env=None, **kw):
+    """The engine, with client_env (values that travel as `-e NAME`, see env_flag) in the client's environment; a
+    `run` also gets CLIENT_ENV, what run_args and llm_run_args collected."""
     if DRY:
         print(engine(), *a)
         return subprocess.CompletedProcess(a, 0)
+    extra = {**(CLIENT_ENV if a[:1] == ("run",) else {}), **(client_env or {})}
+    if extra:
+        kw["env"] = {**os.environ, **extra}
     return subprocess.run([engine(), *a], **kw)
 
 
@@ -605,6 +611,41 @@ TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_con
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
+STRING_KEYS = ("gpu", "engine", "web_password", "pi_tmux_prefix", "openchamber", "openchamber_bind", "config_dir",
+               "claude_config_dir", "pi_config_dir")
+OWN_MOUNTS = {"/workspace", "/home/openjail", "/tmp", "/etc/passwd", "/etc/group"}  # mounted by openjail itself
+
+
+def check_toml_types(cfg):
+    """Exit with a one-line message for a wrong type in mounts, env or a string-valued key: everything that reads
+    them later (extra_mounts, run_args, info, doctor) can rely on the shape."""
+    for k in STRING_KEYS:
+        if k in cfg and not isinstance(cfg[k], str):
+            sys.exit(f"{k} in openjail.toml: a string, e.g. {k} = \"...\"")
+    mounts = cfg.get("mounts", [])
+    if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+        sys.exit("mounts in openjail.toml: a list of [[mounts]] tables with src, dst and optionally rw")
+    for m in mounts:
+        if not all(isinstance(m.get(k), str) and m[k] for k in ("src", "dst")):
+            sys.exit(f"[[mounts]] in openjail.toml: each entry needs src and dst (non-empty strings), got {m!r}")
+        if not m["dst"].startswith("/"):
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r}: an absolute path inside the container")
+        if re.sub("/+", "/", m["dst"]).rstrip("/") in OWN_MOUNTS:
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r} is mounted by openjail itself: pick another")
+        if "rw" in m and not isinstance(m["rw"], bool):
+            sys.exit(f"[[mounts]] in openjail.toml: rw = {m['rw']!r}: true or false")
+    env = cfg.get("env", {})
+    if not isinstance(env, dict):
+        sys.exit('env in openjail.toml: a table: [env] NAME = "value"')
+    for k, v in env.items():
+        if not k or "=" in k or "\0" in k:
+            sys.exit(f"[env] in openjail.toml: {k!r} is not a variable name")
+        if isinstance(v, bool):
+            sys.exit(f'[env] {k} in openjail.toml: {v!r} is a boolean: quote it, {k} = "{str(v).lower()}"')
+        if not isinstance(v, (str, int, float)) or (isinstance(v, str) and "\0" in v):
+            sys.exit(f"[env] {k} in openjail.toml: a string (or a number), got {v!r}")
+
+
 def check_toml_keys(cfg, where):
     """One warning line per key openjail does not read (a typo would otherwise be silently ignored)."""
     for k in cfg:
@@ -615,6 +656,7 @@ def check_toml_keys(cfg, where):
         for k in m if isinstance(m, dict) else []:
             if k not in MOUNT_KEYS:
                 print(f"warning: unknown key 'mounts.{k}' in {where}", file=sys.stderr)
+    check_toml_types(cfg)
 
 
 class Project:
@@ -935,14 +977,40 @@ def limit_args(cfg=None, where="openjail.toml"):
     return r
 
 
-def env_args(items):
+# Variable names the engine client itself reads from its environment (PATH, HOME, DOCKER_*, CONTAINER*, XDG_*, TMPDIR,
+# LD_*, the proxy variables in either case): never moved into the client's environment, they stay `-e NAME=value`.
+# Not secret-bearing by convention, and read by the engine client.
+CLIENT_READS = re.compile(r"PATH|HOME|TMPDIR|DOCKER_.*|CONTAINER.*|XDG_.*|LD_.*|(?i:(http|https|all|no)_proxy)")
+CLIENT_ENV = {}  # values of the `-e NAME` flags built by env_args, for the engine client's environment (docker, go)
+
+
+def env_flag(e, client_env):
+    """`-e NAME` for NAME=value, the value going into client_env: the engine client reads it from its own
+    environment, so it never shows in the client's argv (/proc/<pid>/cmdline is readable by other local users).
+    Unchanged: a bare NAME (the user's own environment is the source) and the names CLIENT_READS."""
+    k, eq, v = e.partition("=")
+    if not eq or not k or CLIENT_READS.fullmatch(k) or "\0" in e:
+        return ["-e", e]
+    client_env[k] = v
+    return ["-e", k]
+
+
+def env_args(items, client_env=None):
     r = []
+    client_env = CLIENT_ENV if client_env is None else client_env
     for e in items:
         if e.split("=", 1)[0] in RESERVED_ENV:
             print(f"ignoring {e.split('=', 1)[0]}: managed by openjail", file=sys.stderr)
         else:
-            r += ["-e", e]
+            r += env_flag(e, client_env)
     return r
+
+
+def exec_env(pairs, secret):
+    """(`-e` flags, client_env for docker()) for (name, value) pairs of an exec: the names in secret as `-e NAME`
+    (see env_flag), the others as `-e NAME=value`."""
+    env = {}
+    return [x for k, v in pairs for x in (env_flag(f"{k}={v}", env) if k in secret else ["-e", f"{k}={v}"])], env
 
 
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1352,7 +1420,7 @@ def run_args(a, role, detach=False):
 def go(args):
     if DRY:
         return print(engine(), *args)
-    os.execvp(engine(), [engine(), *args])
+    os.execvpe(engine(), [engine(), *args], {**os.environ, **CLIENT_ENV})
 
 
 def exec_opencode(name, rest):
@@ -1616,6 +1684,13 @@ def web_accepts(ip, port, pw):
         return False
 
 
+def set_service_password(name, pw, **kw):
+    """`opencode service set password`: opencode takes the password as an argument, so it is read from the
+    container-side environment by a shell: it is never in the host-side engine client's argv."""
+    flags, env = exec_env([("P", pw)], {"P"})
+    return docker("exec", *flags, name, "sh", "-c", 'exec opencode service set password "$P"', client_env=env, **kw)
+
+
 def cmd_web(a):
     """Web UI on the container's bridge IP: a fixed login if web_password is set, else a one-time link."""
     name = pick(a.name)
@@ -1624,9 +1699,11 @@ def cmd_web(a):
         print("warning: rootless engine: the container's IP is inside its own network namespace and is "
               "probably not reachable from the host (untested)", file=sys.stderr)
     if DRY:
-        for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0"),
-                  *((("service", "set", "password", pw),) if pw else ()), ("pair",)):
+        for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0")):
             docker("exec", name, "opencode", *c)
+        if pw:
+            set_service_password(name, pw)
+        docker("exec", name, "opencode", "pair")
         return docker("inspect", "-f", IPFMT, name)
 
     def oc(*args):
@@ -1642,7 +1719,10 @@ def cmd_web(a):
         print(f"setting service {' and '.join(k for k, _ in todo)} and restarting it (a running agent is interrupted)",
               file=sys.stderr)
         for k, v in todo:
-            docker("exec", name, "opencode", "service", "set", k, v, check=True, stdout=subprocess.DEVNULL)
+            if k == "password":
+                set_service_password(name, v, check=True, stdout=subprocess.DEVNULL)
+            else:
+                docker("exec", name, "opencode", "service", "set", k, v, check=True, stdout=subprocess.DEVNULL)
         docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
     if pw:
         for _ in range(10):  # right after a restart the service may not answer yet
@@ -1696,6 +1776,11 @@ def chamber_cfg(check=True):
                      "both log in with it")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             sys.exit(f"openchamber_port = {port!r}: a port number")
+        bind = PRJ.cfg.get("openchamber_bind", "127.0.0.1")
+        try:
+            ipaddress.ip_address(bind if isinstance(bind, str) else None)
+        except ValueError:
+            sys.exit(f"openchamber_bind = {bind!r}: an IPv4 or IPv6 address, e.g. \"127.0.0.1\" or \"::1\"")
     return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "password": pw}
 
 
@@ -1793,7 +1878,8 @@ def chamber_run_args():
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
               file=sys.stderr)
-    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{oc['bind']}:{oc['port']}:{OC_PORT}"]
+    bind = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
+    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{bind}:{oc['port']}:{OC_PORT}"]
 
 
 CHAMBER_SEED = r"""
@@ -1815,8 +1901,9 @@ os.replace(p + ".tmp", p)
 """
 
 
-def chamber_sh(name, script, env=(), **kw):
-    return docker("exec", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c", script, **kw)
+def chamber_sh(name, script, env=(), secret=(), **kw):
+    flags, cenv = exec_env(env, secret)
+    return docker("exec", *flags, name, "sh", "-c", script, client_env=cenv, **kw)
 
 
 def chamber_running(name):
@@ -1901,13 +1988,13 @@ def connector_start(name):
 def opencode_password(name, pw, port):
     """The opencode service must accept web_password (OpenChamber logs in with it)."""
     login = f'curl -s -o /dev/null -w "%{{http_code}}" -u "opencode:$P" http://127.0.0.1:{port}/api/info'
-    if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() != "200":
+    if chamber_sh(name, login, [("P", pw)], ["P"], capture_output=True, text=True).stdout.strip() != "200":
         print("setting the opencode service's password to web_password and restarting it (a running agent is "
               "interrupted)", file=sys.stderr)
-        docker("exec", name, "opencode", "service", "set", "password", pw, check=True, stdout=subprocess.DEVNULL)
+        set_service_password(name, pw, check=True, stdout=subprocess.DEVNULL)
         docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
         for _ in range(20):
-            if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() == "200":
+            if chamber_sh(name, login, [("P", pw)], ["P"], capture_output=True, text=True).stdout.strip() == "200":
                 break
             time.sleep(0.5)
         else:
@@ -1927,9 +2014,10 @@ def chamber_launch(name, oc, pw, port):
         env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc).rstrip("/")))  # what a phone reaches, not the container IP
     if TOOL == "pi":  # OpenChamber wants an opencode binary even when it only connects (Pi-only images have none):
         env += [("OPENCODE_BINARY", OC_PI_STUB), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]  # the connector's version
-    docker("exec", "-d", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c",
+    flags, cenv = exec_env(env, {"OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD"})
+    docker("exec", "-d", *flags, name, "sh", "-c",
            f"mkdir -p {HOME}/.local/state; exec {OC_DIR}/openchamber {OC_CLI} serve --foreground "
-           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", check=True, stdout=subprocess.DEVNULL)
+           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", client_env=cenv, check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
         if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{OC_PORT}/health", capture_output=True).returncode == 0:
             print(f"OpenChamber: {chamber_url(oc)}  password: {oc['password']}")
