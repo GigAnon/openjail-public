@@ -1,6 +1,6 @@
 rc=0
 usage: openjail [-h] [-C DIR] [--config-dir CONFIG_DIR] [--gpu GPU] [-e K[=V]]
-                [--image IMAGE] [--claude] [--pi] [--dry-run]
+                [--image IMAGE] [--claude] [--pi] [--dry-run] [--version]
                 {build,init,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
 
 openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a
@@ -65,3 +65,5 @@ options:
   --pi                  run Pi instead of opencode (image built with `openjail
                         build --pi`)
   --dry-run             print docker commands instead of running them
+  --version             print the openjail version (the commit of the checkout
+                        or of the exported bundle) and exit

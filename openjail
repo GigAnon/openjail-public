@@ -30,6 +30,8 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# `openjail export` sets BUILD in the bundled copy (the line below, nothing else): where the script came from.
+BUILD = ""
 IMAGE = "openjail/opencode"
 PLUGIN_DIRS = ("plugin", "plugins")
 HOME = "/home/openjail"  # every agent's home; images have /home/opencode -> here for old paths
@@ -3134,6 +3136,36 @@ def cmd_gc(a):
         print(("removed " if r.returncode == 0 else "in use, kept ") + t)
 
 
+UNKNOWN_BUILD = "unknown (not a git checkout, not an exported bundle)"
+
+
+def build_identity():
+    """`git describe --tags --always --dirty` and the commit date of the checkout this script is in, or "". Only when
+    the script's own directory is the top of a git checkout that tracks the script: a copy dropped into some other
+    repository does not report that repository. Never raises; each git call has a timeout."""
+    me = Path(__file__).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(me.parent), *args], capture_output=True, text=True, env=env,
+                               timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    top = git("rev-parse", "--show-toplevel")
+    if not top or Path(top).resolve() != me.parent or git("ls-files", "--error-unmatch", "--", me.name) is None:
+        return ""
+    described = git("describe", "--tags", "--always", "--dirty")
+    date = git("log", "-1", "--format=%cd", "--date=short")
+    return f"{described} ({date})" if described and date else described or ""
+
+
+def version_line():
+    return f"openjail {BUILD or build_identity() or UNKNOWN_BUILD}"
+
+
 OFFLINE_README = """# openjail offline bundle
 
 Runs opencode v2 in a hardened per-project Docker container. This bundle holds everything needed on a machine
@@ -3277,7 +3309,12 @@ def cmd_export(a):
               f"(with README.md, the openjail script{', an LLM folder' if a.llm else ''}"
               f"{', this project' if a.with_project else ''}); nothing written")
         return
-    contents = "\n## Image contents\n\n" + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n"
+    script = Path(__file__).resolve().read_bytes()
+    identity = BUILD or build_identity()
+    if identity and not BUILD:  # the bundled copy differs from this file in that one line only
+        script = re.sub(rb'(?m)^BUILD = ""$', f"BUILD = {json.dumps(identity)}".encode(), script, count=1)
+    contents = (f"\n## Image contents\n\nopenjail script: {identity or UNKNOWN_BUILD}\n\n"
+                + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n")
     print("exporting:\n" + contents.split("\n\n", 1)[1], file=sys.stderr)
     out_path = Path(a.output).resolve()
     tmp = out_path.with_name(out_path.name + ".images.part")
@@ -3326,7 +3363,9 @@ def cmd_export(a):
                 ti.uname = ti.gname = ""
                 ti.mode = mode or (0o755 if ti.isdir() else 0o644)
                 return ti
-            tar.add(Path(__file__).resolve(), arcname=f"{root}/openjail", filter=lambda t: plain(t, 0o755))
+            ti = tarfile.TarInfo(f"{root}/openjail")
+            ti.size, ti.mtime = len(script), int(Path(__file__).resolve().stat().st_mtime)
+            tar.addfile(plain(ti, 0o755), io.BytesIO(script))
             tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=plain)
             if a.llm:  # what `openjail llm` reads next to the script: the config template, docs, the build files
                 tar.add(HERE / "llm", arcname=f"{root}/llm",
@@ -4809,6 +4848,17 @@ def add_llm_parser(s):
     ld.add_argument("--instance", help="where to load it (needed when several instances serve the model)")
 
 
+class VersionAction(argparse.Action):
+    """--version: looked up when it is used, not on every run (it may call git)."""
+    def __init__(self, option_strings, dest, **kw):
+        super().__init__(option_strings, argparse.SUPPRESS, nargs=0, default=argparse.SUPPRESS,
+                         help="print the openjail version (the commit of the checkout or of the exported bundle) and exit")
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(version_line())
+        parser.exit()
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="openjail", description=__doc__)
     p.add_argument("-C", "--project", metavar="DIR", help="project directory (default: current directory)")
@@ -4820,6 +4870,7 @@ def build_parser():
                    help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
     p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
+    p.add_argument("--version", action=VersionAction)
     s = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, f, help, project=True, **kw):
