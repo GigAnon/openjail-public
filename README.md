@@ -119,7 +119,7 @@ to rebuild the image, which needs the network.
 #   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
 #   --pi-package NAME@X.Y.Z (repeatable, implies --pi) bakes one more Pi package
 #   openjail --pi build: Pi only, no opencode (openjail/opencode:pi-<Pi version>; opencode commands refuse it)
-#   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
+#   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.2, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
 openjail [opts] opencode [opencode args]
