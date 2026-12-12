@@ -162,8 +162,10 @@ class TestC57EnvAndSizeHelpers(UnitCase):
         self.assertIn("GIT_AUTHR_NAME is not read by git: GIT_AUTHOR_NAME?", probs[0])
 
     def test_env_args_drops_reserved_names_with_a_note(self):
-        out, err = stderr_of(mod.env_args, ["FOO=1", "HOME=/x", "USER=me", "BAR"])
-        self.assertEqual(out, ["-e", "FOO=1", "-e", "BAR"])
+        client_env = {}
+        out, err = stderr_of(mod.env_args, ["FOO=1", "HOME=/x", "USER=me", "BAR"], client_env)
+        self.assertEqual(out, ["-e", "FOO", "-e", "BAR"])
+        self.assertEqual(client_env, {"FOO": "1"})
         self.assertIn("ignoring HOME: managed by openjail", err)
         self.assertIn("ignoring USER: managed by openjail", err)
 

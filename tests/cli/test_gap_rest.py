@@ -454,7 +454,7 @@ class ArgvWords(RCase):
     def test_control_an_env_value_that_contains_pi_does_not_cut_the_argv(self):
         r = self.oj("-e", "FOO=pi", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(has_pair(self.runs()[0], "-e", "FOO=pi"))
+        self.assertTrue(has_pair(self.runs()[0], "-e", "FOO"))  # the value travels in the client's environment
 
     def test_bare_env_name_pi_before_the_command_is_passed(self):
         r = self.oj("-e", "pi", "serve")

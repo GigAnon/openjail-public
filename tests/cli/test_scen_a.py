@@ -662,8 +662,9 @@ class TestC43Web(Scen):
         out, err, exc = self.web_in_process(accept_seq=[False, True])
         self.assertIsNone(exc, err)
         self.assertIn("setting service password and restarting it", err)
-        self.assert_in_order(self.calls(), f"docker exec {self.name} opencode service set password s3cret",
+        self.assert_in_order(self.calls(), f"docker exec -e P {self.name} sh -c 'exec opencode service set password \"$P\"'",
                              f"docker exec {self.name} opencode service restart")
+        self.assertNotIn("s3cret", "\n".join(self.calls()))  # in the container's environment only
         self.assertIn("login: opencode / s3cret", out)
 
     def test_password_never_accepted_exits_after_ten_checks(self):
