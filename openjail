@@ -9,6 +9,7 @@ import glob
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -1724,6 +1725,11 @@ def chamber_cfg(check=True):
                      "both log in with it")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             sys.exit(f"openchamber_port = {port!r}: a port number")
+        bind = PRJ.cfg.get("openchamber_bind", "127.0.0.1")
+        try:
+            ipaddress.ip_address(bind if isinstance(bind, str) else None)
+        except ValueError:
+            sys.exit(f"openchamber_bind = {bind!r}: an IPv4 or IPv6 address, e.g. \"127.0.0.1\" or \"::1\"")
     return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "password": pw}
 
 
@@ -1821,7 +1827,8 @@ def chamber_run_args():
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
               file=sys.stderr)
-    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{oc['bind']}:{oc['port']}:{OC_PORT}"]
+    bind = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
+    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{bind}:{oc['port']}:{OC_PORT}"]
 
 
 CHAMBER_SEED = r"""

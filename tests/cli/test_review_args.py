@@ -197,5 +197,42 @@ class TestMalformedToml(ArgsCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class TestChamberBind(ArgsCase):
+    def toml(self, bind):
+        self.chamber_setup()
+        self.write_toml('openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n'
+                        f"openchamber_port = {self.port}\nopenchamber_bind = {bind}\n[env]\n")
+
+    def test_ipv6_loopback_is_bracketed(self):
+        self.toml('"::1"')
+        r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-p [::1]:{self.port}:3000 ", r.stdout)
+
+    def test_ipv4_unchanged(self):
+        self.toml('"0.0.0.0"')
+        r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-p 0.0.0.0:{self.port}:3000 ", r.stdout)
+
+    def test_ipv6_wildcard_accepted(self):
+        self.toml('"::"')
+        r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-p [::]:{self.port}:3000 ", r.stdout)
+
+    def test_bad_binds_are_refused(self):
+        for bind in ('"localhost"', '"1.2.3"', '""', "5", "true"):
+            self.toml(bind)
+            r = self.oj("--dry-run", "serve")
+            self.assertEqual(r.returncode, 1, (bind, r.stdout, r.stderr))
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_url_brackets_the_ipv6_address(self):
+        self.toml('"::1"')
+        r = self.oj("--dry-run", "chamber")
+        self.assertIn(f"http://[::1]:{self.port}/", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
