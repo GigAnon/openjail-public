@@ -602,6 +602,14 @@ class Project:
     def __init__(self, start):
         start = start.resolve()
         self.jail = next((d for d in (start, *start.parents) if (d / "config" / "openjail.toml").is_file()), None)
+        # A jail's workspace/ is writable from inside the jail: a jail dir found in one (planted by an agent or a
+        # cloned repository) must not become the trusted project config.
+        for outer in self.jail.parents if self.jail else ():
+            ws = (outer / "workspace").resolve()
+            if (outer / "config" / "openjail.toml").is_file() and (self.jail == ws or ws in self.jail.parents):
+                sys.exit(f"{self.jail} is a jail dir inside the workspace of the jail {outer}: an agent can write "
+                         f"there, so its config/ is not trusted. Run openjail from {outer} (or its workspace), or "
+                         f"move {self.jail} out of {ws} if you made it yourself")
         self.cfg, self.workdir = {}, "/workspace"
         if not self.jail:
             self.root = self.workspace = start
@@ -616,9 +624,13 @@ class Project:
             self.workspace = (self.jail / "workspace").resolve()
             if not self.workspace.is_dir():
                 sys.exit(f"{self.jail}/workspace is not a directory (openjail init creates it)")
-            if (self.jail / ".git").exists():
+            git = next((d for d in (self.jail, *self.jail.parents) if (d / ".git").exists()), None)
+            if git == self.jail:
                 print(f"warning: {self.jail} is a git repository; was this jail dir cloned? config/ is trusted",
                       file=sys.stderr)
+            elif git:
+                print(f"warning: {self.jail} is inside the git repository {git}; was this jail dir cloned? "
+                      "config/ is trusted", file=sys.stderr)
             if start == self.workspace or self.workspace in start.parents:
                 self.workdir = "/workspace" + ("/" + start.relative_to(self.workspace).as_posix()
                                                  if start != self.workspace else "")
