@@ -3412,24 +3412,54 @@ def human(n):
 
 def cmd_uninstall(a):
     """List everything openjail put on this host (containers, images, volumes, its directories in your home), with
-    sizes; remove it after confirmation. Says what it leaves and how to remove that."""
-    def lines(*cmd):
-        return subprocess.run([engine(), *cmd], capture_output=True, text=True).stdout.splitlines()
+    sizes; remove it after confirmation. Says what it leaves and how to remove that. Both engines when both are
+    installed separately (Docker and rootless Podman keep separate stores); the other one is best effort."""
+    class Unreachable(Exception):
+        pass
 
-    containers = [l.split("\t") for l in lines("ps", "-a", "--filter", "label=openjail=1", "--format",
-                                                 "{{.Names}}\t{{.Image}}\t{{.Status}}")]
-    images = {}
-    for l in lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):
-        ref, iid, size = l.split("\t")
-        if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", ref):
-            images.setdefault(iid, [size, []])[1].append(ref)
-    for l in lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
-                   "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):  # LLM images under other names
-        ref, iid, size = l.split("\t")
-        if ref not in images.setdefault(iid, [size, []])[1]:
-            images[iid][1].append(ref)
-    volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
-                     | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
+    def inventory(e, own):
+        """What engine e holds: (containers, images, volumes). The project's own engine answers with what it can; for
+        the other one a failing call (daemon down, no permission, too slow) raises Unreachable with the reason."""
+        def lines(*cmd):
+            try:
+                r = subprocess.run([e, *cmd], capture_output=True, text=True, timeout=None if own else 20)
+            except subprocess.TimeoutExpired:
+                raise Unreachable("no answer within 20 s")
+            except OSError as x:
+                raise Unreachable(str(x))
+            if r.returncode and not own:
+                raise Unreachable((r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1])
+            return r.stdout.splitlines()
+
+        def rows(ls, n):  # tab-separated rows; one that does not have n fields is not ours to read
+            return [f for f in (l.split("\t") for l in ls) if len(f) == n]
+
+        containers = rows(lines("ps", "-a", "--filter", "label=openjail=1", "--format",
+                                "{{.Names}}\t{{.Image}}\t{{.Status}}"), 3)
+        images = {}
+        for ref, iid, size in rows(lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):
+            # Podman lists local images as localhost/<name> and loaded ones as docker.io/<name>; remove by the listed ref
+            short = ref.removeprefix("localhost/").removeprefix("docker.io/")
+            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
+                images.setdefault(iid, [size, []])[1].append(ref)
+        for ref, iid, size in rows(lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
+                                         "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):  # LLM images under other names
+            if ref not in images.setdefault(iid, [size, []])[1]:
+                images[iid][1].append(ref)
+        for iid, (_size, refs) in images.items():  # an untagged image (<none>:<none>) is removed by its id
+            refs[:] = [r for r in refs if "<none>" not in r] or [iid]
+        volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
+                         | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
+        return containers, images, volumes
+
+    found = {}  # engine -> (containers, images, volumes)
+    unreachable = {}  # engine -> why it could not be queried
+    for e in filter(None, (engine(), other_engine())):
+        try:
+            found[e] = inventory(e, e == engine())
+        except Unreachable as x:
+            unreachable[e] = str(x)
+    multi = len(found) + len(unreachable) > 1
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
     config = llm_config_path().parent
     dirs = [(data_dir(), "per-project homes and /tmp: opencode sessions and history of every project", a.keep_data),
@@ -3438,13 +3468,16 @@ def cmd_uninstall(a):
     dirs = [(p, what, keep) for p, what, keep in dirs if p.exists()]
 
     print("openjail uninstall: what openjail put on this host\n")
-    print(f"containers ({len(containers)}; all users' on this Docker host):")
-    for name, image, status in containers:
-        print(f"  {name}  ({image}, {status})")
-    print(f"images ({len(images)}):")
-    for iid, (size, refs) in images.items():
-        print(f"  {', '.join(refs)}  {size}")
-    print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
+    for e, (containers, images, volumes) in found.items():
+        if multi:
+            print(f"{e}:")
+        print(f"containers ({len(containers)}" + ("; all users' on this Docker host" if e == "docker" else "") + "):")
+        for name, image, status in containers:
+            print(f"  {name}  ({image}, {status})")
+        print(f"images ({len(images)}):")
+        for iid, (size, refs) in images.items():
+            print(f"  {', '.join(refs)}  {size}")
+        print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
     print("directories (yours):")
     for p, what, keep in dirs:
         print(f"  {p}  {human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""))
@@ -3457,9 +3490,11 @@ def cmd_uninstall(a):
     print("  your projects (workspaces, config/openjail.toml of jail dirs)")
     if llm_models:
         print(f"  the model files: {llm_models}")
+    for e, why in unreachable.items():
+        print(f"  {e}'s containers, images and volumes: it could not be queried ({why}); fix that and run this again")
     print("  Docker's build cache, shared with everything else on this host: `docker builder prune` (all of it)")
     print("  changes made as root for openjail, if any: firewall rules for docker0, the NVIDIA container toolkit / CDI spec")
-    if not (containers or images or volumes or any(not keep for _p, _w, keep in dirs)):
+    if not (any(c or i or v for c, i, v in found.values()) or any(not keep for _p, _w, keep in dirs)):
         return print("\nnothing to remove")
     if DRY:
         return print("\n(dry run: nothing removed)")
@@ -3469,18 +3504,21 @@ def cmd_uninstall(a):
         if input("\nRemove all of the above (except what is marked [kept])? [y/N] ").strip().lower() not in ("y", "yes"):
             return print("nothing removed")
     failed = 0
-    for name, _image, _status in containers:
-        r = subprocess.run([engine(), "rm", "-f", name], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed container " if not r.returncode else "FAILED container ") + name + (f": {r.stderr.strip()}" if r.returncode else ""))
-    for iid, (_size, refs) in images.items():
-        r = subprocess.run([engine(), "rmi", *refs], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed image " if not r.returncode else "FAILED image ") + ", ".join(refs) + (f": {r.stderr.strip()}" if r.returncode else ""))
-    for v in volumes:
-        r = subprocess.run([engine(), "volume", "rm", v], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
+    for e, (containers, images, volumes) in found.items():
+        if multi and (containers or images or volumes):
+            print(f"{e}:")
+        for name, _image, _status in containers:
+            r = subprocess.run([e, "rm", "-f", name], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed container " if not r.returncode else "FAILED container ") + name + (f": {r.stderr.strip()}" if r.returncode else ""))
+        for iid, (_size, refs) in images.items():
+            r = subprocess.run([e, "rmi", *refs], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed image " if not r.returncode else "FAILED image ") + ", ".join(refs) + (f": {r.stderr.strip()}" if r.returncode else ""))
+        for v in volumes:
+            r = subprocess.run([e, "volume", "rm", v], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
     for p, _what, keep in dirs:
         if keep:
             continue
