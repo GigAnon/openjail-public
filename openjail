@@ -1086,14 +1086,31 @@ def state_dirs():
     return home, tmp
 
 
+def home_path(home, rel, leaf=True):
+    """home / rel, for the host to create, write or remove. The home is writable from inside the jail: exit if a
+    component below home (the last one too unless leaf is False) is a symlink, so nothing is followed out of it."""
+    rel = Path(rel)
+    if rel.is_absolute() or ".." in rel.parts:
+        sys.exit(f"{home / rel}: not a path inside this project's home")
+    p = home
+    for i, part in enumerate(rel.parts):
+        p = p / part
+        if (leaf or i < len(rel.parts) - 1) and p.is_symlink():
+            sys.exit(f"{p} is a symlink in this project's home, probably created inside the jail: openjail does not "
+                     "follow links there; remove it and start again")
+    if not (p if leaf else p.parent).resolve().is_relative_to(home.resolve()):
+        sys.exit(f"{p} resolves outside this project's home ({home}): remove what was created inside the jail")
+    return p
+
+
 def prepare_home(a, home):
     """Before a container of this project and tool starts: drop empty stubs left by earlier read-only config mounts,
     then create the mountpoints of the current ones as the user (Docker would create missing ones as root)."""
     if DRY:
         return
     for d in (".local/share", ".local/state", ".cache"):
-        (home / d).mkdir(parents=True, exist_ok=True)
-    cfg = home / {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode")
+        home_path(home, d).mkdir(parents=True, exist_ok=True)
+    cfg = home_path(home, {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode"))
     cfg.mkdir(parents=True, exist_ok=True)
     entries = config_entries(a)
     current = {Path(dst).relative_to(HOME) for _, dst in entries}
@@ -1108,7 +1125,7 @@ def prepare_home(a, home):
             elif e.is_file() and e.stat().st_size == 0:
                 e.unlink()
     for src, dst in entries:
-        t = home / Path(dst).relative_to(HOME)
+        t = home_path(home, Path(dst).relative_to(HOME))
         t.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             t.mkdir(exist_ok=True)
@@ -1211,7 +1228,7 @@ def pi_settings(a, agent):
             sys.exit(f"{subs}: expected a plain file")
         defaults = PI_SUBAGENTS_DEFAULT | (PI_HUB_DEFAULT if "pi-subagents-hub" in baked else {})
         subs.write_text(json.dumps(defaults, indent=2) + "\n")  # rewritten each start
-    perm = agent / "extensions" / "pi-permission-system" / "config.json"
+    perm = home_path(agent, "extensions/pi-permission-system/config.json", leaf=False)  # the leaf: checked below
     mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
     if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json
         perm.parent.mkdir(parents=True, exist_ok=True)
