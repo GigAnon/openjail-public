@@ -136,5 +136,66 @@ class TestSecretsOffTheCommandLine(ArgsCase):
         self.assertIn("ELECTRON_RUN_AS_NODE=1", values(launch["argv"], "-e"))  # not secret: unchanged
 
 
+class TestMalformedToml(ArgsCase):
+    def refused(self, toml, *words, cmd=("info",)):
+        self.write_toml(toml)
+        r = self.oj(*cmd)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        self.assertNotIn("Traceback", out)
+        lines = [l for l in r.stderr.splitlines() if not l.startswith("warning")]
+        self.assertEqual(len(lines), 1, r.stderr)
+        for w in words:
+            self.assertIn(w, lines[0])
+        return lines[0]
+
+    def test_mount_without_dst(self):
+        self.refused('[[mounts]]\nsrc = "/tmp"\n', "[[mounts]]", "src and dst")
+
+    def test_mounts_not_a_list(self):
+        self.refused('mounts = "x"\n', "mounts")
+
+    def test_mounts_list_of_strings(self):
+        self.refused('mounts = ["x"]\n', "mounts")
+
+    def test_mount_types_and_paths(self):
+        self.refused('[[mounts]]\nsrc = 1\ndst = "/a"\n', "src and dst")
+        self.refused('[[mounts]]\nsrc = "/tmp"\ndst = "rel"\n', "absolute")
+        self.refused('[[mounts]]\nsrc = "/tmp"\ndst = "/a"\nrw = "yes"\n', "rw")
+
+    def test_mount_over_a_path_openjail_mounts(self):
+        for dst in ("/workspace", "/home/openjail", "/tmp", "/etc/passwd", "/etc/group", "/tmp/"):
+            self.refused(f'[[mounts]]\nsrc = "/tmp"\ndst = "{dst}"\n', "mounted by openjail")
+
+    def test_env_not_a_table(self):
+        self.refused('env = "x"\n', "env")
+
+    def test_env_boolean_says_to_quote_it(self):
+        self.refused("[env]\nB = true\n", "boolean", 'B = "true"')
+
+    def test_env_other_types(self):
+        self.refused("[env]\nB = [1]\n", "[env] B")
+
+    def test_string_keys(self):
+        for k in ("gpu", "engine", "web_password", "pi_tmux_prefix", "openchamber", "openchamber_bind", "config_dir",
+                  "claude_config_dir", "pi_config_dir"):
+            self.refused(f"{k} = 5\n[env]\n", k, "string")
+
+    def test_every_command_gives_the_same_message(self):
+        self.write_toml("[env]\nB = true\n")
+        msgs = set()
+        for cmd in ("info", "doctor", "serve", "web"):
+            r = self.oj(cmd)
+            self.assertEqual(r.returncode, 1, (cmd, r.stderr))
+            self.assertNotIn("Traceback", r.stderr)
+            msgs.add(r.stderr.strip())
+        self.assertEqual(len(msgs), 1, msgs)
+
+    def test_good_values_still_pass(self):
+        self.write_toml('[[mounts]]\nsrc = "/tmp"\ndst = "/data"\nrw = true\n[env]\nA = "x"\nN = 3\nF = 1.5\n')
+        r = self.oj("info")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

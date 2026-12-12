@@ -588,6 +588,41 @@ TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_con
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
+STRING_KEYS = ("gpu", "engine", "web_password", "pi_tmux_prefix", "openchamber", "openchamber_bind", "config_dir",
+               "claude_config_dir", "pi_config_dir")
+OWN_MOUNTS = {"/workspace", "/home/openjail", "/tmp", "/etc/passwd", "/etc/group"}  # mounted by openjail itself
+
+
+def check_toml_types(cfg):
+    """Exit with a one-line message for a wrong type in mounts, env or a string-valued key: everything that reads
+    them later (extra_mounts, run_args, info, doctor) can rely on the shape."""
+    for k in STRING_KEYS:
+        if k in cfg and not isinstance(cfg[k], str):
+            sys.exit(f"{k} in openjail.toml: a string, e.g. {k} = \"...\"")
+    mounts = cfg.get("mounts", [])
+    if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+        sys.exit("mounts in openjail.toml: a list of [[mounts]] tables with src, dst and optionally rw")
+    for m in mounts:
+        if not all(isinstance(m.get(k), str) and m[k] for k in ("src", "dst")):
+            sys.exit(f"[[mounts]] in openjail.toml: each entry needs src and dst (non-empty strings), got {m!r}")
+        if not m["dst"].startswith("/"):
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r}: an absolute path inside the container")
+        if re.sub("/+", "/", m["dst"]).rstrip("/") in OWN_MOUNTS:
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r} is mounted by openjail itself: pick another")
+        if "rw" in m and not isinstance(m["rw"], bool):
+            sys.exit(f"[[mounts]] in openjail.toml: rw = {m['rw']!r}: true or false")
+    env = cfg.get("env", {})
+    if not isinstance(env, dict):
+        sys.exit('env in openjail.toml: a table: [env] NAME = "value"')
+    for k, v in env.items():
+        if not k or "=" in k or "\0" in k:
+            sys.exit(f"[env] in openjail.toml: {k!r} is not a variable name")
+        if isinstance(v, bool):
+            sys.exit(f'[env] {k} in openjail.toml: {v!r} is a boolean: quote it, {k} = "{str(v).lower()}"')
+        if not isinstance(v, (str, int, float)) or (isinstance(v, str) and "\0" in v):
+            sys.exit(f"[env] {k} in openjail.toml: a string (or a number), got {v!r}")
+
+
 def check_toml_keys(cfg, where):
     """One warning line per key openjail does not read (a typo would otherwise be silently ignored)."""
     for k in cfg:
@@ -598,6 +633,7 @@ def check_toml_keys(cfg, where):
         for k in m if isinstance(m, dict) else []:
             if k not in MOUNT_KEYS:
                 print(f"warning: unknown key 'mounts.{k}' in {where}", file=sys.stderr)
+    check_toml_types(cfg)
 
 
 class Project:
