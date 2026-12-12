@@ -104,8 +104,9 @@ tar xf openjail-bundle.tar && cd openjail-bundle
 cd ~/some/project && /path/to/openjail-bundle/openjail run
 ```
 
-With `--with-project` the bundle also holds `project/`: the project's `config/` (toml included) and an empty
-`workspace/`, a ready-to-use jail dir. On the target: `cp -r project ~/myproject`, edit the host paths in its
+With `--with-project` the bundle also holds `project/`: the project's `config/` (toml included), its `opencode/` and
+`pi/` folders if it has them, and an empty `workspace/`, a ready-to-use jail dir. The toml is copied as it is: export
+warns when it holds `web_password` or secret-looking `[env]` keys, and such a bundle is to be kept private. On the target: `cp -r project ~/myproject`, edit the host paths in its
 `config/openjail.toml`, then `./openjail -C ~/myproject import images.tar.gz` (this also re-tags the project image for
 that directory) and `./openjail -C ~/myproject run`. Keep the rest of `config/` unchanged: otherwise openjail would try
 to rebuild the image, which needs the network.
@@ -149,12 +150,15 @@ openjail llm pause|resume|unload|load                 # its gate: pause inferenc
 openjail llm config|reload|history                    # model command lines and warnings; apply config edits; lifecycle
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
-openjail uninstall                                    # list what openjail put on this host (sizes), remove it on confirmation
+openjail uninstall                                    # list what openjail put on this host (sizes; Docker and Podman when both are installed), remove it on confirmation
+openjail --version                                    # which openjail this is (git describe, or the identity `export` stamped into a bundle's copy)
 openjail completion                                   # how to turn on Tab completion (argcomplete)
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
-`-e K[=V]`, `--image`, `--claude`, `--dry-run`. The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
+`-e K[=V]`, `--image`, `--claude`, `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
+environment, not its command line (other users of the host cannot read them in the process list; `--dry-run` shows
+the names only). The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
 or `podman` forces one.
 
 Tab completion (optional) uses [argcomplete](https://github.com/kislyuk/argcomplete): `pip install --user argcomplete`

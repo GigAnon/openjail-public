@@ -451,8 +451,8 @@ class TestOfflineReadme(ExportCase):
 
     def test_it_covers_podman_and_the_other_agents(self):
         t = self.readme()
-        for s in ("Docker (your user", "Podman", "Python 3.11+", "Image contents", "`openjail --pi run`",
-                  "`openjail --claude run`", "`openjail doctor`", "`openjail --version`"):
+        for s in ("Docker (your user", "Podman", "Python 3.11+", "Image contents", "`openjail pi`",
+                  "`openjail claude`", "`openjail doctor`", "`openjail --version`"):
             self.assertIn(s, t)
 
     def test_every_command_it_names_is_in_the_parser(self):

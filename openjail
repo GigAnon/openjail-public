@@ -977,10 +977,12 @@ def limit_args(cfg=None, where="openjail.toml"):
     return r
 
 
-# Variable names the engine client itself reads from its environment (PATH, HOME, DOCKER_*, CONTAINER*, XDG_*, TMPDIR,
-# LD_*, the proxy variables in either case): never moved into the client's environment, they stay `-e NAME=value`.
-# Not secret-bearing by convention, and read by the engine client.
-CLIENT_READS = re.compile(r"PATH|HOME|TMPDIR|DOCKER_.*|CONTAINER.*|XDG_.*|LD_.*|(?i:(http|https|all|no)_proxy)")
+# Variable names the engine client itself (or its runtime) reads from its environment: never moved into the client's
+# environment, they stay `-e NAME=value`. Not secret-bearing by convention. The list is a best effort: a name missing
+# here changes the client's own behaviour when a project sets it in [env].
+CLIENT_READS = re.compile(r"PATH|HOME|TMPDIR|TERM|LANG|LC_.*|DOCKER_.*|CONTAINER.*|PODMAN_.*|BUILDAH_.*|STORAGE_.*|"
+                          r"REGISTRY_.*|XDG_.*|LD_.*|SSL_CERT_.*|GO[A-Z]+|SSH_AUTH_SOCK|NOTIFY_SOCKET|"
+                          r"(?i:(http|https|all|no)_proxy)")
 CLIENT_ENV = {}  # values of the `-e NAME` flags built by env_args, for the engine client's environment (docker, go)
 
 
@@ -3319,8 +3321,8 @@ cd ~/some/project && openjail run                # starts the container and open
 ```
 
 What an image holds is listed under Image contents below, one line per image: opencode (a Pi-only image has none),
-and Claude Code or Pi when it was built with them. `openjail --claude run` or `openjail --pi run` starts that agent in
-place of opencode.
+and Claude Code or Pi when it was built with them. `openjail claude` or `openjail pi` starts that agent in place
+of opencode.
 
 `openjail stop` ends the container, `openjail --help` lists the other commands and `openjail --version` says which
 openjail this is. When something fails, run `openjail doctor` first: it checks the host, the engine and the project's
