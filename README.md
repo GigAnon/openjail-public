@@ -113,7 +113,8 @@ to rebuild the image, which needs the network.
 ## Commands
 
 ```
-./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned); fetch opencode (x64 glibc), build openjail/opencode:<ver>
+./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned, download SHA-256 checked); fetch opencode (x64 glibc), build openjail/opencode:<ver>
+#   --opencode-sha256 HEX is the SHA-256 to check another --version against (without it that download is not verified: a warning prints the hash)
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
 #   --pi-package NAME@X.Y.Z (repeatable, implies --pi) bakes one more Pi package

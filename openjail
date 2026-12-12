@@ -310,6 +310,9 @@ def fetch(url):
 # later versions compact in the background by default: concurrent requests a single local GPU server serves badly.
 # `openjail build --version latest` (or X.Y.Z) overrides it.
 OPENCODE_PIN = "2.2.7"
+# SHA-256 of that version's tarball (BIN_URL), checked at build. Other versions have no known hash: the build warns and
+# prints the one it computed; `--opencode-sha256` supplies one. Update together with OPENCODE_PIN.
+OPENCODE_SHA256 = "89a6cee227b54bc011179c528a5e63176032462b1a5e21723b616801cddc2ca7"
 
 
 def latest_version():
@@ -458,15 +461,22 @@ def pi_labels(extra):
 def cmd_build(a):
     # `openjail --pi build`: Pi only, no opencode (its binary is a quarter of the image); `openjail build --pi`: both.
     with_opencode = TOOL != "pi"
-    if not with_opencode and (a.plugin or a.version):
-        sys.exit("--plugin/--version are opencode's: `openjail --pi build` makes a Pi-only image "
+    if not with_opencode and (a.plugin or a.version or a.opencode_sha256):
+        sys.exit("--plugin/--version/--opencode-sha256 are opencode's: `openjail --pi build` makes a Pi-only image "
                  "(`openjail build --pi` for opencode and Pi)")
     v = None
+    want = None  # the SHA-256 the opencode tarball must have; None: no known hash for this version
     if with_opencode:
+        if a.opencode_sha256 is not None:
+            want = a.opencode_sha256.strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", want):
+                sys.exit("--opencode-sha256: expected 64 hexadecimal digits")
         if a.version == "latest" and DRY:
             v = "<latest>"  # the newest version is looked up by a real build
         else:
             v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
+        if want is None and v == OPENCODE_PIN:
+            want = OPENCODE_SHA256
         print(f"opencode {v}" + (" (openjail's pinned version; --version latest for the newest)" if not a.version else ""))
     else:
         print("opencode: not included (Pi only; `openjail build --pi` for both)")
@@ -474,10 +484,20 @@ def cmd_build(a):
         ctx = Path(ctx)
         (ctx / "bin").mkdir()  # the Dockerfile copies bin/ into /usr/local/bin: opencode, or nothing
         if with_opencode and DRY:
-            print(f"dry run: would download {BIN_URL.format(v=v)} and take the 'opencode' file from it; nothing downloaded")
+            print(f"dry run: would download {BIN_URL.format(v=v)} and take the 'opencode' file from it "
+                  + ("(SHA-256 checked)" if want else "(not verified: no known SHA-256 for this version; --opencode-sha256 HEX to check it)")
+                  + "; nothing downloaded")
         elif with_opencode:
             tgz = ctx / "opencode.tgz"
-            tgz.write_bytes(fetch(BIN_URL.format(v=v)))
+            data = fetch(BIN_URL.format(v=v))
+            got = hashlib.sha256(data).hexdigest()
+            if want and got != want:
+                sys.exit(f"opencode {v}: SHA-256 {got}, expected {want}"
+                         + (" (--opencode-sha256)" if a.opencode_sha256 else " (OPENCODE_SHA256 in openjail)"))
+            if not want:
+                print(f"warning: opencode {v}: download not verified (no known SHA-256); got {got}; "
+                      f"--opencode-sha256 {got} checks a later build against it", file=sys.stderr)
+            tgz.write_bytes(data)
             with tarfile.open(tgz) as t:
                 m = next((m for m in t.getmembers() if m.isfile() and Path(m.name).name == "opencode"), None)
                 if not m:
@@ -4791,6 +4811,8 @@ def build_parser():
 
     bp = add("build", cmd_build, "fetch opencode, build the image", project=False)
     bp.add_argument("--version", metavar="X.Y.Z", help=f"opencode version, or latest (default: {OPENCODE_PIN}, pinned)")
+    bp.add_argument("--opencode-sha256", metavar="HEX",
+                    help="SHA-256 the opencode tarball must have (for a --version other than the pinned one, which is always checked)")
     bp.add_argument("--plugin", action="append", metavar="SPEC",
                     help="plugin baked into the image (repeatable; replaces the Dockerfile default; --plugin '' = none)")
     bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")

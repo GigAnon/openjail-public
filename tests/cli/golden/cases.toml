@@ -805,3 +805,12 @@ args = ["--pi", "build"]
 name = "build__pi_plugin_refused"
 expect_rc = 1
 args = ["--pi", "build", "--plugin", "x@1.0.0"]
+
+[[case]]
+name = "build__version_sha256"
+args = ["build", "--version", "2.2.6", "--opencode-sha256", "0000000000000000000000000000000000000000000000000000000000000000"]
+
+[[case]]
+name = "build__pi_sha256_refused"
+expect_rc = 1
+args = ["--pi", "build", "--opencode-sha256", "0000000000000000000000000000000000000000000000000000000000000000"]

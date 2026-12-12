@@ -1,0 +1,2 @@
+rc=1
+--plugin/--version/--opencode-sha256 are opencode's: `openjail --pi build` makes a Pi-only image (`openjail build --pi` for opencode and Pi)
