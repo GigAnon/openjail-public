@@ -665,7 +665,7 @@ def config_root(a):
 
 def prepare_plugin_dirs(root):
     # Entries are mounted when the container starts: pre-create the plugin folders so a later install
-    # (e.g. another tool) is visible without a reload.
+    # (e.g. by another tool) is visible without a reload.
     for d in PLUGIN_DIRS:
         try:
             (root / d).mkdir(exist_ok=True) if not (DRY or READONLY) else None
@@ -4023,7 +4023,7 @@ def llm_run_args(path, c):
         addr = gateway_ip() if b == "docker0" else b
         if b == "docker0" and podman() and not iface_ipv4("docker0"):
             sys.exit('[container] bind "docker0": this host has no docker0 interface (Docker is not installed), so '
-                     "Podman jails have no host-only address to reach the server on yet: see the dev notes (Podman-only hosts)")
+                     "Podman jails have no host-only address to reach the server on yet (llm/README.md, section Podman)")
         if not (addr.startswith("127.") or b == "docker0"):
             print(f"warning: inference port published on {addr}: the gate has no API keys yet, firewall it",
                   file=sys.stderr)

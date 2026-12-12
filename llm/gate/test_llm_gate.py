@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the openjail-llm gate: leases (ported from the previous gate), data-plane policy, and the
+"""Tests for the openjail-llm gate: leases, data-plane policy, and the
 llama-server lifecycle against a real child process (fake_llama_server.py).
 
     python3 -m unittest -v test_llm_gate      (from this directory; needs aiohttp)
@@ -136,7 +136,7 @@ file = "/abs/beta.gguf"
 
 
 # ============================================================================
-# Leases (ported from the previous gate's tests, same contract)
+# Leases
 # ============================================================================
 
 class LeaseTests(GateCase):
