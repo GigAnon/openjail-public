@@ -3168,19 +3168,26 @@ def version_line():
 
 OFFLINE_README = """# openjail offline bundle
 
-Runs opencode v2 in a hardened per-project Docker container. This bundle holds everything needed on a machine
-without internet or registry: the `openjail` script and the Docker image(s) in `images.tar.gz`.
+Runs a coding agent (opencode, Claude Code or Pi) in a hardened per-project container. This bundle holds everything
+needed on a machine without internet or registry: the `openjail` script and the image(s) in `images.tar.gz`.
 
-Needs: Docker (your user must be able to run it) and Python 3.11+.
+Needs: Docker (your user must be able to run it) or Podman, and Python 3.11+. openjail uses rootless Podman when it
+works and Docker otherwise; `OPENJAIL_ENGINE=docker` or `podman` forces one.
 
 ```
 tar xf openjail-bundle.tar && cd openjail-bundle
-./openjail import images.tar.gz                  # loads the image(s) into Docker
+./openjail import images.tar.gz                  # loads the image(s) into the engine
 ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
-cd ~/some/project && openjail run                # starts the container and opens the TUI here
+cd ~/some/project && openjail run                # starts the container and opens the opencode TUI here
 ```
 
-`openjail stop` ends the container, `openjail --help` lists the other commands.
+What an image holds is listed under Image contents below, one line per image: opencode (a Pi-only image has none),
+and Claude Code or Pi when it was built with them. `openjail --claude run` or `openjail --pi run` starts that agent in
+place of opencode.
+
+`openjail stop` ends the container, `openjail --help` lists the other commands and `openjail --version` says which
+openjail this is. When something fails, run `openjail doctor` first: it checks the host, the engine and the project's
+config, and prints a fix for each problem.
 
 To give a project its own settings (GPU, env, mounts), create a jail dir first: `openjail init ~/myproject` makes
 `config/` and `workspace/`; then use `openjail -C ~/myproject run`.
@@ -3189,9 +3196,9 @@ To give a project its own settings (GPU, env, mounts), create a jail dir first: 
 OFFLINE_README_PROJECT = """
 ## Project template (`project/`)
 
-This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/`, `opencode/` if the project
-has one, and an empty `workspace/`),
-with the project's own image in `images.tar.gz`. Use it instead of the last two steps above:
+This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/`, `opencode/` and `pi/` if
+the project has them, and an empty `workspace/`), with the project's own image in `images.tar.gz`. Use it instead of
+the import and run steps above:
 
 ```
 cp -r project ~/myproject
@@ -3200,7 +3207,8 @@ cp -r project ~/myproject
 ```
 
 Edit `~/myproject/config/openjail.toml` first: it was copied from the original machine, so host paths (`config_dir`,
-`[[mounts]]` sources) and the `gpu` setting may need changing. Leave the other files in `config/` (the Dockerfile and
+`[[mounts]]` sources) and the `gpu` setting may need changing, and it may hold secrets (`web_password`, `[env]` keys
+such as API tokens): keep this bundle private or edit them out. Leave the other files in `config/` (the Dockerfile and
 what it copies) as they are: if they change, openjail rebuilds the image, which needs the network.
 """
 
@@ -3294,6 +3302,13 @@ def cmd_export(a):
         if not PRJ.jail or not (PRJ.jail / "config" / "Dockerfile").is_file():
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
+        env = PRJ.cfg.get("env")
+        secrets = sorted(k for k in (env if isinstance(env, dict) else {}) if SECRET_ENV.search(k))
+        if PRJ.cfg.get("web_password"):
+            secrets.insert(0, "web_password")
+        if secrets:  # the template is the whole config.toml, as it is: say what is in it
+            print(f"warning: --with-project copies config/openjail.toml as it is; the bundle will contain "
+                  f"{', '.join(secrets)} (values included): keep it private", file=sys.stderr)
     for img in a.llm or []:
         r = engine_run("image", "inspect", "-f", '{{index .Config.Labels "openjail.llm"}}', img)
         if r is not None and (r.returncode or r.stdout.strip() != "1"):
@@ -3374,6 +3389,8 @@ def cmd_export(a):
                 tar.add(PRJ.jail / "config", arcname=f"{root}/project/config", filter=plain)
                 if (PRJ.jail / "opencode").is_dir():  # the project's own opencode config, if any
                     tar.add(PRJ.jail / "opencode", arcname=f"{root}/project/opencode", filter=plain)
+                if (PRJ.jail / "pi").is_dir():  # and its Pi config folder (see pi_root)
+                    tar.add(PRJ.jail / "pi", arcname=f"{root}/project/pi", filter=plain)
                 ws = tarfile.TarInfo(f"{root}/project/workspace")
                 ws.type, ws.mtime = tarfile.DIRTYPE, int(time.time())
                 tar.addfile(plain(ws))

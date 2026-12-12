@@ -362,5 +362,117 @@ class TestExportIdentity(ExportCase):
         self.assertIn("openjail script: unknown (not a git checkout", self.member(out, "README.md").decode())
 
 
+class TestExportWithProject(ExportCase):
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "log"
+        self.env["FAKE_ENGINE_LOG"] = str(self.log)
+        self.script = self.copy(self.tmp / "tool")
+        self.jail = self.tmp / "jail"
+        r = subprocess.run([sys.executable, str(self.script), "init", str(self.jail)], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.jail / "config" / "Dockerfile").write_text("ARG BASE\nFROM ${BASE}\n")
+        (self.jail / "opencode").mkdir()
+        (self.jail / "opencode" / "opencode.json").write_text("{}")
+
+    def toml(self, text):
+        (self.jail / "config" / "openjail.toml").write_text(text)
+
+    def project_export(self, *extra, dry=False):
+        """export --with-project; the fake's build adds no image, so the first run's `docker build -t TAG` tells
+        the tag to put in its state."""
+        out = self.tmp / "bundle.tar"
+        args = [sys.executable, str(self.script), *(["--dry-run"] if dry else []), "-C", str(self.jail), "export",
+                "--with-project", "-o", str(out), *extra]
+        r = subprocess.run(args, capture_output=True, text=True, env=self.env, cwd=self.tmp)
+        build = [l for l in self.log.read_text().splitlines() if l.startswith("docker build ")]
+        if build and not dry and r.returncode:
+            tag = build[-1].split(" -t ")[1].split()[0]
+            st = json.loads(self.state.read_text())
+            st["images"][tag] = {"labels": GOOD_LABELS, "id": "sha256:" + "f" * 64}
+            self.state.write_text(json.dumps(st))
+            r = subprocess.run(args, capture_output=True, text=True, env=self.env, cwd=self.tmp)
+        return r, out
+
+    def test_the_pi_folder_is_packed_when_there_is_one(self):
+        (self.jail / "pi" / "skills").mkdir(parents=True)
+        (self.jail / "pi" / "models.json").write_text("{}")
+        (self.jail / "pi" / "skills" / "s.md").write_text("skill")
+        r, out = self.project_export()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(out) as tar:
+            names = set(tar.getnames())
+        for n in ("project/config/openjail.toml", "project/config/Dockerfile", "project/opencode/opencode.json",
+                  "project/pi/models.json", "project/pi/skills/s.md", "project/workspace"):
+            self.assertIn(f"openjail-bundle/{n}", names)
+        self.assertIn("`opencode/` and `pi/` if", self.member(out, "README.md").decode())
+
+    def test_without_a_pi_folder_none_is_packed(self):
+        r, out = self.project_export()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(out) as tar:
+            self.assertFalse([n for n in tar.getnames() if "/project/pi" in n])
+
+    def test_secrets_in_the_toml_are_named_without_their_values(self):
+        self.toml('web_password = "hunter2-web"\n[env]\nANTHROPIC_API_KEY = "sk-secret-1"\nGH_TOKEN = "tok-2"\n'
+                  'EDITOR = "vim-plain"\n')
+        r, out = self.project_export()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: --with-project copies config/openjail.toml as it is", r.stderr)
+        self.assertIn("web_password, ANTHROPIC_API_KEY, GH_TOKEN", r.stderr)
+        self.assertNotIn("EDITOR", r.stderr.split("warning:")[1].split("\n")[0])
+        for value in ("hunter2-web", "sk-secret-1", "tok-2"):
+            self.assertNotIn(value, r.stderr)
+            self.assertNotIn(value, r.stdout)
+        with tarfile.open(out) as tar:  # not stripped: the template is complete
+            toml = tar.extractfile("openjail-bundle/project/config/openjail.toml").read().decode()
+        self.assertIn("hunter2-web", toml)
+
+    def test_the_warning_is_printed_in_a_dry_run_too(self):
+        self.toml('[env]\nMY_SECRET = "s3"\n')
+        r, out = self.project_export(dry=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("MY_SECRET", r.stderr)
+        self.assertNotIn("s3", r.stderr.replace("--with-project", ""))
+        self.assertFalse(out.exists())
+
+    def test_no_warning_without_secrets(self):
+        self.toml('[env]\nEDITOR = "vim"\n')
+        r, _out = self.project_export()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("warning", r.stderr)
+
+
+class TestOfflineReadme(ExportCase):
+    def readme(self):
+        _r, out = self.export(self.copy(self.tmp / "tool"))
+        return self.member(out, "README.md").decode()
+
+    def test_it_covers_podman_and_the_other_agents(self):
+        t = self.readme()
+        for s in ("Docker (your user", "Podman", "Python 3.11+", "Image contents", "`openjail --pi run`",
+                  "`openjail --claude run`", "`openjail doctor`", "`openjail --version`"):
+            self.assertIn(s, t)
+
+    def test_every_command_it_names_is_in_the_parser(self):
+        import re
+        helptext = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True,
+                                  env=self.env).stdout
+        sub = set(re.search(r"\{([a-z,-]+)\}", helptext).group(1).split(","))
+        flags = set(re.findall(r"(?<![\w-])(-{1,2}[A-Za-z-]+)", helptext))
+        named = 0
+        for span in re.findall(r"`(openjail [^`]*)`", self.readme()):
+            toks = span.split()[1:]
+            while toks and toks[0].startswith("-"):
+                self.assertIn(toks.pop(0), flags, span)
+                if toks and toks[0] in ("~/myproject",):  # the argument of -C
+                    toks.pop(0)
+            if toks:
+                self.assertIn(toks[0], sub, span)
+            named += 1
+        self.assertGreater(named, 6)
+
+
 if __name__ == "__main__":
     unittest.main()
