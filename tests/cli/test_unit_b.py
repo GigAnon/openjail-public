@@ -56,7 +56,6 @@ class UnitCase(unittest.TestCase):
         os.environ.pop("OPENJAIL_PI_CONFIG_DIR", None)
         os.environ.pop("OPENJAIL_CLAUDE_CONFIG_DIR", None)
         mod.DRY, mod.READONLY, mod.PRJ = False, False, None
-        mod.TOOL, mod.TOOL_FLAG = "opencode", False
         mod.ENGINE, mod.ENGINE_WHY = "docker", "test"
         mod._PODMAN_INFO, mod._ROOTLESS, mod._INFO = {}, None, {}
 
@@ -67,7 +66,7 @@ class UnitCase(unittest.TestCase):
         self._tmp.cleanup()
 
     def args(self, **kw):
-        return SimpleNamespace(**{"config_dir": None, "image": "openjail/opencode:latest", "gpu": None, "env": [],
+        return SimpleNamespace(**{"tool": "opencode", "tool_flag": False, "config_dir": None, "image": "openjail/opencode:latest", "gpu": None, "env": [],
                                   "rest": [], **kw})
 
     def set_jail(self, toml="[env]\n"):
@@ -310,11 +309,10 @@ class TestC59PiSettingsAndHome(UnitCase):
         agent = Path(tempfile.mkdtemp(dir=self.base)) / ".pi" / "agent"
         agent.mkdir(parents=True)
         self.set_jail()
-        mod.TOOL = "pi"
         labels = {"openjail.pi.packages": "", **(labels or {})}
         patcher = mock.patch.object(mod, "image_labels", lambda img: labels)
         patcher.start()
-        return SimpleNamespace(config_dir=str(root), image="img"), agent, root
+        return SimpleNamespace(tool="pi", tool_flag=True, config_dir=str(root), image="img"), agent, root
 
     def test_baked_packages_are_added_unless_already_named(self):
         a, agent, _ = self.pi_case({"openjail.pi.packages": "foo bar"},
@@ -540,10 +538,10 @@ class TestC61FingerprintRootsIdentityEngineArgs(UnitCase):
         d = self.cfg_dir("opencode.jsonc", "AGENTS.md")
         a = self.args(config_dir=str(d))
         fp_opencode = mod.fingerprint(a)
-        mod.TOOL = "claude"  # Claude Code mounts only its own entry names: AGENTS.md is not one of them
+        a.tool = "claude"  # Claude Code mounts only its own entry names: AGENTS.md is not one of them
         fp_claude = mod.fingerprint(a)
         self.assertNotEqual(fp_opencode, fp_claude)
-        mod.TOOL = "opencode"
+        a.tool = "opencode"
         self.assertEqual(mod.fingerprint(a), fp_opencode)  # the same inputs give the same value again
 
     def test_config_roots_precedence_and_refusals(self):
@@ -783,10 +781,9 @@ class TestC64InfoTextAndAudit(UnitCase):
         return i
 
     def text(self, i, tool_name=None):
-        mod.TOOL = "opencode" if tool_name is None else tool_name
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            mod.info_text(i, self.args())
+            mod.info_text(i, self.args(tool=tool_name or "opencode"))
         return out.getvalue()
 
     def test_unusable_engine_and_nothing_running(self):

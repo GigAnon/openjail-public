@@ -41,8 +41,8 @@ DRY = False
 READONLY = False  # `info`: nothing created, written, built or started
 PRJ = None
 RESERVED_ENV = {"HOME", "USER"}
-TOOL = "opencode"  # or "claude" (--claude), "pi" (--pi): which agent the container runs
-TOOL_FLAG = False  # TOOL was chosen on the command line (--claude/--pi or the claude/pi subcommand)
+# The agent a command is about travels on the parsed arguments: a.tool is "opencode", "claude" (--claude) or "pi"
+# (--pi); a.tool_flag says it was chosen on the command line (--claude/--pi or the claude/pi subcommand).
 TOOL_HOMES = {"opencode": "home", "claude": "claude-home", "pi": "pi-home"}  # per-project home directory per tool
 TOOL_NAMES = {"opencode": "opencode", "claude": "Claude Code", "pi": "Pi"}
 # Host ~/.claude entries mounted read-only into the container; credentials, history and sessions stay in its home.
@@ -468,7 +468,7 @@ def pi_labels(extra):
 
 def cmd_build(a):
     # `openjail --pi build`: Pi only, no opencode (its binary is a quarter of the image); `openjail build --pi`: both.
-    with_opencode = TOOL != "pi"
+    with_opencode = a.tool != "pi"
     if not with_opencode and (a.plugin or a.version or a.opencode_sha256):
         sys.exit("--plugin/--version/--opencode-sha256 are opencode's: `openjail --pi build` makes a Pi-only image "
                  "(`openjail build --pi` for opencode and Pi)")
@@ -514,8 +514,8 @@ def cmd_build(a):
             tgz.unlink()
         shutil.copy(HERE / "Dockerfile", ctx / "Dockerfile")
         shutil.copy(HERE / "pi" / "tmux.conf", ctx / "tmux.conf")
-        claude = TOOL == "claude" or a.with_claude
-        pi = TOOL == "pi" or a.with_pi or bool(a.pi_package)
+        claude = a.tool == "claude" or a.with_claude
+        pi = a.tool == "pi" or a.with_pi or bool(a.pi_package)
         pi_labels = pi_context(ctx / "pi", pi_extra(a.pi_package)) if pi else (ctx / "pi").mkdir() or []
         if not with_opencode:
             v = "pi-" + next(l.split("=", 1)[1] for l in pi_labels if l.startswith("openjail.pi.version="))
@@ -884,10 +884,10 @@ def pi_stray(root):
 
 def config_entries(a):
     """(host path, container path) of each read-only config mount for the active tool."""
-    if TOOL == "claude":
+    if a.tool == "claude":
         root = claude_root(a)
         return [(root / n, f"{HOME}/.claude/{n}") for n in CLAUDE_ENTRIES if root and (root / n).exists()]
-    if TOOL == "pi":
+    if a.tool == "pi":
         root = pi_root(a)
         return pi_entries(root) if root else []
     root = config_root(a)
@@ -1174,7 +1174,7 @@ def fingerprint(a):
         h.update(e.name.encode())
         if e.is_file() and e.stat().st_size < 1_000_000:
             h.update(e.read_bytes())
-    root = pi_root(a) if TOOL == "pi" else None
+    root = pi_root(a) if a.tool == "pi" else None
     if root and (root / "settings.json").is_file():  # not mounted: written into the home at each start
         h.update((root / "settings.json").read_bytes())
     return h.hexdigest()[:10]
@@ -1187,7 +1187,7 @@ def check_fingerprint(a, name):
     fp = subprocess.run([engine(), "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
                         capture_output=True, text=True).stdout.strip()
     if fp != fingerprint(a):
-        flag = {"claude": "--claude ", "pi": "--pi "}.get(TOOL, "")
+        flag = {"claude": "--claude ", "pi": "--pi "}.get(a.tool, "")
         print(f"warning: {name} was started with a different workspace/config; "
               f"`openjail {flag}reload` to apply the current one", file=sys.stderr)
 
@@ -1215,11 +1215,11 @@ def labelled(label, all_=False, eng=None):
             for c in found]
 
 
-def project_containers():
+def project_containers(a):
     """This project's running containers for the active tool (containers without a tool label are opencode ones)."""
     if DRY:
         return []
-    return [n for n, lab, _ in labelled(f"openjail.project={PRJ.hash}") if (lab.get("openjail.tool") or "opencode") == TOOL]
+    return [n for n, lab, _ in labelled(f"openjail.project={PRJ.hash}") if (lab.get("openjail.tool") or "opencode") == a.tool]
 
 
 def data_dir():
@@ -1229,10 +1229,10 @@ def data_dir():
     return Path(d).expanduser().resolve()
 
 
-def state_dirs():
+def state_dirs(a):
     """This project's home (one per tool) and /tmp (shared), created as the calling user."""
     base = data_dir() / PRJ.hash
-    home, tmp = base / TOOL_HOMES[TOOL], base / "tmp"
+    home, tmp = base / TOOL_HOMES[a.tool], base / "tmp"
     if not DRY:
         for d in (home, tmp):
             d.mkdir(parents=True, exist_ok=True)
@@ -1265,14 +1265,14 @@ def prepare_home(a, home):
         return
     for d in (".local/share", ".local/state", ".cache"):
         home_path(home, d).mkdir(parents=True, exist_ok=True)
-    cfg = home_path(home, {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode"))
+    cfg = home_path(home, {"claude": ".claude", "pi": ".pi/agent"}.get(a.tool, ".config/opencode"))
     cfg.mkdir(parents=True, exist_ok=True)
     entries = config_entries(a)
     current = {Path(dst).relative_to(HOME) for _, dst in entries}
-    managed = {"claude": CLAUDE_ENTRIES, "pi": PI_ENTRIES}.get(TOOL)
+    managed = {"claude": CLAUDE_ENTRIES, "pi": PI_ENTRIES}.get(a.tool)
     for e in cfg.iterdir():
         stale = e.relative_to(home) not in current and (not managed or e.name in managed)
-        if TOOL == "pi" and e.name == "extensions" and e.is_dir() and not e.is_symlink():
+        if a.tool == "pi" and e.name == "extensions" and e.is_dir() and not e.is_symlink():
             pi_clean_extensions(home, e, current)
         elif stale and not e.is_symlink():
             if e.is_dir() and not any(e.iterdir()):
@@ -1286,7 +1286,7 @@ def prepare_home(a, home):
             t.mkdir(exist_ok=True)
         elif not t.exists():
             t.touch()
-    if TOOL == "pi":
+    if a.tool == "pi":
         pi_settings(a, cfg)
 
 
@@ -1405,14 +1405,14 @@ def container_labels(name):
     return (json.loads(r.stdout or "null") or {}) if r.returncode == 0 else {}
 
 
-def other_engine_guard():
+def other_engine_guard(a):
     """One container per project and tool: refuse to start one while the other engine runs it (each engine sees only
     its own containers, and both would share the project's home)."""
     o = other_engine()
     if not o:
         return
     there = [n for n, lab, _ in labelled(f"openjail.project={PRJ.hash}", eng=o)
-             if (lab.get("openjail.tool") or "opencode") == TOOL]
+             if (lab.get("openjail.tool") or "opencode") == a.tool]
     if there:
         sys.exit(f"this project runs under {o} ({', '.join(there)}): stop it with `OPENJAIL_ENGINE={o} openjail stop`, "
                  f"or keep using {o} (OPENJAIL_ENGINE={o}, or engine = \"{o}\" in openjail.toml)")
@@ -1440,35 +1440,35 @@ def opencode_version(labels):
 def run_args(a, role, detach=False):
     # Claude Code and Pi containers get their own name prefix and home: their mount stubs and state never meet the
     # opencode ones (all kinds may run at once for the same project). /tmp is shared.
-    pre = {"claude": "openjail-claude", "pi": "openjail-pi"}.get(TOOL, "openjail")
+    pre = {"claude": "openjail-claude", "pi": "openjail-pi"}.get(a.tool, "openjail")
     name = f"{pre}-{PRJ.name}-{secrets.token_hex(2)}"
     ids = container_ids()
     uid = f"{ids[0]}:{ids[1]}"
     # validate everything that can fail before touching docker
     mounts = identity_mounts(*ids) + config_mounts(a) + extra_mounts()
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
-    mounts += chamber_run_args() + port_args()
+    mounts += chamber_run_args(a) + port_args()
     limits = limit_args()
     security = userns_args() + seccomp_args()
     if not DRY:
-        other_engine_guard()
+        other_engine_guard(a)
         check_image(a.image)
     a.image = image_for(a)
-    if TOOL == "claude" and not DRY and subprocess.run(
+    if a.tool == "claude" and not DRY and subprocess.run(
             [engine(), "image", "inspect", "-f", '{{index .Config.Labels "openjail.claude"}}', a.image],
             capture_output=True, text=True).stdout.strip() != "1":
         sys.exit(f"{a.image} has no Claude Code: rebuild with `openjail build --claude`")
-    if TOOL == "pi" and not DRY and image_labels(a.image).get("openjail.pi") != "1":
+    if a.tool == "pi" and not DRY and image_labels(a.image).get("openjail.pi") != "1":
         sys.exit(f"{a.image} has no Pi: rebuild with `openjail build --pi`")
-    if TOOL == "opencode" and not DRY and opencode_version(image_labels(a.image)) is None:
+    if a.tool == "opencode" and not DRY and opencode_version(image_labels(a.image)) is None:
         sys.exit(f"{a.image} has no opencode (a Pi-only image, from `openjail --pi build`): `openjail --pi ...` for Pi, "
                  "or `openjail build` (opencode; add --pi for both)")
-    home, tmp = state_dirs()
+    home, tmp = state_dirs(a)
     prepare_home(a, home)  # only safe while no container of this project and tool runs (callers check)
     # --pull never: a missing image is an error, never a download of whatever a registry has under that name
     r = ["run", "--rm", "--init", "--pull", "never", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
-         "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tool={TOOL}",
+         "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tool={a.tool}",
          "--label", f"openjail.fp={fingerprint(a)}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true", *security, *limits,
@@ -1488,20 +1488,19 @@ def go(args):
     os.execvpe(engine(), [engine(), *args], {**os.environ, **CLIENT_ENV})
 
 
-def exec_opencode(name, rest):
+def exec_opencode(a, name, rest):
     """The active tool's interactive UI in a running container (opencode TUI or Claude Code)."""
-    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, TOOL, *rest])
+    go(["exec", "-it" if sys.stdin.isatty() else "-i", "-w", PRJ.workdir, name, a.tool, *rest])
 
 
-def follow_running():
-    """No --claude/--pi given and nothing running for TOOL: if exactly one other agent's container runs for this
-    project, TOOL becomes that agent (bash, exec and chamber then reach the container that is there)."""
-    global TOOL
-    if TOOL_FLAG or DRY or project_containers():
+def follow_running(a):
+    """No --claude/--pi given and nothing running for a.tool: if exactly one other agent's container runs for this
+    project, a.tool becomes that agent (bash, exec and chamber then reach the container that is there)."""
+    if a.tool_flag or DRY or project_containers(a):
         return
     others = running_tools()
     if len(others) == 1:
-        TOOL = others[0]
+        a.tool = others[0]
 
 
 GIT_IDENTITY = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
@@ -1525,21 +1524,21 @@ def git_identity_problems(env):
     return out
 
 
-def pick(name, follow=False):
-    """The project's running container for TOOL. follow (commands that work with any agent: bash, exec, chamber's
-    stop/status/logs): with no --claude/--pi and nothing running for TOOL, take the one other agent that runs,
-    and make it TOOL."""
+def pick(a, name, follow=False):
+    """The project's running container for a.tool. follow (commands that work with any agent: bash, exec, chamber's
+    stop/status/logs): with no --claude/--pi and nothing running for a.tool, take the one other agent that runs,
+    and make it a.tool."""
     if name:
         return name
     if DRY:
         return "<container>"
     if follow:
-        follow_running()
-    running = project_containers()
+        follow_running(a)
+    running = project_containers(a)
     if len(running) != 1:
-        other = [t for t in running_tools() if t != TOOL]
-        hint = f" (also running: {', '.join(other)}; {' or '.join(f'--{t}' for t in other)} for it)" if other and not TOOL_FLAG else ""
-        sys.exit(f"name needed; running for this project ({TOOL}): " + (", ".join(running) or "none") + hint)
+        other = [t for t in running_tools() if t != a.tool]
+        hint = f" (also running: {', '.join(other)}; {' or '.join(f'--{t}' for t in other)} for it)" if other and not a.tool_flag else ""
+        sys.exit(f"name needed; running for this project ({a.tool}): " + (", ".join(running) or "none") + hint)
     return running[0]
 
 
@@ -1551,17 +1550,17 @@ SEED = ('S=/opt/openjail/seed; M=$HOME/.local/state/openjail-seeded; if [ -d $S 
 
 
 def cmd_opencode(a):
-    running = project_containers()
+    running = project_containers(a)
     if running:  # one container per project: its state (sessions, service.json) is shared
         if a.env or a.gpu or a.config_dir:
             print("container already running; -e/--gpu/--config-dir ignored", file=sys.stderr)
         check_fingerprint(a, running[0])
-        return exec_opencode(running[0], a.rest)
+        return exec_opencode(a, running[0], a.rest)
     go([*run_args(a, "tui"), a.image, "sh", "-c", SEED + 'exec opencode "$@"', "opencode", *a.rest])
 
 
 def start_server(a):
-    running = project_containers()
+    running = project_containers(a)
     if running:
         print(f"already running: {running[0]}")
         check_fingerprint(a, running[0])
@@ -1573,21 +1572,21 @@ def start_server(a):
     if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
-    if TOOL != "opencode":  # no background service: each `join`/`run`/`claude`/`pi` execs a new session
-        if TOOL == "pi" and PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
-            chamber_start(name, chamber_cfg())
+    if a.tool != "opencode":  # no background service: each `join`/`run`/`claude`/`pi` execs a new session
+        if a.tool == "pi" and PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
+            chamber_start(a, name, chamber_cfg())
         print(name)
         return name
     docker("exec", name, "sh", "-c", SEED + "true")
     docker("exec", name, "opencode", "service", "start", check=True)
     if PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
-        chamber_start(name, chamber_cfg())  # serve, run, reload: with the new container
+        chamber_start(a, name, chamber_cfg())  # serve, run, reload: with the new container
     return name
 
 
 def cmd_claude(a):
     """Claude Code in this project's container (started if needed); arguments after `claude` go to it."""
-    exec_opencode(start_server(a), a.rest)
+    exec_opencode(a, start_server(a), a.rest)
 
 
 PI_TMUX = ["tmux", "-L", "openjail-pi", "-f", "/etc/openjail/tmux.conf"]  # one server per container
@@ -1612,7 +1611,7 @@ def cmd_pi(a):
     Pi; print-mode options, or no terminal, run Pi directly, outside tmux."""
     rest = list(a.rest)
     if "--list" in rest:
-        name = pick(None)
+        name = pick(a, None)
         wins = pi_windows(name)
         for i, n, cmd, state in wins:
             print(f"{i}  {n}  {state}" + ("" if cmd in ("pi", "node") or state == "dead" else f" ({cmd})"))
@@ -1620,13 +1619,13 @@ def cmd_pi(a):
             print("no Pi running in tmux for this project (`openjail pi` starts one)")
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty() or PI_DIRECT & set(rest):
-        return exec_opencode(start_server(a), rest)
+        return exec_opencode(a, start_server(a), rest)
     new = "--new" in rest
     rest = [x for x in rest if x != "--new"]
     name = start_server(a)
     if not DRY and container_labels(name).get("openjail.tmux") != "1":  # an image built before: Pi without tmux
         print("note: this image has no tmux for Pi (rebuild: `openjail build --pi`); running Pi directly", file=sys.stderr)
-        return exec_opencode(name, rest)
+        return exec_opencode(a, name, rest)
     t = [engine(), "exec", "-w", PRJ.workdir, name, *PI_TMUX]
     prefix = PRJ.cfg.get("pi_tmux_prefix", "C-Space")
     if DRY:
@@ -1649,13 +1648,13 @@ def cmd_serve(a):
 
 
 def cmd_join(a):
-    name = pick(a.name)
+    name = pick(a, a.name)
     check_fingerprint(a, name)
-    exec_opencode(name, [])
+    exec_opencode(a, name, [])
 
 
 def cmd_run(a):
-    exec_opencode(start_server(a), [])
+    exec_opencode(a, start_server(a), [])
 
 
 def warn_pi_windows(name):
@@ -1669,7 +1668,7 @@ def warn_pi_windows(name):
 def cmd_stop(a):
     """A named container; --claude/--pi: that agent's container; neither: every running container of the project."""
     if a.name or a.claude or a.pi:
-        name = pick(a.name)
+        name = pick(a, a.name)
         warn_pi_windows(name)
         return docker("stop", name, check=True)
     names = [n for n, _, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else ["<container>"]
@@ -1691,26 +1690,27 @@ def running_tools():
 def cmd_reload(a):
     """Restart with the current config. --claude/--pi: that agent's container only; neither: every running container
     of the project, each with its own agent (none running: start the default one)."""
-    global TOOL
-    tools = [TOOL] if a.claude or a.pi else running_tools() or [TOOL]
+    tools = [a.tool] if a.claude or a.pi else running_tools() or [a.tool]
     image = a.image
     for t in tools:
-        TOOL, a.image = t, image  # run_args replaces a.image by the project image: start each from the base one
-        for name in project_containers():
+        # each agent gets its own copy of the arguments: its tool, and the base image again (run_args replaces
+        # a.image by the project image)
+        b = argparse.Namespace(**{**vars(a), "tool": t, "image": image})
+        for name in project_containers(b):
             warn_pi_windows(name)
             if docker("stop", name).returncode:
                 sys.exit(f"{engine()} stop {name} failed (error above)")
-        start_server(a)
+        start_server(b)
 
 
 def cmd_restart(a):
-    docker("exec", pick(a.name), "opencode", "reload", check=True)
+    docker("exec", pick(a, a.name), "opencode", "reload", check=True)
 
 
 def cmd_logs(a):
     """opencode's service log (the container's own docker log is empty: the service runs in the background)."""
     tty = ["-t"] if a.follow and sys.stdout.isatty() else []  # a tty makes Ctrl-C stop tail in the container too
-    docker("exec", *tty, pick(a.name), "tail", "-n", str(a.lines), *(["-f"] if a.follow else []),
+    docker("exec", *tty, pick(a, a.name), "tail", "-n", str(a.lines), *(["-f"] if a.follow else []),
            f"{HOME}/.local/share/opencode/log/opencode.log")
 
 
@@ -1719,7 +1719,7 @@ STAGE = "/tmp/openjail-stage"
 
 def cmd_plugin(a):
     """`opencode plugin add` against a scratch config (the real one is mounted read-only); prints what to merge."""
-    name = pick(None)
+    name = pick(a, None)
     docker("exec", name, "rm", "-rf", STAGE, check=True)
     for spec in a.specs:  # installs into the project's cache, so a later start needs no download
         if docker("exec", "-e", f"XDG_CONFIG_HOME={STAGE}", name, "opencode", "plugin", "add", spec).returncode:
@@ -1758,7 +1758,7 @@ def set_service_password(name, pw, **kw):
 
 def cmd_web(a):
     """Web UI on the container's bridge IP: a fixed login if web_password is set, else a one-time link."""
-    name = pick(a.name)
+    name = pick(a, a.name)
     pw = PRJ.cfg.get("web_password")
     if rootless():
         print("warning: rootless engine: the container's IP is inside its own network namespace and is "
@@ -1933,10 +1933,10 @@ def port_args():
     return r
 
 
-def chamber_run_args():
+def chamber_run_args(a):
     """The mount and the published port, for a new container."""
     oc = chamber_cfg()
-    if not oc or TOOL == "claude":
+    if not oc or a.tool == "claude":
         return []
     port_check(oc["bind"], oc["port"], "OpenChamber port", "set openchamber_port (or openchamber_bind)")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
@@ -1992,41 +1992,41 @@ def chamber_url(oc):
 
 def cmd_chamber(a):
     """OpenChamber for this project's jail: start (default), stop, status, logs."""
-    follow_running()  # only Pi runs: its connector, not a second (opencode) container next to it
-    if TOOL == "claude":
+    follow_running(a)  # only Pi runs: its connector, not a second (opencode) container next to it
+    if a.tool == "claude":
         sys.exit("OpenChamber drives opencode (or Pi, through the connector), not Claude Code")
     oc = chamber_cfg()
     if not oc:
         sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
                  "then openjail reload")
     if a.action in ("stop", "status", "logs"):
-        name = pick(None, follow=True)
+        name = pick(a, None, follow=True)
         if a.action == "stop":
-            if TOOL == "pi":  # the connector too: its Pi sessions end with it
+            if a.tool == "pi":  # the connector too: its Pi sessions end with it
                 chamber_sh(name, f"pkill -f {OC_PI_PGREP}")
             return chamber_sh(name, f"pkill -f {OC_PGREP} && echo stopped || echo 'not running'")
         if a.action == "logs":
             return docker("exec", *(["-t"] if a.follow and sys.stdout.isatty() else []), name, "tail", "-n",
-                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG, *([OC_PI_LOG] if TOOL == "pi" else []))
+                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG, *([OC_PI_LOG] if a.tool == "pi" else []))
         up = chamber_running(name)
         return print(f"OpenChamber {'running: ' + chamber_url(oc) + '  password: ' + oc['password'] if up else 'not running (openjail chamber)'}")
     name = start_server(a)
     if DRY:
         return print(f"would start OpenChamber in {name}: {chamber_url(oc)}")
-    chamber_start(name, oc)
+    chamber_start(a, name, oc)
 
 
-def chamber_start(name, oc):
+def chamber_start(a, name, oc):
     if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
         sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
     if chamber_running(name):
         return print(f"OpenChamber running: {chamber_url(oc)}  password: {oc['password']}")
-    if TOOL == "pi":
+    if a.tool == "pi":
         pw, port = oc["password"], connector_start(name)
     else:
         pw, port = oc["password"], chamber_service_port(name)
         opencode_password(name, pw, port)
-    chamber_launch(name, oc, pw, port)
+    chamber_launch(a, name, oc, pw, port)
 
 
 def connector_start(name):
@@ -2066,7 +2066,7 @@ def opencode_password(name, pw, port):
             sys.exit("the opencode service does not accept web_password: openjail logs")
 
 
-def chamber_launch(name, oc, pw, port):
+def chamber_launch(a, name, oc, pw, port):
     chamber_sh(name, "exec python3 -c \"$S\"", [("S", CHAMBER_SEED), ("OJ_NAME", PRJ.name)], check=True)
     env = [("ELECTRON_RUN_AS_NODE", "1"), ("OPENCHAMBER_DIST_DIR", f"{OC_DIR}/resources/web-dist"),
            ("OPENCODE_HOST", f"http://127.0.0.1:{port}"), ("OPENCODE_SKIP_START", "true"),
@@ -2077,7 +2077,7 @@ def chamber_launch(name, oc, pw, port):
            ("OPENCHAMBER_RELAY_HOST", "off"), ("OPENCHAMBER_RELAY_URL", "ws://127.0.0.1:9")]
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc).rstrip("/")))  # what a phone reaches, not the container IP
-    if TOOL == "pi":  # OpenChamber wants an opencode binary even when it only connects (Pi-only images have none):
+    if a.tool == "pi":  # OpenChamber wants an opencode binary even when it only connects (Pi-only images have none):
         env += [("OPENCODE_BINARY", OC_PI_STUB), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]  # the connector's version
     flags, cenv = exec_env(env, {"OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD"})
     docker("exec", "-d", *flags, name, "sh", "-c",
@@ -2189,11 +2189,11 @@ def doctor_exec(d, what, path, hint):
 
 
 def tool_root(a):
-    return {"opencode": config_root, "claude": claude_root, "pi": pi_root}[TOOL](a)
+    return {"opencode": config_root, "claude": claude_root, "pi": pi_root}[a.tool](a)
 
 
 def tool_source(a):
-    return {"opencode": config_source, "claude": lambda _: "claude_config_dir / ~/.claude", "pi": pi_source}[TOOL](a)
+    return {"opencode": config_source, "claude": lambda _: "claude_config_dir / ~/.claude", "pi": pi_source}[a.tool](a)
 
 
 def config_source(a):
@@ -2222,11 +2222,11 @@ def doctor_project(d, a, docker_ok):
                   + (", ".join(os.path.relpath(h, root) for h, _ in config_entries(a)) or "nothing"))
         else:
             d.say("WARN", "config root", f"none found ({src})",
-                  "Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/" if TOOL == "pi" else
+                  "Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/" if a.tool == "pi" else
                   "opencode then runs with its defaults: no providers of yours; put opencode.jsonc in <jail>/opencode/")
-    for rel, hint in pi_stray(root) if TOOL == "pi" and root else []:
+    for rel, hint in pi_stray(root) if a.tool == "pi" and root else []:
         d.say("WARN", "pi config", f"{root / rel}: Pi does not read it", hint)
-    if TOOL == "pi" and root and (root / "settings.json").is_file():
+    if a.tool == "pi" and root and (root / "settings.json").is_file():
         f = root / "settings.json"
         try:
             st = json.loads(strip_jsonc(f.read_text()))
@@ -2257,7 +2257,7 @@ def doctor_project(d, a, docker_ok):
         rt = podman_runtime_problem() if not miss and rootless() and podman() else None
         if rt:
             d.say("FAIL", "gpu amd runtime", rt.split(": the GPU")[0], rt.split(". ", 1)[1])
-    for name in project_containers() if docker_ok else []:
+    for name in project_containers(a) if docker_ok else []:
         fp = subprocess.run([engine(), "inspect", "-f", '{{index .Config.Labels "openjail.fp"}}', name],
                             capture_output=True, text=True).stdout.strip()
         if fp != fingerprint(a):
@@ -2275,16 +2275,16 @@ def doctor_image(d, a):
           f"baked plugins: {(labels.get('openjail.plugins') or '').strip() or 'none or unknown'}; "
           f"Claude Code: {'yes' if labels.get('openjail.claude') == '1' else 'no'}; "
           f"Pi: {labels.get('openjail.pi.version', 'yes') if labels.get('openjail.pi') == '1' else 'no'}")
-    if TOOL == "claude" and labels.get("openjail.claude") != "1":
+    if a.tool == "claude" and labels.get("openjail.claude") != "1":
         d.say("FAIL", "image", "no Claude Code in it", "openjail build --claude")
-    if TOOL == "opencode" and opencode_version(labels) is None:
-        if not TOOL_FLAG and labels.get("openjail.pi") == "1":
+    if a.tool == "opencode" and opencode_version(labels) is None:
+        if not a.tool_flag and labels.get("openjail.pi") == "1":
             # a Pi-only image is built on purpose (openjail --pi build): not a problem unless opencode was asked for
             d.say("INFO", "image", "Pi only: no opencode in it", "openjail --pi ... runs Pi; openjail doctor --pi checks for it")
             return True
         d.say("FAIL", "image", "no opencode in it (Pi only)", "openjail --pi ... for Pi; openjail build for opencode")
         return False
-    if TOOL == "pi" and labels.get("openjail.pi") != "1":
+    if a.tool == "pi" and labels.get("openjail.pi") != "1":
         d.say("FAIL", "image", "no Pi in it", "openjail build --pi")
         return False
     return True
@@ -2584,7 +2584,7 @@ class ProbeError(Exception):
 def probe_container(a, role):
     """Yields (name, throwaway): this project's running container, else one started with the same options as `serve`
     and removed afterwards. Raises ProbeError when none can be started."""
-    running = project_containers()
+    running = project_containers(a)
     if running:
         yield running[0], False
         return
@@ -2639,9 +2639,9 @@ def doctor_in(d, a, name):
               "injected by ~/.docker/config.json 'proxies' or [env]")
     else:
         proxies = {}
-    if TOOL == "opencode":
+    if a.tool == "opencode":
         doctor_providers(d, a, name, proxies)
-    elif TOOL == "pi":
+    elif a.tool == "pi":
         doctor_pi_providers(d, a, name, proxies)
 
 
@@ -2825,7 +2825,7 @@ def audit_container(au, a, name, temp, info):
     mounts = c.get("Mounts") or []
     nets = list((c.get("NetworkSettings") or {}).get("Networks") or {})
     netmode = hc.get("NetworkMode") or ""
-    au.facts["container"] = {"name": name, "throwaway": temp, "image": cfg.get("Image"), "tool": TOOL,
+    au.facts["container"] = {"name": name, "throwaway": temp, "image": cfg.get("Image"), "tool": a.tool,
                              "role": (cfg.get("Labels") or {}).get("openjail.role")}
     au.text(f"container: {name} ({'throwaway, removed afterwards' if temp else 'running'}), image {cfg.get('Image')}, "
             f"role {cfg.get('Labels', {}).get('openjail.role')}\n")
@@ -2874,7 +2874,7 @@ def audit_container(au, a, name, temp, info):
                "a per-project network would isolate it (planned)")
     else:
         au.say("R5", "PART" if ports else "PASS", detail)
-    if not temp and TOOL == "opencode":
+    if not temp and a.tool == "opencode":
         st = subprocess.run([engine(), "exec", name, "opencode", "service", "status"], capture_output=True, text=True)
         if "0.0.0.0" in st.stdout + st.stderr:
             au.say("R5", "PART", "opencode service listens on all container addresses (set by `openjail web`)", "",
@@ -3101,14 +3101,14 @@ def image_facts(img, eng=None):
             "pi_extra": (lab.get("openjail.pi.extra") or "").split() if lab.get("openjail.pi") == "1" else None}
 
 
-def project_running(eng=None):
+def project_running(a, eng=None):
     """This project's containers (every tool) in an engine, with whether they run the current config."""
     out = []
     for n, lab, st in labelled(f"openjail.project={PRJ.hash}", eng=eng):
         r = subprocess.run([eng or engine(), "inspect", "-f", "{{.State.StartedAt}}", n], capture_output=True, text=True)
         tool = lab.get("openjail.tool") or "opencode"
         cur = None
-        if tool == TOOL:  # the fingerprint covers the active tool's config root
+        if tool == a.tool:  # the fingerprint covers the active tool's config root
             cur = lab.get("openjail.fp") == fingerprint(INFO_ARGS)
         out.append({"name": n, "engine": eng or engine(), "tool": tool, "role": lab.get("openjail.role", ""), "status": st,
                     "started": r.stdout.strip()[:19].replace("T", " "), "current_config": cur})
@@ -3125,21 +3125,21 @@ def cmd_info(a):
     info = {"format": "openjail-info/1"}
     toml = PRJ.jail / "config" / "openjail.toml" if PRJ.jail else None
     info["project"] = {"root": str(PRJ.root), "jail_dir": bool(PRJ.jail), "hash": PRJ.hash, "toml": str(toml) if toml else None,
-                       "tool": TOOL, "workspace": str(PRJ.workspace), "workdir": PRJ.workdir}
+                       "tool": a.tool, "workspace": str(PRJ.workspace), "workdir": PRJ.workdir}
     eng_ok = bool(shutil.which(engine()))
     ei = engine_info() if eng_ok else None
     info["engine"] = {"name": engine(), "version": (ei or {}).get("ServerVersion"), "usable": ei is not None,
                       "rootless": rootless() if ei else None, "chosen_by": ENGINE_WHY or "default", "other": other_engine()}
 
     base = data_dir() / PRJ.hash
-    home = base / TOOL_HOMES[TOOL]
+    home = base / TOOL_HOMES[a.tool]
     state = [*((h, base / h, HOME) for h in TOOL_HOMES.values()), ("tmp", base / "tmp", "/tmp")]
     users = {h: t for t, h in TOOL_HOMES.items()}
     info["state"] = {"dir": str(base), "exists": base.is_dir(), "dirs": [
         {"name": n, "host": str(p), "container": c, "exists": p.is_dir(), "used_by": users.get(n, "all"),
          **({"size": dir_size(p) if p.is_dir() else None} if a.sizes else {})}
         for n, p, c in state]}
-    if TOOL == "opencode":
+    if a.tool == "opencode":
         log = home / ".local/share/opencode/log/opencode.log"
         info["state"]["log"] = {"host": str(log), "exists": log.is_file()}
 
@@ -3187,9 +3187,9 @@ def cmd_info(a):
             img["project"] = {"dockerfile": True, "tag": tag, "built": built,
                               **({"facts": image_facts(tag)} if built else {})}
     info["image"] = img
-    run = project_running() if ei else []
+    run = project_running(a) if ei else []
     if ei and other_engine():
-        run += project_running(other_engine())
+        run += project_running(a, other_engine())
     info["running"] = run
     info["ports"] = [f"{b}:{h} -> {p}" for b, h, p in parse_ports(PRJ.cfg.get("ports"))]
     oc = chamber_cfg(check=False)
@@ -3630,14 +3630,14 @@ def cmd_import(a):
 def cmd_exec(a):
     if not a.rest:
         sys.exit("usage: openjail exec COMMAND [ARGS...]")
-    name = pick(None, follow=True)
+    name = pick(a, None, follow=True)
     check_fingerprint(a, name)
     go(["exec", *(["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]), "-w", PRJ.workdir,
         name, *a.rest])
 
 
 def cmd_bash(a):
-    name = pick(a.name, follow=True)
+    name = pick(a, a.name, follow=True)
     check_fingerprint(a, name)
     go(["exec", "-it", "-w", PRJ.workdir, name, "bash"])
 
@@ -5107,6 +5107,7 @@ def build_parser():
     p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     p.add_argument("--version", action=VersionAction)
+    p.set_defaults(tool="opencode", tool_flag=False)  # see set_tool
     s = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, f, help, project=True, **kw):
@@ -5276,6 +5277,22 @@ def split_command(p, argv):
     return argv, []
 
 
+def set_tool(a):
+    """a.tool and a.tool_flag from --claude/--pi and the claude/pi subcommands (the parser's defaults: opencode,
+    not chosen)."""
+    a.tool, a.tool_flag = "opencode", bool(a.claude or a.pi or a.cmd in ("claude", "pi"))
+    if (a.claude or a.cmd == "claude") and (a.pi or a.cmd == "pi"):
+        sys.exit("--claude and --pi: choose one")
+    if a.claude or a.cmd == "claude":
+        a.tool = "claude"
+        if a.cmd in OPENCODE_ONLY:
+            sys.exit(f"`{a.cmd}` is opencode-only (not available with --claude)")
+    if a.pi or a.cmd == "pi":
+        a.tool = "pi"
+        if a.cmd in OPENCODE_ONLY - {"export"}:  # an export is the image: Pi's runs offline
+            sys.exit(f"`{a.cmd}` is opencode-only (not available with --pi)")
+
+
 def main():
     global DRY, PRJ
     p = build_parser()
@@ -5289,18 +5306,7 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
-    global TOOL, TOOL_FLAG
-    TOOL_FLAG = bool(a.claude or a.pi or a.cmd in ("claude", "pi"))
-    if (a.claude or a.cmd == "claude") and (a.pi or a.cmd == "pi"):
-        sys.exit("--claude and --pi: choose one")
-    if a.claude or a.cmd == "claude":
-        TOOL = "claude"
-        if a.cmd in OPENCODE_ONLY:
-            sys.exit(f"`{a.cmd}` is opencode-only (not available with --claude)")
-    if a.pi or a.cmd == "pi":
-        TOOL = "pi"
-        if a.cmd in OPENCODE_ONLY - {"export"}:  # an export is the image: Pi's runs offline
-            sys.exit(f"`{a.cmd}` is opencode-only (not available with --pi)")
+    set_tool(a)
     if a.needs_project:
         start = Path(a.project).expanduser() if a.project else Path.cwd()
         if not start.is_dir():

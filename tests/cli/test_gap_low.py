@@ -39,12 +39,10 @@ class TestFingerprintPiSettingsUnderOpencode(OpenjailUnit):
         cfg.mkdir()
         (cfg / "opencode.jsonc").write_text("{}\n")
         with mock.patch.dict(os.environ, {"OPENJAIL_PI_CONFIG_DIR": str(pi_dir)}):
-            self.mod.TOOL = "opencode"
             a = self.parse("--config-dir", str(cfg), "serve")
             before = self.mod.fingerprint(a)
             (pi_dir / "settings.json").write_text('{"theme": "b"}\n')
             self.assertEqual(self.mod.fingerprint(a), before)  # opencode: the pi folder is not its config root
-            self.mod.TOOL = "pi"
             b = self.parse("--pi", "serve")  # no --config-dir: pi_root is the OPENJAIL_PI_CONFIG_DIR folder
             pi_before = self.mod.fingerprint(b)
             (pi_dir / "settings.json").write_text('{"theme": "c"}\n')
