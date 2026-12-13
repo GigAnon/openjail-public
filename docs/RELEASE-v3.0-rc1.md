@@ -102,6 +102,9 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   (503 `backend_failed`) now carries `Retry-After` too. `vram_check = false` in `[gate]` turns the check off.
 - **The gate refuses requests from web pages** (any request with an `Origin` header): its ports have no
   authentication, and a page open in a browser on the host could otherwise pause or unload it.
+- **`openjail llm bench --chat`**: one long answer asked from the running server, with the model as configured
+  (speculative decoding included), from an empty context and from fuller ones (`--fill 0,50%`): prefill and
+  generation speed as a harness sees them.
 - **`openjail llm bench`** passes the model's environment through the engine's environment, like `[env]`.
 
 ### Project
