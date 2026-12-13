@@ -95,6 +95,11 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - Benchmarks (`llm/BENCHMARKS.md`) for tensor split on two and three cards and for a single card; a design note for a
   router in front of several endpoints (`llm/ROUTER.md`, nothing implemented).
 
+- **A model that does not fit in the GPU memory** is answered with 503 `insufficient_vram` and a `Retry-After`
+  header, instead of a failed start and a 30 s wait: the gate remembers what each model's load took, does not start
+  one that cannot fit while something else holds the GPU, and loads it at the first request once the memory is free.
+  After a load that did run out of memory, it retries as soon as memory was freed. The backoff answer
+  (503 `backend_failed`) now carries `Retry-After` too. `vram_check = false` in `[gate]` turns the check off.
 - **The gate refuses requests from web pages** (any request with an `Origin` header): its ports have no
   authentication, and a page open in a browser on the host could otherwise pause or unload it.
 - **`openjail llm bench`** passes the model's environment through the engine's environment, like `[env]`.

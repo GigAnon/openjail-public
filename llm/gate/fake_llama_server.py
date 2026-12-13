@@ -7,6 +7,7 @@ Behaviour is set through the environment (the gate's child inherits it):
     FAKE_LLAMA_RECORD        file: one JSON line per event (start, request, done, aborted, term)
     FAKE_LLAMA_LOAD_DELAY    seconds /health answers 503 before 200
     FAKE_LLAMA_EXIT          exit at once with this code (a model that fails to load)
+    FAKE_LLAMA_EXIT_MESSAGE  what it prints before that exit (default: a CUDA out-of-memory error and the assert after it)
     FAKE_LLAMA_CRASH_AFTER   seconds after start: die with code 3
     FAKE_LLAMA_IGNORE_TERM   1: ignore SIGTERM (the gate must SIGKILL)
     FAKE_LLAMA_DEVICES       --list-devices output lines, ";"-separated; "none": no device (default: one fake GPU)
@@ -56,9 +57,12 @@ def main():
         env={k: os.environ.get(k) for k in (os.environ.get("FAKE_LLAMA_ENV") or "").split(",") if k})
     print("0.00.001 I srv  llama_server: initializing ...", flush=True)
     if os.environ.get("FAKE_LLAMA_EXIT"):
-        print("0.38.900 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 720.00 MiB on device 1: "
-              "cudaMalloc failed: out of memory", flush=True)
-        print("/src/ggml/src/ggml-backend-meta.cpp:1856: GGML_ASSERT(meta_buf_ctx->bufs[i]) failed", flush=True)
+        if os.environ.get("FAKE_LLAMA_EXIT_MESSAGE"):
+            print(os.environ["FAKE_LLAMA_EXIT_MESSAGE"], flush=True)
+        else:
+            print("0.38.900 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 720.00 MiB on device 1: "
+                  "cudaMalloc failed: out of memory", flush=True)
+            print("/src/ggml/src/ggml-backend-meta.cpp:1856: GGML_ASSERT(meta_buf_ctx->bufs[i]) failed", flush=True)
         sys.exit(int(os.environ["FAKE_LLAMA_EXIT"]))
     ready_at = time.monotonic() + float(os.environ.get("FAKE_LLAMA_LOAD_DELAY") or 0)
 

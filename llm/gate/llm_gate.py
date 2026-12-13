@@ -77,6 +77,11 @@ running on the CPU).
 llama-server's output goes through the gate to the container log; its last error lines are quoted in
 /gate/status backend.last_error when it fails.
 
+A load that fails is retried by the next request after [gate] failure_backoff seconds (503 backend_failed with
+Retry-After until then). Out of GPU memory is its own case, 503 insufficient_vram: after such a failure the retry
+comes as soon as memory was freed, and a model whose last load took more memory than is free now is not started
+at all (vram_check, on by default; POST /gate/load starts it regardless).
+
 Requires Python 3.11+ and aiohttp.
 """
 
@@ -192,7 +197,7 @@ FORBIDDEN_ARGS = {
 
 GATE_KEYS = {
     "default_state", "default_ttl", "idle_unload", "load_timeout", "drain_timeout", "stop_timeout",
-    "stall_log", "max_body_mib", "connect_timeout", "failure_backoff", "extra_paths",
+    "stall_log", "max_body_mib", "connect_timeout", "failure_backoff", "extra_paths", "vram_check",
 }
 
 
@@ -280,6 +285,7 @@ class Settings:
     max_body: int = 64 * 1024 * 1024
     connect_timeout: float = 10.0
     failure_backoff: float = 30.0
+    vram_check: bool = True
     allowed: frozenset = frozenset(DEFAULT_ALLOWED)
     listen: str = "0.0.0.0"
     data_port: int = 11435
@@ -656,6 +662,10 @@ def load_settings(path: str | os.PathLike, env=None) -> Settings:
     for key in ("load_timeout", "drain_timeout", "stop_timeout", "connect_timeout", "failure_backoff"):
         if key in gate:
             setattr(s, key, _number(gate[key], f"[gate] {key}", minimum=0.1 if key != "failure_backoff" else 0.0))
+    if "vram_check" in gate:
+        if not isinstance(gate["vram_check"], bool):
+            raise ConfigError("[gate] vram_check must be true or false")
+        s.vram_check = gate["vram_check"]
     if "max_body_mib" in gate:
         s.max_body = int(_number(gate["max_body_mib"], "[gate] max_body_mib", 1) * 1024 * 1024)
     if "extra_paths" in gate:
@@ -793,8 +803,8 @@ def instance_warnings(s: Settings, env) -> list[str]:
 
 
 RELOADABLE = ("models", "default_model", "command", "server_args", "default_ttl", "idle_unload", "load_timeout",
-              "drain_timeout", "stop_timeout", "stall_log", "connect_timeout", "failure_backoff", "allowed",
-              "instances", "warnings")
+              "drain_timeout", "stop_timeout", "stall_log", "connect_timeout", "failure_backoff", "vram_check",
+              "allowed", "instances", "warnings")
 
 
 def refresh_settings(s: Settings) -> bool:
@@ -893,6 +903,11 @@ def gpu_readings() -> list[dict]:
     return amd_gpus(os.environ.get("OPENJAIL_LLM_SYSFS", "/sys")) or nvidia_gpus()
 
 
+def describe_free(free: dict) -> str:
+    return ("free now: " + ", ".join(f"{mib / 1024:.1f} GiB on GPU {g}" for g, mib in free.items())
+            if free else "the GPU memory cannot be read here")
+
+
 # ============================================================================
 # Gate state (pause leases)
 # ============================================================================
@@ -968,11 +983,28 @@ class GateState:
 # ============================================================================
 
 class BackendError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, retry_after: Optional[float] = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.retry_after = retry_after  # seconds after which the same request is worth sending again
+
+
+# llama-server's words for a GPU allocation that did not fit (CUDA, HIP/ROCm, Vulkan)
+VRAM_ERROR = re.compile(r"out of memory|OutOfDeviceMemory|OutOfMemory|cudaMalloc failed|failed to allocate\b.*\bbuffer", re.I)
+VRAM_RETRY = 5.0          # what a client is told to wait when the GPU memory is held by something else
+VRAM_FREED_MIB = 1024     # free memory gained on a GPU since a failed load that makes an early retry worth it
+
+
+def vram_free() -> dict:
+    """{GPU (PCI address): free MiB}, for the GPUs whose memory can be read."""
+    out = {}
+    for g in gpu_readings():
+        total, used = g.get("vram_total_mib"), g.get("vram_used_mib")
+        if g.get("pci") and total is not None and used is not None:
+            out[g["pci"]] = total - used
+    return out
 
 
 class Backend:
@@ -993,6 +1025,8 @@ class Backend:
         self.load_seconds: Optional[float] = None
         self.last_error: Optional[str] = None
         self.failed_at: Optional[float] = None
+        self.failed_vram: Optional[dict] = None   # after a load that ran out of GPU memory: the free MiB per GPU then
+        self.vram_need: dict = {}                 # model -> {GPU: MiB its load took}, the smallest seen
         self.loads = 0
         self._op_lock = asyncio.Lock()
         self._load_task: Optional[asyncio.Task] = None
@@ -1077,6 +1111,8 @@ class Backend:
             "load_seconds": round(self.load_seconds, 1) if self.load_seconds is not None else None,
             "loads": self.loads,
             "last_error": self.last_error,
+            "last_error_kind": ("insufficient_vram" if self.failed_vram is not None else "other") if self.phase == "failed" else None,
+            "vram_need_mib": self.vram_need.get(self.model) if self.model else None,
             "devices": self.devices,
             "props": self.props if self.phase == "ready" else None,
             "config_changed": self.config_changed(),
@@ -1106,12 +1142,25 @@ class Backend:
                 if self.preferred not in self.models:
                     self.preferred = None
                 target = name or self.preferred or self.inst.default_model
-                if (not explicit and self.phase == "failed" and self.failed_at is not None
-                        and target == self.model
-                        and time.monotonic() - self.failed_at < self.s.failure_backoff):
-                    raise BackendError(503, "backend_failed",
-                                       f"llama-server failed recently ({self.last_error}); retry later or "
-                                       "POST /gate/load to retry now")
+                left = (self.s.failure_backoff - (time.monotonic() - self.failed_at)
+                        if self.phase == "failed" and self.failed_at is not None and target == self.model else 0)
+                if not explicit and left > 0:
+                    if self.failed_vram is None:
+                        raise BackendError(503, "backend_failed",
+                                           f"llama-server failed recently ({self.last_error}); retried at the first "
+                                           f"request in {left:.0f} s, or POST /gate/load to retry now", retry_after=left)
+                    # out of GPU memory: wait out the backoff, unless memory was freed since
+                    now = vram_free()
+                    if not any(now.get(g, 0) - was >= VRAM_FREED_MIB for g, was in self.failed_vram.items()):
+                        raise BackendError(503, "insufficient_vram",
+                                           f"{target} did not fit in the GPU memory that was free ({self.last_error}); "
+                                           f"{describe_free(now)}. Retried at the first request in {left:.0f} s, or "
+                                           "sooner once memory is freed; POST /gate/load retries now",
+                                           retry_after=min(left, VRAM_RETRY))
+                if not explicit and self.s.vram_check and not self.alive():
+                    short = self.vram_short(target)
+                    if short:
+                        raise BackendError(503, "insufficient_vram", short, retry_after=VRAM_RETRY)
                 self._load_target = target
                 self._load_task = asyncio.create_task(self._load(target))
                 self._load_task.add_done_callback(_retrieve)
@@ -1124,6 +1173,24 @@ class Backend:
                     # the load was cancelled by an unload, not this waiter
                     raise BackendError(503, "load_cancelled", "the model load was cancelled by an unload")
                 raise
+
+    def vram_short(self, target: str) -> Optional[str]:
+        """Why loading `target` now would run out of GPU memory, from what its last load took; None when it should
+        fit or nothing is known (never loaded since the gate started, or no readable GPU memory). Nothing is started
+        and nothing is marked failed: the next request checks again."""
+        need, free = self.vram_need.get(target), vram_free()
+        if not need or not free:
+            return None
+        for gpu, mib in need.items():
+            if mib >= 512 and gpu in free and free[gpu] < 0.9 * mib:
+                msg = (f"{target} needs about {mib / 1024:.1f} GiB on GPU {gpu} (what its last load took) and "
+                       f"{free[gpu] / 1024:.1f} GiB are free there: something else holds the rest. Not loaded; "
+                       "checked again at the next request (POST /gate/load loads regardless)")
+                if not self.history or self.history[-1].get("event") != "vram_wait":
+                    self.event("vram_wait", model=target, detail=msg)
+                    log.warning("%s%s", self.tag, msg)
+                return msg
+        return None
 
     async def stop(self, reason: str = "requested") -> Optional[str]:
         """Stop llama-server (SIGTERM, then SIGKILL after stop_timeout). Returns the model that was
@@ -1171,6 +1238,7 @@ class Backend:
                 raise
             self._out.clear()
             self._oom_before = cgroup_memory()["oom_kill"]
+            free_before = vram_free()
             try:
                 # output through the gate (to the container log, line by line), so that the last error lines can be
                 # quoted in last_error
@@ -1192,8 +1260,20 @@ class Backend:
                 raise
             except BackendError as e:
                 await self._kill("load failed")
+                if VRAM_ERROR.search(e.message):
+                    free = vram_free() or free_before
+                    self._failed(e.message, vram=free_before)
+                    raise BackendError(503, "insufficient_vram",
+                                       f"{target} did not fit in the GPU memory that was free: {e.message}. "
+                                       f"{describe_free(free)}. Retried at the first request in "
+                                       f"{self.s.failure_backoff:.0f} s, or sooner once memory is freed",
+                                       retry_after=min(self.s.failure_backoff, VRAM_RETRY))
                 self._failed(e.message)
                 raise
+            took = {g: round(was - vram_free().get(g, was)) for g, was in free_before.items()}
+            took = {g: max(0, n) for g, n in took.items()}
+            known = self.vram_need.get(target)
+            self.vram_need[target] = {g: min(n, known.get(g, n)) for g, n in took.items()} if known else took
             self.ready_at = time.monotonic()
             self.load_seconds = self.ready_at - self.started_at
             self.phase = "ready"
@@ -1309,7 +1389,8 @@ class Backend:
         self.devices = devices
         log.info("%sdevices seen by llama-server: %s", self.tag, "; ".join(devices))
 
-    def _failed(self, msg: str) -> None:
+    def _failed(self, msg: str, vram: Optional[dict] = None) -> None:
+        self.failed_vram = vram
         if self.phase != "failed" or self.last_error != msg:
             self.history.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "failed", "model": self.model,
                                  "detail": msg})
@@ -1776,8 +1857,14 @@ class Gate:
 
     @staticmethod
     def backend_error(inst: Instance, e: BackendError) -> web.Response:
-        return json_response(e.status, {"error": e.code, "message": e.message, "state": inst.state.state,
-                                        "instance": inst.name, "backend": inst.backend.status()})
+        body = {"error": e.code, "message": e.message, "state": inst.state.state,
+                "instance": inst.name, "backend": inst.backend.status()}
+        if e.retry_after is None:
+            return json_response(e.status, body)
+        wait = max(1, math.ceil(e.retry_after))
+        r = json_response(e.status, {**body, "retry_after": wait})
+        r.headers["Retry-After"] = str(wait)
+        return r
 
     async def load_response(self, inst: Instance, target: str, previous: Optional[str] = None,
                             drain_timeout: Optional[float] = None) -> web.Response:
