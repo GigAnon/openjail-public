@@ -5267,7 +5267,9 @@ def llm_bench_chat(a, c, spec):
     print(f"\n{'task':<6} {'fill':>8} {'prompt tok':>11} {'prefill t/s':>12} {'answer tok':>11} {'generation t/s':>15} {'drafts ok':>10} {'wall s':>8}")
     for r in results:
         acc = f"{100 * r['draft_accepted'] / r['draft_n']:.0f}%" if r.get("draft_n") else "-"
-        print(f"{r['task']:<6} {r['fill']:>8} {num(r['prompt_tokens'], 'd'):>11} {num(r['prompt_per_second'], '.1f'):>12} "
+        # a prompt of a few dozen tokens says nothing about prefill speed: shown from 1000 tokens on
+        prefill = r["prompt_per_second"] if (r["prompt_tokens"] or 0) >= 1000 else None
+        print(f"{r['task']:<6} {r['fill']:>8} {num(r['prompt_tokens'], 'd'):>11} {num(prefill, '.1f'):>12} "
               f"{num(r['generated_tokens'], 'd'):>11} {num(r['generation_per_second'], '.1f'):>15} {acc:>10} "
               f"{r['wall_seconds']:>8.1f}")
     if any(r["finish_reason"] == "length" for r in results):

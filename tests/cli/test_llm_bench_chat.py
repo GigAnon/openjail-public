@@ -116,6 +116,9 @@ class BenchChat(unittest.TestCase):
         self.assertEqual(res[0]["generation_per_second"], 100.0)
         self.assertIn("75%", out)  # drafts accepted
         self.assertIn("generation t/s", out)
+        empty_row, half_row = [l.split() for l in out.splitlines() if l.startswith("code ")]
+        self.assertEqual(empty_row[3], "-")  # prefill speed of a prompt of a few tokens is not shown
+        self.assertEqual(half_row[3], "2000.0")
         self.assertIn("speculative decoding (MTP) on", err)
 
     def test_fill_takes_token_counts_and_leaves_room_for_the_answer(self):
