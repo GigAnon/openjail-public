@@ -1,6 +1,6 @@
 """Unit cases 1, 8 and 18 of tests/cli/INVENTORY.md (section 8): openjail's functions, called in-process.
 
-The script is loaded fresh for every test (no import side effects), so module globals such as DRY, TOOL or PRJ
+The script is loaded fresh for every test (no import side effects), so module globals such as DRY or PRJ
 never leak between tests and need no reset.
 """
 import argparse
@@ -60,8 +60,12 @@ class OpenjailUnit(unittest.TestCase):
         (jail / "workspace").mkdir()
         return jail
 
-    def parse(self, *argv):
-        return self.mod.build_parser().parse_args(list(argv))
+    def parse(self, *argv, tool=None):
+        a = self.mod.build_parser().parse_args(list(argv))
+        self.mod.set_tool(a)  # a.tool from --claude/--pi, as main() does
+        if tool:
+            a.tool = tool
+        return a
 
 
 class TestC1ParserAcceptsEverySubcommand(OpenjailUnit):
@@ -142,8 +146,7 @@ class TestC8SlugPhashAndContainerName(OpenjailUnit):
         cases = (("opencode", "openjail-"), ("claude", "openjail-claude-"), ("pi", "openjail-pi-"))
         for tool, prefix in cases:
             with self.subTest(tool=tool):
-                self.mod.TOOL = tool
-                r = self.mod.run_args(self.parse("serve"), "server", detach=True)
+                r = self.mod.run_args(self.parse("serve", tool=tool), "server", detach=True)
                 name = r[r.index("--name") + 1]
                 self.assertRegex(name, rf"^{prefix}my-project-2-[0-9a-f]{{4}}$")
                 labels = [r[i + 1] for i, x in enumerate(r[:-1]) if x == "--label"]
@@ -208,7 +211,6 @@ class TestC18Fingerprint(OpenjailUnit):
         pi_dir = self.base / "pi"
         pi_dir.mkdir()
         (pi_dir / "settings.json").write_text('{"theme": "a"}\n')
-        self.mod.TOOL = "pi"
         a = self.parse("--pi", "--config-dir", str(pi_dir), "serve")
         before = self.mod.fingerprint(a)
         (pi_dir / "settings.json").write_text('{"theme": "b"}\n')

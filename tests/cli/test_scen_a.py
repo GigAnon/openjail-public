@@ -618,7 +618,7 @@ class TestC43Web(Scen):
                 exc = None
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     try:
-                        mod.cmd_web(argparse.Namespace(name=None))
+                        mod.cmd_web(argparse.Namespace(name=None, tool="opencode", tool_flag=False))
                     except SystemExit as e:
                         exc = e
         return out.getvalue(), err.getvalue(), exc

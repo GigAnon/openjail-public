@@ -108,8 +108,8 @@ class BuildChecksum(unittest.TestCase):
 
     def test_refused_for_a_pi_only_build(self):
         mod = self.mod
-        mod.TOOL = "pi"
         a = mod.build_parser().parse_args(["--pi", "build", "--opencode-sha256", "0" * 64])
+        mod.set_tool(a)
         with mock.patch.object(mod, "fetch") as f, self.assertRaises(SystemExit) as cm:
             mod.cmd_build(a)
         self.assertIn("--opencode-sha256", str(cm.exception))
