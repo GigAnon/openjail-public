@@ -47,7 +47,7 @@ USER_NAME = "ojtestuser"
 # [limits] written into every config that does not set its own [limits] table: the defaults come from the host's RAM
 # and CPUs, which would make the output differ between machines.
 FIXED_LIMITS = '\n[limits]\nmemory = "8g"\nmemory_swap = "8g"\ncpus = 2\npids = 4096\n'
-CASE_KEYS = {"name", "args", "toml", "files", "copy", "env", "cwd", "expect_rc", "note"}
+CASE_KEYS = {"name", "args", "toml", "files", "copy", "env", "cwd", "expect_rc", "note", "min_python"}
 
 
 def load_cases(path=CASES_FILE):
@@ -174,6 +174,7 @@ def normalise(text):
     text = re.sub(rf"\b{project_hash()}\b", "<HASH>", text)  # the project hash: data dir, labels
     text = re.sub(r'(hash[": ]+|openjail/)[0-9a-f]{8}\b', r"\1<HASH>", text)  # other projects' hashes (plain dirs)
     text = re.sub(r"openjail\.fp=[0-9a-f]{10}\b", "openjail.fp=<FP>", text)  # covers the sandbox path too
+    text = re.sub(r"(?m)\}\n +\.\.\.$", "} ...", text)  # argparse before 3.13 wraps the usage line's last "..."
     text = re.sub(r"(?m)^ +[~^ ]*[~^][~^ ]*\n", "", text)  # traceback caret lines (their layout differs by version)
     text = re.sub(r"(, line )\d+(, in )", r"\1<N>\2", text)  # traceback frames: no script line numbers
     text = re.sub(r"/[^\s\"']*/python3\.\d+/", "<PYLIB>/", text)
@@ -202,6 +203,11 @@ def render(case):
     return result.returncode, f"rc={result.returncode}\n{out}"
 
 
+def too_old(case):
+    """A case whose output depends on the Python version (argparse's help layout) names the oldest one it fits."""
+    return tuple(int(x) for x in case.get("min_python", "0").split(".")) > sys.version_info[:2]
+
+
 def check_case(case):
     """(ok, message). The message is a unified diff when the snapshot differs."""
     name = case["name"]
@@ -225,7 +231,7 @@ def main(argv=None):
     ap.add_argument("--update", action="store_true", help="rewrite the expected files; delete stale ones")
     a = ap.parse_args(argv)
     cases = load_cases()
-    selected = [c for c in cases if a.k is None or a.k in c["name"]]
+    selected = [c for c in cases if (a.k is None or a.k in c["name"]) and not too_old(c)]
     if a.update:
         EXPECTED.mkdir(parents=True, exist_ok=True)
         bad = []
