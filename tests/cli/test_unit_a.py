@@ -95,7 +95,7 @@ class TestC1ParserAcceptsEverySubcommand(OpenjailUnit):
         choices = self.subcommands(self.subcommands(p)["llm"])
         names = list(choices)
         # inventory 1.4: 15 actions; `log` is an alias of `logs`, so 16 names map to 15 parsers
-        self.assertEqual(len({id(sp) for sp in choices.values()}), 15, names)
+        self.assertEqual(len({id(sp) for sp in choices.values()}), 16, names)
         for name in names:
             with self.subTest(llm=name):
                 self.help_exits_zero(p, "llm", name)

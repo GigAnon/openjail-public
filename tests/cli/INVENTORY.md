@@ -22,7 +22,7 @@ Verified by running the script (docker absent, `OPENJAIL_ENGINE=docker`, scratch
 
 `main` quirk (L4861-4864): argv is cut at the FIRST token equal to `opencode|claude|pi|exec` anywhere in argv; the remainder goes to `a.rest`. Verified: `openjail -C pi serve` fails ("the following arguments are required: cmd"); `-e pi`, `--image exec`, `llm bench pi -p 5` mis-split the same way.
 
-### 1.1 Subcommands (28 top-level + 15 under `llm`; `needs_project=False` marked NP)
+### 1.1 Subcommands (28 top-level + 16 under `llm`; `needs_project=False` marked NP)
 
 Legend DRY: **Y** = engine calls printed, no engine contact; **P** = partial; **N** = ignores `--dry-run` (real engine/FS). RUN = needs running-container state.
 
