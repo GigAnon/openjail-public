@@ -7,6 +7,7 @@ llm gc: LLM images that no container uses, that the config does not name and tha
 """
 import json
 import os
+import re
 import sys
 import time
 import unittest
@@ -173,6 +174,26 @@ class TestLlmGc(GcCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("v1.1.0", r.stdout)
         self.assertIn("b12124-cuda12.8.1", r.stdout)
+
+    def test_the_image_the_config_names_is_kept_in_a_dry_run_and_in_a_real_one(self):
+        cfg = Path(self._tmp.name) / "llm.toml"
+        models = Path(self._tmp.name) / "models"
+        models.mkdir()
+        r = self.oj("llm", "init", str(cfg))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = re.sub(r"(?m)^#? *(image|models_dir) *=.*\n", "", cfg.read_text())  # the template's own lines
+        self.assertIn("\n[container]\n", text)
+        cfg.write_text(text.replace("\n[container]\n", '\n[container]\nimage = "openjail/llm:b12124-cuda12.8.1"\n'
+                                    f'models_dir = "{models}"\n', 1))
+        self.env["OPENJAIL_LLM_CONFIG"] = str(cfg)
+        for args in (("--dry-run", "llm", "gc"), ("llm", "gc", "--yes")):
+            r = self.oj(*args)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertNotIn("is not known", r.stderr)
+            self.assertNotIn("b12124-cuda12.8.1", r.stdout)
+            self.assertIn("v1.1.0-rocm10.0.0", r.stdout)
+        self.assertIn("localhost/openjail/llm:b12124-cuda12.8.1", self.refs(self.pstate))
 
     def test_nothing_to_remove(self):
         self.set_state(self.pstate, {"localhost/openjail/llm:rocm": img(1, **{"openjail.llm": "1"})})
