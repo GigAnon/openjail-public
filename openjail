@@ -4243,12 +4243,16 @@ def llm_gate_check(image=None):
 def cmd_llm_gc(a):
     """Remove the LLM images that are not current, on both engines: kept are the images a container uses (the running
     server's), the one the config names, and those the moving tags (openjail/llm:rocm, :cuda, ...) point at."""
-    configured = None
+    global DRY
+    configured, dry, why = None, DRY, ""
+    DRY = False  # reading the config changes nothing: a dry run needs the image it names as much as a real one
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            configured = llm_config()["image"]
-    except SystemExit:
-        pass
+            configured = llm_config()[2]["image"]
+    except SystemExit as e:
+        why = str(e.code)
+    finally:
+        DRY = dry
     backends = set(LLM_BACKEND.values())
     plan, unreachable = {}, {}
     for e in filter(None, (engine(), other_engine())):
@@ -4271,7 +4275,7 @@ def cmd_llm_gc(a):
         plan[e] = items
     print("LLM images that are not current (not used by a container, not the config's, not behind a moving tag):")
     if configured is None:
-        print("  note: the LLM config could not be read, so the image it names is not known", file=sys.stderr)
+        print(f"  note: the image the LLM config names is not known ({why})", file=sys.stderr)
     sys.exit(1 if remove_images(a, plan, unreachable, "  none") else 0)
 
 
