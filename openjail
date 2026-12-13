@@ -3672,11 +3672,20 @@ def cmd_trust(a):
 
 
 def dir_size(p):
-    total = 0
-    for root, _dirs, files in os.walk(p):
-        for f in files:
-            with contextlib.suppress(OSError):
-                total += (Path(root) / f).lstat().st_size
+    """Bytes of the files under p (their sizes, links not followed). scandir with the entries' own stat: a walk that
+    builds a path object per file takes several times longer on a home with hundreds of thousands of files."""
+    total, todo = 0, [p]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                for e in it:
+                    with contextlib.suppress(OSError):
+                        if e.is_dir(follow_symlinks=False):
+                            todo.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+        except OSError:
+            pass
     return total
 
 
@@ -3757,7 +3766,8 @@ def cmd_uninstall(a):
         print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
     print("directories (yours):")
     for p, what, keep in dirs:
-        print(f"  {p}  {human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""))
+        print(f"  {p}  ", end="", flush=True)  # the path first: measuring a large home takes a moment
+        print(f"{human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""), flush=True)
     llm_models = None
     with contextlib.suppress(SystemExit, OSError, tomllib.TOMLDecodeError):
         if llm_source():
