@@ -197,6 +197,18 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   speculative decoding and no projector: MTP gains do not show there, compare like with like.
   `--batched 1,2,4` runs `llama-batched-bench` instead (same model setup, same GPU sampling): prefill and aggregate
   generation with 1, 2 and 4 concurrent sequences, the multi-session behaviour `llama-bench` cannot show.
+- **`openjail llm bench --chat [MODEL] [--task code] [--fill 0,50%] [--max-tokens 1500]`**: a number a user of a
+  coding agent can relate to, not a precise benchmark. It asks the running server (nothing is paused or unloaded) for
+  one long answer, with the model as configured: its template, its sampling and speculative decoding (`mtp`), which
+  `llama-bench` leaves out. `--task code` (default) asks for a Python module with its tests, from a context filled
+  with Python-looking code; `--task lorem` asks for paragraphs of lorem ipsum, from prose (`code,lorem` for both).
+  Each is asked once from an empty context, then from fuller ones: `--fill` takes prompt sizes in tokens or as a
+  share of the context one slot has (default `0,50%`). The filler does not repeat itself and is sized with the
+  model's own tokenizer through a short first request, which also loads the model. The table gives, per task and
+  fill level, the prompt size the server counted, the prefill speed (the prompt cache is off: the whole prompt is
+  processed), the generation speed, the share of drafted tokens accepted and the wall time; `-r N` repeats each
+  level. Lorem ipsum is easy to predict, so its drafts are accepted more often than on real work; code is closer to
+  what an agent writes. Requests from other clients during the run share the server and lower the numbers.
 
 ## Not done yet
 

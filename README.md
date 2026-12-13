@@ -150,6 +150,7 @@ openjail llm config [pull|push FILE|rollback]          # its config, in a volume
 openjail llm pause|resume|unload|load                 # its gate: pause inference, free the GPUs, (re)load a model
 openjail llm config|reload|history                    # model command lines and warnings; apply config edits; lifecycle
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
+openjail llm bench --chat [MODEL] [--fill 0,50%]      # code written by the running server (MTP included), from an empty and a half-full context
 openjail llm gc                                       # remove the LLM images that are not current (older versions, untagged leftovers)
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
 openjail uninstall                                    # list what openjail put on this host (sizes; Docker and Podman when both are installed), remove it on confirmation

@@ -5061,6 +5061,224 @@ def batched_bench_args(bench_args, a):
     return out + ["-c", str(ctx), "-npp", a.prompt, "-ntg", a.gen, "-npl", a.batched, "--output-format", "jsonl"]
 
 
+def bench_print_gpus(gpus):
+    if gpus:
+        print()
+    for pci, g in gpus.items():
+        bits = [f"hotspot max {g['temp_junction_max_c']:.0f}°C" if "temp_junction_max_c" in g else None,
+                f"edge max {g['temp_edge_max_c']:.0f}°C" if "temp_edge_max_c" in g else None,
+                f"power mean {g['power_mean_w']:.0f} W (max {g['power_max_w']:.0f})" if "power_mean_w" in g else None,
+                f"clock mean {g['sclk_mean_mhz']} MHz (min {g['sclk_min_mhz']:.0f})" if "sclk_mean_mhz" in g else None]
+        print(f"{pci}: " + ", ".join(x for x in bits if x) + f"  ({g['busy_samples']} busy samples)")
+
+
+def bench_save(c, spec, started, samples, gpus, what):
+    """A benchmark's results with their provenance (image, model, environment, GPU samples), as JSON."""
+    ddir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "openjail" / "llm-bench"
+    ddir.mkdir(parents=True, exist_ok=True)
+    out_file = ddir / f"{time.strftime('%Y%m%d-%H%M%S')}-{spec['model']}.json"
+    image_id = subprocess.run([engine(), "inspect", "-f", "{{.Image}}", LLM_NAME], capture_output=True,
+                              text=True).stdout.strip()
+    out_file.write_text(json.dumps({
+        "started": started, "host": os.uname().nodename, "image": c["image"], "image_id": image_id,
+        "model": spec["model"], "instance": spec.get("instance"), **what,
+        "env": spec["env"], "container_env": c["env"], "gpus": gpus,
+        "gpu_samples": [{"t": round(t, 1), "gpus": g} for t, g in samples]}, indent=1))
+    print(f"\nsaved: {out_file}")
+
+
+LOREM = ("lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore "
+         "magna aliqua enim ad minim veniam quis nostrud exercitation ullamco laboris nisi aliquip ex ea commodo "
+         "consequat duis aute irure in reprehenderit voluptate velit esse cillum fugiat nulla pariatur excepteur sint "
+         "occaecat cupidatat non proident sunt culpa qui officia deserunt mollit anim id est laborum").split()
+CODE_WORDS = ("config cache request response session token buffer queue worker retry timeout handler parser index "
+              "record batch stream event state path node entry result user job lock file header payload schema").split()
+CODE_VERBS = "load save parse build check merge split update fetch flush render resolve validate encode collect".split()
+
+
+def filler_prose(words, rnd):
+    out, n = [], 0
+    while n < words:
+        k = min(rnd.randint(6, 14), words - n)
+        sentence = " ".join(rnd.choice(LOREM) for _ in range(k))
+        out.append(sentence.capitalize() + "." + ("\n\n" if rnd.random() < 0.15 else " "))
+        n += k
+    return "".join(out).strip()
+
+
+def filler_code(words, rnd):
+    """Python-looking functions with made-up names: what fills a coding agent's context (files it read, tool output)."""
+    out, n = [], 0
+    while n < words:
+        v, a, b, c = rnd.choice(CODE_VERBS), *rnd.sample(CODE_WORDS, 3)
+        f = (f"def {v}_{a}_{b}({a}, {c}=None, limit={rnd.randint(2, 512)}):\n"
+             f'    """{v.capitalize()} the {a} of each {b} and return the {c} that changed."""\n'
+             f"    {c}s = []\n"
+             f"    for {b} in {a}.{rnd.choice(CODE_WORDS)}s[:limit]:\n"
+             f"        if {b}.{rnd.choice(CODE_WORDS)} is None or {b}.{rnd.choice(CODE_WORDS)} > {rnd.randint(1, 99)}:\n"
+             f"            continue\n"
+             f"        {c}s.append({rnd.choice(CODE_VERBS)}_{rnd.choice(CODE_WORDS)}({b}, {c}))\n"
+             f"    return {c}s\n\n\n")
+        out.append(f)
+        n += len(f.split())
+    return "".join(out).strip()
+
+
+# What the model is asked for, and what its context is filled with before that: something a user of a coding agent
+# relates to (code, read from a context of code), and plain prose for comparison.
+CHAT_TASKS = {
+    "code": ("Write a complete Python module that implements an LRU cache with per-entry expiry and hit/miss "
+             "statistics, a thread-safe variant of it, and a unittest test case covering both. Only the code.",
+             filler_code),
+    "lorem": ("Write 10 paragraphs of lorem ipsum.", filler_prose),
+}
+
+
+def filler_text(words, kind="lorem"):
+    """About that many whitespace-separated words of filler for the context, the same text at every run (a fixed
+    seed) but without a passage repeated, so the prompt is not unusually easy to process."""
+    import random
+    return CHAT_TASKS[kind][1](words, random.Random(20261213))
+
+
+def chat_fill_levels(spec, ctx, max_tokens):
+    """--fill "0,50%,100000" as prompt sizes in tokens: a percentage is of the context one slot has, and every size
+    leaves room for the answer."""
+    out = []
+    for f in (x.strip() for x in spec.split(",") if x.strip()):
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)(%?)", f)
+        if not m:
+            sys.exit(f"--fill {f!r}: token counts or percentages of the context, comma-separated, e.g. 0,50%")
+        if m[2]:
+            if not ctx:
+                sys.exit(f"--fill {f}: the model's context size is not known here; give token counts instead")
+            n = int(ctx * float(m[1]) / 100)
+        else:
+            n = int(float(m[1]))
+        # the answer, the question and the template, and a margin: the filler's size in tokens is an estimate
+        room = ctx - max_tokens - max(1024, ctx // 50) if ctx else None
+        if room is not None and n > room:
+            print(f"note: --fill {f}: {n} tokens would not leave room for the answer in a context of {ctx}; "
+                  f"using {max(0, room)}", file=sys.stderr)
+            n = max(0, room)
+        out.append((f, n))
+    return out
+
+
+def chat_request(port, body, timeout=7200):
+    """POST /v1/chat/completions on an instance's port, as a client of the server would. (parsed answer, seconds)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
+                                 method="POST", headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read()), time.time() - t0
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode(errors="replace")
+        try:
+            err = json.loads(raw)
+            msg = err.get("message") or err.get("error") or raw
+            msg = msg.get("message", msg) if isinstance(msg, dict) else msg
+        except ValueError:
+            msg = raw
+        hint = " (`openjail llm resume`)" if e.code == 423 else ""
+        sys.exit(f"the server answered {e.code}: {str(msg).strip()[:300]}{hint}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        sys.exit(f"no answer from the server on 127.0.0.1:{port} ({getattr(e, 'reason', e)}): `openjail llm status`")
+
+
+def llm_bench_chat(a, c, spec):
+    """`openjail llm bench --chat`: one long answer asked from the running server, as a harness would get it (the
+    model as configured: template, sampling, speculative decoding), from an empty context and from fuller ones.
+    Not a precise benchmark: a number a user of a coding agent can relate to."""
+    import threading
+    for opt, dflt in (("prompt", "2048"), ("gen", "128"), ("depth", "0")):
+        if getattr(a, opt) != dflt:
+            print(f"note: --{opt} is llama-bench's; --chat takes --fill and --max-tokens", file=sys.stderr)
+    if a.args or a.no_restore:
+        print("note: --args and --no-restore do not apply to --chat (nothing is unloaded)", file=sys.stderr)
+    inst = spec.get("instance") or "default"
+    port = (c["instances"].get(inst) or next(iter(c["instances"].values())))[0]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
+            models = {m.get("id"): m.get("meta") or {} for m in json.loads(r.read()).get("data") or []}
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        sys.exit(f"no answer from the server on 127.0.0.1:{port} ({getattr(e, 'reason', e)}): `openjail llm status`")
+    meta = models.get(spec["model"]) or {}
+    ctx = meta.get("ctx")
+    levels = chat_fill_levels(a.fill, ctx, a.max_tokens)
+    reps = a.repetitions or 1
+    tasks = [t.strip() for t in a.task.split(",") if t.strip()]
+    if not tasks or any(t not in CHAT_TASKS for t in tasks):
+        sys.exit(f"--task {a.task!r}: {', '.join(CHAT_TASKS)} (comma-separated for several)")
+    base = {"model": spec["model"], "max_tokens": a.max_tokens, "stream": False, "cache_prompt": False}
+    print(f"chat benchmark, {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "")
+          + f": context {ctx or 'unknown'} per slot" + (", speculative decoding (MTP) on" if meta.get("mtp") else "")
+          + f"; answers of up to {a.max_tokens} tokens", file=sys.stderr)
+    # one short request per task first: it loads the model if needed (not measured), and says how many tokens the
+    # filler's words make with this model's tokenizer
+    sample_words, per_word = 2000, {}
+    print("warming up (loads the model if it is not loaded)...", file=sys.stderr)
+    for task in tasks:
+        warm, _ = chat_request(port, {**base, "max_tokens": 1,
+                                      "messages": [{"role": "user", "content": filler_text(sample_words, task)}]})
+        n = (warm.get("usage") or {}).get("prompt_tokens") or (warm.get("timings") or {}).get("prompt_n") or 0
+        per_word[task] = n / len(filler_text(sample_words, task).split())
+        if not per_word[task] and any(n for _, n in levels):
+            sys.exit("the server's answer carries no prompt token count: the context cannot be filled to a size")
+    samples, stop = [], threading.Event()
+    sampler = threading.Thread(target=bench_sampler, args=(c["control_port"], stop, samples), daemon=True)
+    started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    results = []
+    sampler.start()
+    try:
+        for task in tasks:
+            prompt = CHAT_TASKS[task][0]
+            for label, target in levels:
+                fill = filler_text(int(target / per_word[task]), task) + "\n\n" if target else ""
+                for rep in range(reps):
+                    print(f"{task}, fill {label}" + (f" ({rep + 1}/{reps})" if reps > 1 else "") + "...", file=sys.stderr)
+                    ans, wall = chat_request(port, {**base, "messages": [{"role": "user", "content": fill + prompt}]})
+                    t, u = ans.get("timings") or {}, ans.get("usage") or {}
+                    choice = (ans.get("choices") or [{}])[0]
+                    gen_n = t.get("predicted_n") or u.get("completion_tokens") or 0
+                    results.append({
+                        "task": task, "fill": label, "fill_target_tokens": target,
+                        "prompt_tokens": t.get("prompt_n") or u.get("prompt_tokens"),
+                        "prompt_per_second": t.get("prompt_per_second"), "prompt_ms": t.get("prompt_ms"),
+                        "generated_tokens": gen_n, "generation_ms": t.get("predicted_ms"),
+                        "generation_per_second": t.get("predicted_per_second") or (gen_n / wall if wall and not t else None),
+                        "draft_n": t.get("draft_n"), "draft_accepted": t.get("draft_n_accepted"),
+                        "finish_reason": choice.get("finish_reason"), "wall_seconds": round(wall, 2)})
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        sys.exit(130)
+    finally:
+        stop.set()
+        sampler.join(5)
+
+    def num(x, fmt):
+        return format(x, fmt) if isinstance(x, (int, float)) else "-"
+
+    print(f"\n{'task':<6} {'fill':>8} {'prompt tok':>11} {'prefill t/s':>12} {'answer tok':>11} {'generation t/s':>15} {'drafts ok':>10} {'wall s':>8}")
+    for r in results:
+        acc = f"{100 * r['draft_accepted'] / r['draft_n']:.0f}%" if r.get("draft_n") else "-"
+        print(f"{r['task']:<6} {r['fill']:>8} {num(r['prompt_tokens'], 'd'):>11} {num(r['prompt_per_second'], '.1f'):>12} "
+              f"{num(r['generated_tokens'], 'd'):>11} {num(r['generation_per_second'], '.1f'):>15} {acc:>10} "
+              f"{r['wall_seconds']:>8.1f}")
+    if any(r["finish_reason"] == "length" for r in results):
+        print(f"note: answers were cut at --max-tokens ({a.max_tokens}), as expected for the code task: the speed is "
+              "over what was generated")
+    print("prefill: the whole prompt processed from scratch (prompt cache off); a harness that keeps its context "
+          "pays this once, then only for what it adds")
+    gpus = bench_gpu_summary(samples)
+    bench_print_gpus(gpus)
+    bench_save(c, spec, started, samples, gpus, {
+        "tool": "chat", "prompts": {t: CHAT_TASKS[t][0] for t in tasks}, "max_tokens": a.max_tokens,
+        "context_per_slot": ctx, "mtp": meta.get("mtp"),
+        "tokens_per_filler_word": {t: round(v, 3) for t, v in per_word.items()}, "results": results})
+
+
 def cmd_llm_bench(a):
     """llama-bench on a configured model, with the GPUs freed through the gate (pause + unload) and given back after;
     GPU temperatures, power and clocks are sampled meanwhile. Results and provenance are saved as JSON."""
@@ -5076,6 +5294,12 @@ def cmd_llm_bench(a):
     if r.returncode:
         sys.exit((r.stderr or r.stdout).strip() or "cannot resolve the model's benchmark arguments")
     spec = json.loads(r.stdout)
+    if a.chat:
+        if a.batched:
+            sys.exit("--chat and --batched: choose one")
+        return llm_bench_chat(a, c, spec)
+    if a.repetitions is None:
+        a.repetitions = 3
     import shlex
     extra = shlex.split(a.args or "")
     tool = "llama-batched-bench" if a.batched else "llama-bench"
@@ -5157,26 +5381,9 @@ def cmd_llm_bench(a):
         for t in results:
             name = f"pp{t['n_prompt']}" if t.get("n_prompt") else f"tg{t['n_gen']}"
             print(f"{name:<10} {t.get('n_depth', 0):>8} {t['avg_ts']:>10.2f} ± {t['stddev_ts']:<6.2f}")
-    if gpus:
-        print()
-        for pci, g in gpus.items():
-            bits = [f"hotspot max {g['temp_junction_max_c']:.0f}°C" if "temp_junction_max_c" in g else None,
-                    f"edge max {g['temp_edge_max_c']:.0f}°C" if "temp_edge_max_c" in g else None,
-                    f"power mean {g['power_mean_w']:.0f} W (max {g['power_max_w']:.0f})" if "power_mean_w" in g else None,
-                    f"clock mean {g['sclk_mean_mhz']} MHz (min {g['sclk_min_mhz']:.0f})" if "sclk_mean_mhz" in g else None]
-            print(f"{pci}: " + ", ".join(x for x in bits if x) + f"  ({g['busy_samples']} busy samples)")
-    ddir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "openjail" / "llm-bench"
-    ddir.mkdir(parents=True, exist_ok=True)
-    out_file = ddir / f"{time.strftime('%Y%m%d-%H%M%S')}-{spec['model']}.json"
-    image_id = subprocess.run([engine(), "inspect", "-f", "{{.Image}}", LLM_NAME], capture_output=True,
-                              text=True).stdout.strip()
-    out_file.write_text(json.dumps({
-        "started": started, "host": os.uname().nodename, "image": c["image"], "image_id": image_id,
-        "model": spec["model"], "instance": spec.get("instance"), "tool": tool, "llama_bench_args": args,
-        "env": spec["env"], "container_env": c["env"],
-        "not_benchmarked": spec["skipped"], "results": results, "gpus": gpus,
-        "gpu_samples": [{"t": round(t, 1), "gpus": g} for t, g in samples]}, indent=1))
-    print(f"\nsaved: {out_file}")
+    bench_print_gpus(gpus)
+    bench_save(c, spec, started, samples, gpus, {"tool": tool, "llama_bench_args": args,
+                                                 "not_benchmarked": spec["skipped"], "results": results})
 
 
 def llm_call_progress(method, path, port, params=None, body=None):
@@ -5298,12 +5505,24 @@ def add_llm_parser(s):
     bn.add_argument("-p", "--prompt", default="2048", help="prompt sizes, comma-separated (default 2048)")
     bn.add_argument("-n", "--gen", default="128", help="generation lengths, comma-separated (default 128)")
     bn.add_argument("-d", "--depth", default="0", help="context depths, comma-separated (default 0), e.g. 0,65536")
-    bn.add_argument("-r", "--repetitions", type=int, default=3)
+    bn.add_argument("-r", "--repetitions", type=int, help="runs of each test (default 3; with --chat: 1)")
     bn.add_argument("--no-restore", action="store_true", help="do not reload the model that was loaded before")
     bn.add_argument("--args", metavar="'ARGS'", help="more llama-bench arguments, quoted, e.g. --args '-ub 512'")
     bn.add_argument("--instance", help="with that instance's env and args (needed when several serve the model)")
     bn.add_argument("--batched", metavar="N,N,...",
                     help="llama-batched-bench instead: aggregate throughput with N concurrent sequences, e.g. 1,2,4")
+    bn.add_argument("--chat", action="store_true",
+                    help="instead: ask the running server for one long answer, as a harness would get it (the model as "
+                         "configured, speculative decoding included; nothing is unloaded), from an empty context and "
+                         "from fuller ones (--fill)")
+    bn.add_argument("--fill", default="0,50%", metavar="N,N%,...",
+                    help="with --chat: prompt sizes to answer from, in tokens or as a share of the model's context "
+                         "(default 0,50%%)")
+    bn.add_argument("--task", default="code", metavar="code|lorem",
+                    help="with --chat: what is asked and what fills the context: code (a Python module with tests, "
+                         "from a context of code; default) or lorem (paragraphs of lorem ipsum, from prose); "
+                         "code,lorem for both")
+    bn.add_argument("--max-tokens", type=int, default=1500, help="with --chat: the longest answer (default 1500)")
     ld = add("load", cmd_llm_load, "load a model now (switching if another one runs)")
     ld.add_argument("model", nargs="?", help="model name from the config (default: the default model)")
     ld.add_argument("--token", help="needed while a pause is held by that token")
