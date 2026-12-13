@@ -229,7 +229,7 @@ Then `openjail reload` (the AppImage is mounted and the port published when the 
 - Pi jails: `openjail --pi chamber` runs the same OpenChamber against Pi, through a connector that answers it as
   opencode's service would (baked into the image with `--pi`; see Pi).
 
-## Claude Code (experimental)
+## Claude Code
 
 `openjail build --claude` puts Claude Code (native binary from Anthropic's signed apt repo, no node) into the same
 image as opencode. `--claude` then picks it for a command: `openjail --claude run` (or `openjail claude [ARGS]`)
