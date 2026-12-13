@@ -34,7 +34,8 @@ positional arguments:
     web                 browser UI: print a one-time login link on the
                         container's IP (needs no port publishing)
     logs                opencode service log (last lines; -f to follow)
-    gc                  clean this project's /tmp and old project image tags
+    gc                  clean this project's /tmp and old project image tags;
+                        --all: every project's, on both engines
     export              write the image(s) to a gzipped archive for an air-
                         gapped host
     import              load an archive made by export

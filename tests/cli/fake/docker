@@ -302,7 +302,12 @@ def container_state(c):
 
 def find_image(ref):
     key = norm_ref(ref)
-    return key if key in ST["images"] else None
+    if key in ST["images"]:
+        return key
+    h = ref.removeprefix("sha256:")  # an image id, short or full (how an untagged image is named)
+    if re.fullmatch(r"[0-9a-f]{12,64}", h):
+        return next((k for k, i in ST["images"].items() if image_id(k, i).split(":")[-1].startswith(h)), None)
+    return None
 
 
 def require_container(name):

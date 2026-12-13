@@ -3310,12 +3310,9 @@ def info_text(i, a):
               + (f"   {cur}" if cur else ""))
 
 
-def cmd_gc(a):
-    """Delete files older than --days from this project's /tmp; drop superseded project image tags."""
-    tmp = data_dir() / PRJ.hash / "tmp"
-    cutoff, n = time.time() - a.days * 86400, 0
-    if DRY:
-        return print(f"would delete files older than {a.days} days under {tmp}")
+def clean_tmp(tmp, days):
+    """Delete the files not modified for that many days under a project's /tmp, then the folders left empty."""
+    cutoff, n = time.time() - days * 86400, 0
     for root, dirs, files in os.walk(tmp, topdown=False) if tmp.is_dir() else ():
         for f in files:
             p = Path(root) / f
@@ -3332,7 +3329,187 @@ def cmd_gc(a):
                     p.rmdir()  # only when empty
             except OSError:
                 pass
-    print(f"{tmp}: {n} file(s) deleted")
+    return n
+
+
+class EngineUnreachable(Exception):
+    pass
+
+
+def engine_lines(e, *cmd):
+    """Output lines of an engine command, for the host-wide clean-ups: the project's own engine must answer; the other
+    one (installed next to it) is best effort and raises EngineUnreachable with the reason."""
+    own = e == engine()
+    try:
+        r = subprocess.run([e, *cmd], capture_output=True, text=True, timeout=None if own else 20)
+    except subprocess.TimeoutExpired:
+        raise EngineUnreachable("no answer within 20 s")
+    except OSError as x:
+        raise EngineUnreachable(str(x))
+    if r.returncode:
+        if own:
+            engine_failed(e, cmd[0], r)
+        raise EngineUnreachable((r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1])
+    return r.stdout.splitlines()
+
+
+def created_time(s):
+    """`image ls`'s CreatedAt ("2026-12-01 10:00:00 +0100 CET", with or without fractions of a second) as a
+    timestamp; 0 when it does not read as one."""
+    import datetime
+    try:
+        f = re.sub(r"\.\d+", "", s).split()
+        return datetime.datetime.strptime(" ".join(f[:3]), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except (ValueError, IndexError):
+        return 0
+
+
+def engine_images(e, *filters):
+    """[{refs, id, size, created}] of an engine's images, in its listing order (newest first); an untagged image has
+    no refs and is removed by its id. Podman lists local images as localhost/<name>, loaded ones as docker.io/<name>:
+    `name` is the reference without that."""
+    out = {}
+    for l in engine_lines(e, "image", "ls", *filters, "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}\t{{.CreatedAt}}"):
+        f = l.split("\t")
+        if len(f) != 4:
+            continue
+        img = out.setdefault(f[1], {"id": f[1], "refs": [], "size": f[2], "created": created_time(f[3])})
+        if "<none>" not in f[0] and f[0] not in img["refs"]:
+            img["refs"].append(f[0])
+    return list(out.values())
+
+
+def short_ref(ref):
+    return ref.removeprefix("localhost/").removeprefix("docker.io/")
+
+
+def images_in_use(e):
+    """Ids of the images this engine's containers were made from (running or not)."""
+    ids = engine_lines(e, "ps", "-aq")
+    if not ids:
+        return set()
+    r = subprocess.run([e, "inspect", *ids], capture_output=True, text=True)
+    try:
+        return {str(c.get("Image", "")).removeprefix("sha256:") for c in json.loads(r.stdout or "[]")}
+    except ValueError:
+        return set()
+
+
+def in_use(img, used):
+    return any(u.startswith(img["id"].removeprefix("sha256:")) for u in used if u)
+
+
+def remove_images(a, plan, unreachable, nothing):
+    """List the images (and volumes) each engine would lose, ask, remove. plan: {engine: [(label, [args for rmi or
+    volume rm], kind)]}. Returns the number of failures."""
+    total = sum(len(v) for v in plan.values())
+    for e, items in plan.items():
+        if items and (len(plan) > 1 or unreachable):
+            print(f"{e}:")
+        for label, _, _ in items:
+            print(f"  {label}")
+    for e, why in unreachable.items():
+        print(f"{e}: could not be queried ({why}); nothing of it is touched")
+    if not total:
+        print(nothing)
+        return 0
+    if DRY:
+        print("(dry run: nothing removed)")
+        return 0
+    if not a.yes:
+        if not sys.stdin.isatty():
+            sys.exit("not a terminal: run again with --yes to remove the above")
+        if input("Remove the above? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing removed")
+            return 0
+    failed = 0
+    for e, items in plan.items():
+        for label, targets, kind in items:
+            r = subprocess.run([e, *(("volume", "rm") if kind == "volume" else ("rmi",)), *targets],
+                               capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print((f"removed {kind} " if not r.returncode else f"kept {kind} (in use, or failed) ") + label
+                  + (f": {(r.stderr.strip().splitlines() or [''])[-1]}" if r.returncode else ""))
+    return failed
+
+
+def gc_all(a):
+    """Every project of this host, on both engines: old /tmp files, project images that are not a project's newest,
+    images of projects that are gone, and the /tmp volumes of openjail versions that kept /tmp in one."""
+    def alive(d):  # a state folder whose jail dir (or plain project directory) still exists
+        try:
+            return Path((d / "path").read_text().strip()).is_dir()
+        except (OSError, ValueError):
+            return True  # no record of where it was: not ours to call gone
+
+    known = {d.name for d in data_dir().iterdir() if d.is_dir() and alive(d)} if data_dir().is_dir() else set()
+    n = 0
+    for h in sorted(known):
+        tmp = data_dir() / h / "tmp"
+        if DRY:
+            continue
+        n += clean_tmp(tmp, a.days)
+    print(f"dry run: would delete /tmp files older than {a.days} days in {len(known)} project(s) under {data_dir()}" if DRY
+          else f"/tmp of {len(known)} project(s): {n} file(s) older than {a.days} days deleted")
+    found, unreachable = {}, {}
+    for e in filter(None, (engine(), other_engine())):
+        try:
+            imgs = [i for i in engine_images(e) if any(re.match(r"openjail-proj-[0-9a-f]+:", short_ref(r)) for r in i["refs"])]
+            vols = [v for v in engine_lines(e, "volume", "ls", "--format", "{{.Name}}") if re.fullmatch(r"openjail-tmp-[0-9a-f]+", v)]
+            found[e] = (imgs, images_in_use(e), vols)
+        except EngineUnreachable as x:
+            unreachable[e] = str(x)
+    # the newest image of each project, over both engines (a project that moved to the other engine leaves its old
+    # images behind); on equal or unreadable dates: the project's own engine, then the engine's listing order
+    newest = {}
+    for e, (imgs, _, _) in found.items():
+        for rank, i in enumerate(imgs):
+            for r in i["refs"]:
+                h = short_ref(r).split(":")[0].removeprefix("openjail-proj-")
+                key = (i["created"], e == engine(), -rank)
+                if h not in newest or key > newest[h][0]:
+                    newest[h] = (key, e, i["id"])
+    plan, skipped = {}, {}
+    for e, (imgs, used, vols) in found.items():
+        # a rootless Podman store is this user's alone; a Docker daemon is shared by its users, and a project this
+        # user has no state for may be someone else's: those go only with --orphans
+        orphans = a.orphans or e == "podman"
+        items = []
+        if not orphans:
+            mine = [v for v in vols if v.removeprefix("openjail-tmp-") in known]
+            other = [i for i in imgs if not any(short_ref(r).split(":")[0].removeprefix("openjail-proj-") in known for r in i["refs"])]
+            skipped[e] = len(other) + len(vols) - len(mine)
+            imgs, vols = [i for i in imgs if i not in other], mine
+        for i in imgs:
+            hashes = {short_ref(r).split(":")[0].removeprefix("openjail-proj-") for r in i["refs"]}
+            gone = [h for h in hashes if h not in known]
+            keep = any(newest[h][1:] == (e, i["id"]) for h in hashes if h in known)
+            if in_use(i, used) or (keep and not gone):
+                continue
+            refs = [r for r in i["refs"] if short_ref(r).split(":")[0].removeprefix("openjail-proj-") in gone] if keep else i["refs"]
+            why = "its project is gone" if gone and not keep else "superseded"
+            items.append((f"{', '.join(refs)}  {i['size']}  ({why})", refs, "image"))
+        items += [(f"{v}  (a /tmp volume from an older openjail)", [v], "volume") for v in vols]
+        plan[e] = items
+    print("project images that are not their project's newest, or whose project is gone:")
+    failed = remove_images(a, plan, unreachable, "  none")
+    for e, n in skipped.items():
+        if n:
+            print(f"left on {e}: {n} project image(s) or /tmp volume(s) of projects you have no state for; they may be "
+                  f"another user's on this host. `openjail gc --all --orphans` removes them too")
+    print("not touched: base images (openjail/opencode:*), LLM images (`openjail llm gc`), project homes")
+    sys.exit(1 if failed else 0)
+
+
+def cmd_gc(a):
+    """Delete files older than --days from this project's /tmp; drop superseded project image tags. --all: every
+    project of this host, on both engines (see gc_all)."""
+    if a.all_projects:
+        return gc_all(a)
+    tmp = data_dir() / PRJ.hash / "tmp"
+    if DRY:
+        return print(f"would delete files older than {a.days} days under {tmp}")
+    print(f"{tmp}: {clean_tmp(tmp, a.days)} file(s) deleted")
     tags = subprocess.run([engine(), "image", "ls", f"openjail-proj-{PRJ.hash}", "--format", "{{.Repository}}:{{.Tag}}"],
                           capture_output=True, text=True, check=True).stdout.split()  # newest first
     for t in tags[1:]:
@@ -4061,6 +4238,41 @@ def llm_gate_check(image=None):
     if not found.isdigit() or int(found) < LLM_GATE_VERSION:
         sys.exit(f"{what} has an older gate (version {found or 'unknown'}, this openjail needs {LLM_GATE_VERSION}): "
                  "`openjail llm build` (or import a newer image)" + (", then `openjail llm restart`" if image is None else ""))
+
+
+def cmd_llm_gc(a):
+    """Remove the LLM images that are not current, on both engines: kept are the images a container uses (the running
+    server's), the one the config names, and those the moving tags (openjail/llm:rocm, :cuda, ...) point at."""
+    configured = None
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            configured = llm_config()["image"]
+    except SystemExit:
+        pass
+    backends = set(LLM_BACKEND.values())
+    plan, unreachable = {}, {}
+    for e in filter(None, (engine(), other_engine())):
+        try:
+            by_id = {i["id"]: i for i in engine_images(e, "--filter", "label=openjail.llm=1")}
+            for i in engine_images(e):  # LLM images from before the label, by name
+                if any(short_ref(r).startswith(LLM_IMAGE + ":") for r in i["refs"]):
+                    by_id.setdefault(i["id"], i)
+            used = images_in_use(e)
+        except EngineUnreachable as x:
+            unreachable[e] = str(x)
+            continue
+        items = []
+        for i in by_id.values():
+            names = [short_ref(r) for r in i["refs"]]
+            moving = any(n.startswith(LLM_IMAGE + ":") and n.split(":", 1)[1].split("-")[0] in backends for n in names)
+            if in_use(i, used) or moving or (configured and short_ref(configured) in names):
+                continue
+            items.append((f"{', '.join(i['refs']) or i['id']}  {i['size']}", i["refs"] or [i["id"]], "image"))
+        plan[e] = items
+    print("LLM images that are not current (not used by a container, not the config's, not behind a moving tag):")
+    if configured is None:
+        print("  note: the LLM config could not be read, so the image it names is not known", file=sys.stderr)
+    sys.exit(1 if remove_images(a, plan, unreachable, "  none") else 0)
 
 
 def llm_image_info():
@@ -5030,6 +5242,8 @@ def add_llm_parser(s):
         sp.set_defaults(f=f, needs_project=False)
         return sp
 
+    add("gc", cmd_llm_gc, "remove the LLM images that are not current (older versions, untagged leftovers), after "
+        "confirmation").add_argument("--yes", action="store_true", help="do not ask (needed when not on a terminal)")
     ip = add("init", cmd_llm_init, "write a config to edit (./llm.toml) from the template, sized for this host")
     ip.add_argument("file", nargs="?", help="where (default ./llm.toml)")
     ip.add_argument("--force", action="store_true", help="overwrite an existing file")
@@ -5167,8 +5381,15 @@ def build_parser():
     lp.add_argument("name", nargs="?")
     lp.add_argument("-f", "--follow", action="store_true")
     lp.add_argument("-n", "--lines", type=int, default=100)
-    add("gc", cmd_gc, "clean this project's /tmp and old project image tags").add_argument(
-        "--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
+    gp = add("gc", cmd_gc, "clean this project's /tmp and old project image tags; --all: every project's, on both engines")
+    gp.add_argument("--days", type=int, default=7, help="delete /tmp files not modified for this many days (default 7)")
+    gp.add_argument("--all", dest="all_projects", action="store_true",
+                    help="every project of this host, Docker and Podman: old /tmp files, project images that are not "
+                         "their project's newest or whose project is gone (listed, removed after confirmation)")
+    gp.add_argument("--yes", action="store_true", help="with --all: do not ask (needed when not on a terminal)")
+    gp.add_argument("--orphans", action="store_true",
+                    help="with --all, on Docker: also the images and /tmp volumes of projects this user has no state "
+                         "for (a Docker daemon is shared: they may be another user's; always included on rootless Podman)")
     sp = add("export", cmd_export, "write the image(s) to a gzipped archive for an air-gapped host", project=False)
     sp.add_argument("-o", "--output", default="openjail-bundle.tar")
     sp.add_argument("--with-project", dest="with_project", action="store_true", help="also include this project's image and config/ (a ready-to-use template)")
@@ -5319,7 +5540,7 @@ def main():
     a.rest = rest
     DRY = a.dry_run
     set_tool(a)
-    if a.needs_project:
+    if a.needs_project and not getattr(a, "all_projects", False):
         start = Path(a.project).expanduser() if a.project else Path.cwd()
         if not start.is_dir():
             sys.exit(f"project directory not found: {start}")

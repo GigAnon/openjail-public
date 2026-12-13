@@ -139,6 +139,7 @@ openjail doctor                # check host, Docker, data dir, project config an
 openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
+openjail gc --all [--orphans] # the same for every project of this host, on Docker and Podman (listed, then removed on confirmation)
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # load into the engine in use (+ re-tag the project image for this jail dir)
 openjail list [-a]
@@ -149,6 +150,7 @@ openjail llm config [pull|push FILE|rollback]          # its config, in a volume
 openjail llm pause|resume|unload|load                 # its gate: pause inference, free the GPUs, (re)load a model
 openjail llm config|reload|history                    # model command lines and warnings; apply config edits; lifecycle
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
+openjail llm gc                                       # remove the LLM images that are not current (older versions, untagged leftovers)
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
 openjail uninstall                                    # list what openjail put on this host (sizes; Docker and Podman when both are installed), remove it on confirmation
 openjail trust [DIR]                                  # approve a jail dir openjail refuses (a clone, or one inside another project's workspace)

@@ -65,6 +65,12 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 
 - **`openjail --version`**: `git describe` and the commit date from a checkout; `export` stamps that identity into
   the bundled script and the bundle's README, so an offline host can say which openjail it runs.
+- **`openjail gc --all`**: every project of the host, on Docker and Podman: old `/tmp` files, project images that
+  are not their project's newest (a project that moved to the other engine leaves its old ones behind) or whose
+  project is gone, `/tmp` volumes of older versions. Listed, then removed on confirmation (`--yes`, `--dry-run`).
+  On Docker, projects you have no state for may be another user's: they are left unless `--orphans`.
+- **`openjail llm gc`** removes the LLM images that are not current: kept are the ones a container uses, the one the
+  config names and those behind the moving tags (`openjail/llm:rocm`, `:cuda`).
 - **`openjail uninstall` covers Docker and Podman** when both are installed, and finds Podman's `localhost/` images.
 - **Offline bundles**: the README describes Docker or Podman and all three agents; `--with-project` also packs the
   jail's `pi/` folder and warns when `openjail.toml` holds `web_password` or secret-looking `[env]` keys.
