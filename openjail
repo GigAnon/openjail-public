@@ -3749,7 +3749,7 @@ def cmd_uninstall(a):
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
     config = llm_config_path().parent
     dirs = [(data_dir(), "per-project homes and /tmp: opencode sessions and history of every project", a.keep_data),
-            (cache, "generated files (passwd/group for the containers)", False),
+            (cache, "generated files: passwd/group and seccomp profiles for the containers, extracted OpenChamber AppImages", False),
             (config, "openjail's own config (the LLM server's)", a.keep_config)]
     dirs = [(p, what, keep) for p, what, keep in dirs if p.exists()]
 
