@@ -675,6 +675,7 @@ args = ["init"]
 [[case]]
 name = "help__top"
 args = ["--help"]
+min_python = "3.13"  # argparse lists options as "-C, --project DIR" from 3.13 on ("-C DIR, --project DIR" before)
 
 [[case]]
 name = "help__no_command"

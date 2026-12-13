@@ -1485,6 +1485,8 @@ def run_args(a, role, detach=False):
 def go(args):
     if DRY:
         return print(engine(), *args)
+    sys.stdout.flush()  # exec replaces this process: what was printed to a pipe or a file would be lost
+    sys.stderr.flush()
     os.execvpe(engine(), [engine(), *args], {**os.environ, **CLIENT_ENV})
 
 
