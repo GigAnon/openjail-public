@@ -16,6 +16,8 @@ class GoldenCli(unittest.TestCase):
     def test_cases(self):
         for case in golden.load_cases():
             with self.subTest(case=case["name"]):
+                if golden.too_old(case):
+                    continue
                 ok, message = golden.check_case(case)
                 self.assertTrue(ok, message)
 

@@ -9,8 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_unit_a import OpenjailUnit  # noqa: E402  (the fixture base only: its tests are not re-run here)
 
-# The 27 top-level commands (inventory 1.1), by name: a renamed or misspelled subcommand must fail, not just a count.
-TOP_LEVEL = ["build", "init", "opencode", "claude", "pi", "serve", "join", "run", "exec", "bash", "reload",
+# The 28 top-level commands (inventory 1.1), by name: a renamed or misspelled subcommand must fail, not just a count.
+TOP_LEVEL = ["build", "init", "trust", "opencode", "claude", "pi", "serve", "join", "run", "exec", "bash", "reload",
              "reload-opencode", "plugin", "chamber", "web", "logs", "gc", "export", "import", "stop", "doctor", "info",
              "audit", "list", "uninstall", "llm", "completion"]
 

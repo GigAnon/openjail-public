@@ -1,0 +1,122 @@
+# openjail v3.0-rc1
+
+A release candidate for 3.0. Since v2.0-rc1: Pi as a third agent (with tmux, subagents, permissions and OpenChamber support),
+opencode pinned to 2.2.7 with a checked download, telemetry off for every agent, the container user renamed to
+`openjail`, llama.cpp v1.1.1 for `openjail llm`, and a test suite for the CLI that found and fixed a number of bugs.
+
+## Breaking changes
+
+- **`openjail build` installs opencode 2.2.7 by default**, not the newest release: from 2.3.0 on, subagents run in the
+  background and later versions compact in the background, which a single local GPU server serves badly.
+  `--version latest` (or `X.Y.Z`) still picks another one.
+- **The container user is `openjail`**, home `/home/openjail` (it was `opencode`, `/home/opencode`): every agent
+  runs there, not only opencode. Images have `/home/opencode` pointing at the new home, so paths saved before still
+  resolve; see Upgrading.
+- **Telemetry and update checks are off by default for every agent** (Claude Code's nonessential traffic, opencode's
+  auto-update, Pi's install telemetry; `DO_NOT_TRACK=1`). To turn one back on, set its variable in `[env]`.
+- **`openjail stop` and `reload` act on every running container of the project** (opencode, Pi, Claude Code), each
+  restarted with its own agent. `--pi`/`--claude`, or a container name, still pick one. Before, a plain `reload` only
+  looked at opencode containers.
+- **The base image is about 250 MB larger**: a C/C++ toolchain (`build-essential`, `pkg-config`, `python3-dev`), for
+  pip packages without wheels, node-gyp, cgo, cargo's linker and `make`.
+
+- **A cloned jail dir must be approved once**: a jail dir that is, or is inside, a git repository (below your home)
+  and was never used on this host is refused until `openjail trust DIR`; so is a jail dir inside the workspace of
+  another project (where an agent can write). Jail dirs you already use keep working; `openjail init` approves the
+  one it makes. Before, openjail printed a warning and used the jail's `config/` anyway.
+- **`[env]` values and `-e K=V` no longer appear on the engine's command line**: they reach it through its
+  environment (`-e NAME`), so other users of the host cannot read them in the process list. `--dry-run` shows the
+  names only. `web_password` and OpenChamber's passwords travel the same way.
+- **`openjail.toml` is type-checked**: a `[[mounts]]` entry without `src`/`dst`, a boolean in `[env]` or a
+  non-string where a string is expected is now an error with a one-line message.
+
+## New
+
+### Pi, a third agent
+- **`openjail build --pi`** adds [Pi](https://pi.dev) 1.7.0 and its extensions (`pi/package.json`, locked) to the
+  image: subagents with nesting (pi-subagents-hub, built from a pinned commit of our fork), opencode-like per-agent
+  permissions (pi-permission-system) and `/context`. Node.js is pinned and its SHA-256 checked; the image gets `node`
+  and the packages, no npm.
+- **`openjail --pi build`** makes a Pi-only image, without opencode (about 1.33 GB instead of 1.71 GB, tagged
+  `openjail/opencode:pi-<Pi version>`). opencode commands refuse to start on it.
+- **`openjail pi`** (or `--pi` on any command): its own container prefix and home. Pi runs in tmux inside the
+  container, so it keeps running when the terminal closes: `openjail pi` reattaches, `--new` opens another window,
+  `--list` shows them; prefix Ctrl+Space (`pi_tmux_prefix`).
+- **Configuration** in the jail's `pi/` folder (or `--config-dir`, `$OPENJAIL_PI_CONFIG_DIR`, `pi_config_dir`, else
+  `~/.pi/agent`), mounted read-only; permissions by `permission:` frontmatter in agent files; examples in `examples/pi/`.
+  `openjail` warns about files in that folder that Pi never reads and about `npm:`/`git:` packages it would skip.
+- **`--pi-package NAME@X.Y.Z`** (repeatable, implies `--pi`) bakes more Pi packages into the image.
+- **Themes**: the themes of awesome-pi-themes (pinned, hash-checked), `verdigris-nocturne` by default.
+- **OpenChamber drives Pi** with `openjail --pi chamber`, through a connector (our fork of openchamber-pi-connector,
+  pinned and tree-hashed): chat, tool calls, permission prompts (also from nested subagents) and subagent task cards.
+- `bash`, `exec` and `chamber` reach the agent that runs when none is named (Pi alone, for instance).
+
+### Commands and configuration
+- **`ports = [...]`** in `openjail.toml` publishes container ports (`PORT`, `HOST_PORT:PORT` or
+  `ADDR:HOST_PORT:PORT`; 127.0.0.1 unless an address is given), on Docker and rootless Podman. Applied when the
+  container is created (`openjail reload`); each port is checked free first; shown by `info`.
+- **Git identity check**: `doctor` and every start warn when `[env]` sets only some of the four `GIT_AUTHOR_*` /
+  `GIT_COMMITTER_*` variables, or a name one letter away from one (each agent has its own home, so a missing one broke
+  commits in one agent and not another).
+- `doctor` treats a Pi-only image as informational, not a failure, unless opencode was asked for.
+- `openjail build` checks the opencode download against a pinned SHA-256; for another `--version`,
+  `--opencode-sha256 HEX` supplies the hash, and without it the build warns and prints the hash it computed.
+- `openjail build --dry-run` prints the URLs it would download and downloads nothing.
+
+- **`openjail --version`**: `git describe` and the commit date from a checkout; `export` stamps that identity into
+  the bundled script and the bundle's README, so an offline host can say which openjail it runs.
+- **`openjail uninstall` covers Docker and Podman** when both are installed, and finds Podman's `localhost/` images.
+- **Offline bundles**: the README describes Docker or Podman and all three agents; `--with-project` also packs the
+  jail's `pi/` folder and warns when `openjail.toml` holds `web_password` or secret-looking `[env]` keys.
+- **The project home is never followed out of**: a symlink planted there from inside the jail stops the start
+  instead of having the host create files at its target.
+- **`openchamber_bind`** accepts IPv6 addresses and is checked to be an IP address.
+
+### Image
+- C/C++ toolchain: see Breaking changes.
+
+### `openjail llm`
+- **llama.cpp v1.1.1** (was a nightly, b12124): Qwen4 support and CUDA/HIP fixes. `openjail llm build` accepts release
+  tags (`vX.Y.Z`) and gives them their nightly build number.
+- `llm status` shows the running image and its llama.cpp ref and commit; `status` and `bench` say when the image tag
+  was rebuilt after the container started (`openjail llm restart` applies it).
+- `llm bench --batched 1,2,4` runs `llama-batched-bench` (now in every image): prefill and aggregate generation with
+  concurrent sequences, which `llama-bench` cannot show.
+- Instances accept typed model keys (`ctx`, `parallel`, `kv`, `split`, `tensor_split`...) in `[instances.*]` tables:
+  the instance's values win, so one model can run with different slots or split on each instance.
+- NVIDIA tensor split: the CUDA image uses NCCL (llama.cpp's default on Linux); a hang on some two-card hosts is
+  documented with workarounds (`GGML_CUDA_ALLREDUCE = "none"`, `NCCL_P2P_DISABLE = "1"`) in `llm/README.md`.
+- Benchmarks (`llm/BENCHMARKS.md`) for tensor split on two and three cards and for a single card; a design note for a
+  router in front of several endpoints (`llm/ROUTER.md`, nothing implemented).
+
+- **The gate refuses requests from web pages** (any request with an `Origin` header): its ports have no
+  authentication, and a page open in a browser on the host could otherwise pause or unload it.
+- **`openjail llm bench`** passes the model's environment through the engine's environment, like `[env]`.
+
+### Project
+- **Licence: BSD 3-Clause.**
+- **CLI test suite** (`python3 -m unittest discover -s tests/cli -q`, no container engine or network needed): a fake
+  Docker/Podman, `--dry-run` snapshots of every command, and scenario and unit tests; see `tests/cli/README.md`.
+  Writing it found and fixed bugs: engine failures and a malformed `openjail.toml` now exit with one line instead of a
+  traceback; JSONC trailing commas inside strings were stripped; `[limits] cpus = nan` is refused; a harness word
+  (`opencode`, `claude`, `pi`) is only taken as the command in command position (`-C pi serve` no longer stops at `pi`);
+  `--dry-run` no longer probes the engine in `doctor` or writes anything in `export`; `openjail.toml` keys that openjail does not know are warned
+  about once.
+- README: philosophy, quick start for Pi, Claude Code and the inference server, thanks.
+
+## Upgrading
+
+- Rebuild the image: `openjail build` (add `--pi` for Pi; `--version latest` to keep the newest opencode instead of
+  2.2.7). Then `openjail reload` each project.
+- Nothing to do for the container user rename: projects keep their home folder on the host, mounted at the new path,
+  and images built before keep working with this openjail. Change paths you wrote yourself in project Dockerfiles or
+  configs when convenient. opencode's web login is still user `opencode` (its server's user).
+- To keep a telemetry or update check you relied on, set its variable in `[env]` (for example `DO_NOT_TRACK = ""`);
+  Claude Code's switch is also in its managed settings, so it stays off there.
+- `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`.
+- Scripts that ran a plain `openjail stop` or `reload` to touch only opencode: add `--pi`/`--claude` or pass the
+  container name if you run several agents in one project.
+
+## Known issues
+
+- Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` yet.

@@ -162,8 +162,10 @@ class TestC57EnvAndSizeHelpers(UnitCase):
         self.assertIn("GIT_AUTHR_NAME is not read by git: GIT_AUTHOR_NAME?", probs[0])
 
     def test_env_args_drops_reserved_names_with_a_note(self):
-        out, err = stderr_of(mod.env_args, ["FOO=1", "HOME=/x", "USER=me", "BAR"])
-        self.assertEqual(out, ["-e", "FOO=1", "-e", "BAR"])
+        client_env = {}
+        out, err = stderr_of(mod.env_args, ["FOO=1", "HOME=/x", "USER=me", "BAR"], client_env)
+        self.assertEqual(out, ["-e", "FOO", "-e", "BAR"])
+        self.assertEqual(client_env, {"FOO": "1"})
         self.assertIn("ignoring HOME: managed by openjail", err)
         self.assertIn("ignoring USER: managed by openjail", err)
 
@@ -753,8 +755,9 @@ class TestC63Project(UnitCase):
         self.assertIn("is not a directory (openjail init creates it)", str(cm.exception))
         jail = make_jail(self.base / "g")
         (jail / ".git").mkdir()
-        _, err = stderr_of(mod.Project, jail)
-        self.assertIn("is a git repository", err)
+        with self.assertRaises(SystemExit) as cm:
+            mod.Project(jail)
+        self.assertIn("is a git repository and has not been used on this host", str(cm.exception))
 
     def test_a_malformed_toml_is_a_message(self):
         jail = make_jail(self.base, toml="this is = = not toml\n")

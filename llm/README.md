@@ -76,6 +76,12 @@ container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec n
 must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
 each `up`. `nvidia` and `nvidia-cdi` are refused up front when the host is not set up for them.
 
+## Web pages
+
+The gate has no authentication, and a browser on the host can reach its ports. It refuses every request that carries
+an `Origin` header (what a browser adds to a cross-site request), with 403 `origin_not_allowed`: a web page cannot
+pause it, unload a model or run inference. Its own clients (openjail, the agents, curl) send none.
+
 ## Firewall
 
 Host clients reach the container through its published ports, and jails reach it through the docker0 address

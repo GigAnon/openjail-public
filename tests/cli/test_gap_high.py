@@ -185,7 +185,8 @@ class GapCase(SmokeCase):
             env += [("OPENCODE_BINARY", "/opt/openjail/pi/bin/opencode-stub"), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]
         cmd = (f"mkdir -p /home/openjail/.local/state; exec /opt/openchamber/openchamber {OC_CLI} serve --foreground "
                "--port 3000 --host 0.0.0.0 >>" + OC_LOG + " 2>&1")  # the pi launch logs here too (OC_LOG)
-        return ["exec", "-d", *[x for k, v in env for x in ("-e", f"{k}={v}")], name, "sh", "-c", cmd]
+        secret = ("OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD")  # name only: the value is in the client's env
+        return ["exec", "-d", *[x for k, v in env for x in ("-e", k if k in secret else f"{k}={v}")], name, "sh", "-c", cmd]
 
     def chamber_url(self):
         return f"http://127.0.0.1:{self.port}/"
@@ -226,7 +227,7 @@ class TestChamberStartOpencode(GapCase):
             ["exec", n, "sh", "-c", "test -x /opt/openchamber/openchamber"],
             ["exec", n, "sh", "-c", f"pgrep -f {OC_PGREP} >/dev/null"],
             ["exec", n, "opencode", "service", "status"],
-            ["exec", "-e", "P=pw", n, "sh", "-c",
+            ["exec", "-e", "P", n, "sh", "-c",
              'curl -s -o /dev/null -w "%{http_code}" -u "opencode:$P" http://127.0.0.1:4555/api/info'],
             seed,
             self.expect_launch(n, 4555, pi=False),

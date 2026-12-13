@@ -675,6 +675,7 @@ args = ["init"]
 [[case]]
 name = "help__top"
 args = ["--help"]
+min_python = "3.13"  # argparse lists options as "-C, --project DIR" from 3.13 on ("-C DIR, --project DIR" before)
 
 [[case]]
 name = "help__no_command"
@@ -805,3 +806,12 @@ args = ["--pi", "build"]
 name = "build__pi_plugin_refused"
 expect_rc = 1
 args = ["--pi", "build", "--plugin", "x@1.0.0"]
+
+[[case]]
+name = "build__version_sha256"
+args = ["build", "--version", "2.2.6", "--opencode-sha256", "0000000000000000000000000000000000000000000000000000000000000000"]
+
+[[case]]
+name = "build__pi_sha256_refused"
+expect_rc = 1
+args = ["--pi", "build", "--opencode-sha256", "0000000000000000000000000000000000000000000000000000000000000000"]

@@ -9,6 +9,7 @@ import glob
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +31,8 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# `openjail export` sets BUILD in the bundled copy (the line below, nothing else): where the script came from.
+BUILD = ""
 IMAGE = "openjail/opencode"
 PLUGIN_DIRS = ("plugin", "plugins")
 HOME = "/home/openjail"  # every agent's home; images have /home/opencode -> here for old paths
@@ -152,10 +155,15 @@ def podman():
     return engine() == "podman"
 
 
-def docker(*a, **kw):
+def docker(*a, client_env=None, **kw):
+    """The engine, with client_env (values that travel as `-e NAME`, see env_flag) in the client's environment; a
+    `run` also gets CLIENT_ENV, what run_args and llm_run_args collected."""
     if DRY:
         print(engine(), *a)
         return subprocess.CompletedProcess(a, 0)
+    extra = {**(CLIENT_ENV if a[:1] == ("run",) else {}), **(client_env or {})}
+    if extra:
+        kw["env"] = {**os.environ, **extra}
     return subprocess.run([engine(), *a], **kw)
 
 
@@ -310,6 +318,9 @@ def fetch(url):
 # later versions compact in the background by default: concurrent requests a single local GPU server serves badly.
 # `openjail build --version latest` (or X.Y.Z) overrides it.
 OPENCODE_PIN = "2.2.7"
+# SHA-256 of that version's tarball (BIN_URL), checked at build. Other versions have no known hash: the build warns and
+# prints the one it computed; `--opencode-sha256` supplies one. Update together with OPENCODE_PIN.
+OPENCODE_SHA256 = "89a6cee227b54bc011179c528a5e63176032462b1a5e21723b616801cddc2ca7"
 
 
 def latest_version():
@@ -458,15 +469,22 @@ def pi_labels(extra):
 def cmd_build(a):
     # `openjail --pi build`: Pi only, no opencode (its binary is a quarter of the image); `openjail build --pi`: both.
     with_opencode = TOOL != "pi"
-    if not with_opencode and (a.plugin or a.version):
-        sys.exit("--plugin/--version are opencode's: `openjail --pi build` makes a Pi-only image "
+    if not with_opencode and (a.plugin or a.version or a.opencode_sha256):
+        sys.exit("--plugin/--version/--opencode-sha256 are opencode's: `openjail --pi build` makes a Pi-only image "
                  "(`openjail build --pi` for opencode and Pi)")
     v = None
+    want = None  # the SHA-256 the opencode tarball must have; None: no known hash for this version
     if with_opencode:
+        if a.opencode_sha256 is not None:
+            want = a.opencode_sha256.strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", want):
+                sys.exit("--opencode-sha256: expected 64 hexadecimal digits")
         if a.version == "latest" and DRY:
             v = "<latest>"  # the newest version is looked up by a real build
         else:
             v = OPENCODE_PIN if not a.version else latest_version() if a.version == "latest" else a.version
+        if want is None and v == OPENCODE_PIN:
+            want = OPENCODE_SHA256
         print(f"opencode {v}" + (" (openjail's pinned version; --version latest for the newest)" if not a.version else ""))
     else:
         print("opencode: not included (Pi only; `openjail build --pi` for both)")
@@ -474,10 +492,20 @@ def cmd_build(a):
         ctx = Path(ctx)
         (ctx / "bin").mkdir()  # the Dockerfile copies bin/ into /usr/local/bin: opencode, or nothing
         if with_opencode and DRY:
-            print(f"dry run: would download {BIN_URL.format(v=v)} and take the 'opencode' file from it; nothing downloaded")
+            print(f"dry run: would download {BIN_URL.format(v=v)} and take the 'opencode' file from it "
+                  + ("(SHA-256 checked)" if want else "(not verified: no known SHA-256 for this version; --opencode-sha256 HEX to check it)")
+                  + "; nothing downloaded")
         elif with_opencode:
             tgz = ctx / "opencode.tgz"
-            tgz.write_bytes(fetch(BIN_URL.format(v=v)))
+            data = fetch(BIN_URL.format(v=v))
+            got = hashlib.sha256(data).hexdigest()
+            if want and got != want:
+                sys.exit(f"opencode {v}: SHA-256 {got}, expected {want}"
+                         + (" (--opencode-sha256)" if a.opencode_sha256 else " (OPENCODE_SHA256 in openjail)"))
+            if not want:
+                print(f"warning: opencode {v}: download not verified (no known SHA-256); got {got}; "
+                      f"--opencode-sha256 {got} checks a later build against it", file=sys.stderr)
+            tgz.write_bytes(data)
             with tarfile.open(tgz) as t:
                 m = next((m for m in t.getmembers() if m.isfile() and Path(m.name).name == "opencode"), None)
                 if not m:
@@ -583,6 +611,41 @@ TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_con
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
+STRING_KEYS = ("gpu", "engine", "web_password", "pi_tmux_prefix", "openchamber", "openchamber_bind", "config_dir",
+               "claude_config_dir", "pi_config_dir")
+OWN_MOUNTS = {"/workspace", "/home/openjail", "/tmp", "/etc/passwd", "/etc/group"}  # mounted by openjail itself
+
+
+def check_toml_types(cfg):
+    """Exit with a one-line message for a wrong type in mounts, env or a string-valued key: everything that reads
+    them later (extra_mounts, run_args, info, doctor) can rely on the shape."""
+    for k in STRING_KEYS:
+        if k in cfg and not isinstance(cfg[k], str):
+            sys.exit(f"{k} in openjail.toml: a string, e.g. {k} = \"...\"")
+    mounts = cfg.get("mounts", [])
+    if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+        sys.exit("mounts in openjail.toml: a list of [[mounts]] tables with src, dst and optionally rw")
+    for m in mounts:
+        if not all(isinstance(m.get(k), str) and m[k] for k in ("src", "dst")):
+            sys.exit(f"[[mounts]] in openjail.toml: each entry needs src and dst (non-empty strings), got {m!r}")
+        if not m["dst"].startswith("/"):
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r}: an absolute path inside the container")
+        if re.sub("/+", "/", m["dst"]).rstrip("/") in OWN_MOUNTS:
+            sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r} is mounted by openjail itself: pick another")
+        if "rw" in m and not isinstance(m["rw"], bool):
+            sys.exit(f"[[mounts]] in openjail.toml: rw = {m['rw']!r}: true or false")
+    env = cfg.get("env", {})
+    if not isinstance(env, dict):
+        sys.exit('env in openjail.toml: a table: [env] NAME = "value"')
+    for k, v in env.items():
+        if not k or "=" in k or "\0" in k:
+            sys.exit(f"[env] in openjail.toml: {k!r} is not a variable name")
+        if isinstance(v, bool):
+            sys.exit(f'[env] {k} in openjail.toml: {v!r} is a boolean: quote it, {k} = "{str(v).lower()}"')
+        if not isinstance(v, (str, int, float)) or (isinstance(v, str) and "\0" in v):
+            sys.exit(f"[env] {k} in openjail.toml: a string (or a number), got {v!r}")
+
+
 def check_toml_keys(cfg, where):
     """One warning line per key openjail does not read (a typo would otherwise be silently ignored)."""
     for k in cfg:
@@ -593,6 +656,83 @@ def check_toml_keys(cfg, where):
         for k in m if isinstance(m, dict) else []:
             if k not in MOUNT_KEYS:
                 print(f"warning: unknown key 'mounts.{k}' in {where}", file=sys.stderr)
+    check_toml_types(cfg)
+
+
+def known_projects():
+    """Project directories used on this host: the `path` file each one's state folder holds (written at its first
+    start, by `openjail init` and by `openjail trust`)."""
+    out = []
+    for f in sorted(data_dir().glob("*/path")):
+        with contextlib.suppress(OSError, ValueError):
+            out.append(Path(f.read_text().strip()))
+    return out
+
+
+def is_known(jail):
+    f = data_dir() / phash(jail) / "path"
+    try:
+        return f.read_text().strip() == str(jail)
+    except (OSError, ValueError):
+        return False
+
+
+def workspace_owner(d):
+    """The project whose workspace holds the directory d, a place its agent can write: a jail dir above d (its
+    workspace/), or a project used on this host (its workspace/ wherever that resolves to, or the directory itself
+    for one without a jail dir). None when there is none."""
+    def writable(root):
+        return (root / "workspace").resolve() if (root / "config" / "openjail.toml").is_file() else root.resolve()
+
+    above = [o for o in d.parents if (o / "config" / "openjail.toml").is_file()]
+    for root in [*above, *known_projects()]:
+        if root == d:
+            continue
+        try:
+            ws = writable(root)
+        except OSError:
+            continue
+        if d == ws or ws in d.parents:
+            return root
+    return None
+
+
+def git_above(jail):
+    """The git repository a jail dir is (or is in), looking no higher than the user's home: a home kept in git does
+    not make every jail in it a clone."""
+    home = Path.home().resolve()
+    for d in (jail, *jail.parents):
+        if home in jail.parents and (d == home or d in home.parents):
+            return None
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def check_trust(jail):
+    """A jail dir's config/ decides mounts, env, ports and the image build: it is trusted. Refuse one this user has
+    not used or approved on this host when it sits where someone else could have put it: in a workspace an agent
+    can write, or in a git repository (a clone)."""
+    if is_known(jail):
+        return
+    fix = (f"If you made it or have read its config/ (openjail.toml: mounts, env, ports; the Dockerfile): "
+           f"`openjail trust {jail}`")
+    owner = workspace_owner(jail)
+    if owner:
+        sys.exit(f"{jail} is a jail dir inside the workspace of {owner}: an agent can write there, so its config/ "
+                 f"is not trusted. Run openjail from {owner} (or its workspace), or move it out. {fix}")
+    git = git_above(jail)
+    if git:
+        where = "is a git repository" if git == jail else f"is inside the git repository {git}"
+        sys.exit(f"{jail} {where} and has not been used on this host: a cloned jail dir's config/ is not trusted "
+                 f"until you say so. {fix}")
+
+
+def mark_known(jail):
+    base = data_dir() / phash(jail)
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    (base / "path").write_text(f"{jail}\n")
 
 
 class Project:
@@ -602,6 +742,8 @@ class Project:
     def __init__(self, start):
         start = start.resolve()
         self.jail = next((d for d in (start, *start.parents) if (d / "config" / "openjail.toml").is_file()), None)
+        if self.jail:
+            check_trust(self.jail)
         self.cfg, self.workdir = {}, "/workspace"
         if not self.jail:
             self.root = self.workspace = start
@@ -616,9 +758,6 @@ class Project:
             self.workspace = (self.jail / "workspace").resolve()
             if not self.workspace.is_dir():
                 sys.exit(f"{self.jail}/workspace is not a directory (openjail init creates it)")
-            if (self.jail / ".git").exists():
-                print(f"warning: {self.jail} is a git repository; was this jail dir cloned? config/ is trusted",
-                      file=sys.stderr)
             if start == self.workspace or self.workspace in start.parents:
                 self.workdir = "/workspace" + ("/" + start.relative_to(self.workspace).as_posix()
                                                  if start != self.workspace else "")
@@ -645,7 +784,7 @@ def config_root(a):
 
 def prepare_plugin_dirs(root):
     # Entries are mounted when the container starts: pre-create the plugin folders so a later install
-    # (e.g. another tool) is visible without a reload.
+    # (e.g. by another tool) is visible without a reload.
     for d in PLUGIN_DIRS:
         try:
             (root / d).mkdir(exist_ok=True) if not (DRY or READONLY) else None
@@ -901,14 +1040,42 @@ def limit_args(cfg=None, where="openjail.toml"):
     return r
 
 
-def env_args(items):
+# Variable names the engine client itself (or its runtime) reads from its environment: never moved into the client's
+# environment, they stay `-e NAME=value`. Not secret-bearing by convention. The list is a best effort: a name missing
+# here changes the client's own behaviour when a project sets it in [env].
+CLIENT_READS = re.compile(r"PATH|HOME|TMPDIR|TERM|LANG|LC_.*|DOCKER_.*|CONTAINER.*|PODMAN_.*|BUILDAH_.*|STORAGE_.*|"
+                          r"REGISTRY_.*|XDG_.*|LD_.*|SSL_CERT_.*|GO[A-Z]+|SSH_AUTH_SOCK|NOTIFY_SOCKET|"
+                          r"(?i:(http|https|all|no)_proxy)")
+CLIENT_ENV = {}  # values of the `-e NAME` flags built by env_args, for the engine client's environment (docker, go)
+
+
+def env_flag(e, client_env):
+    """`-e NAME` for NAME=value, the value going into client_env: the engine client reads it from its own
+    environment, so it never shows in the client's argv (/proc/<pid>/cmdline is readable by other local users).
+    Unchanged: a bare NAME (the user's own environment is the source) and the names CLIENT_READS."""
+    k, eq, v = e.partition("=")
+    if not eq or not k or CLIENT_READS.fullmatch(k) or "\0" in e:
+        return ["-e", e]
+    client_env[k] = v
+    return ["-e", k]
+
+
+def env_args(items, client_env=None):
     r = []
+    client_env = CLIENT_ENV if client_env is None else client_env
     for e in items:
         if e.split("=", 1)[0] in RESERVED_ENV:
             print(f"ignoring {e.split('=', 1)[0]}: managed by openjail", file=sys.stderr)
         else:
-            r += ["-e", e]
+            r += env_flag(e, client_env)
     return r
+
+
+def exec_env(pairs, secret):
+    """(`-e` flags, client_env for docker()) for (name, value) pairs of an exec: the names in secret as `-e NAME`
+    (see env_flag), the others as `-e NAME=value`."""
+    env = {}
+    return [x for k, v in pairs for x in (env_flag(f"{k}={v}", env) if k in secret else ["-e", f"{k}={v}"])], env
 
 
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1074,14 +1241,31 @@ def state_dirs():
     return home, tmp
 
 
+def home_path(home, rel, leaf=True):
+    """home / rel, for the host to create, write or remove. The home is writable from inside the jail: exit if a
+    component below home (the last one too unless leaf is False) is a symlink, so nothing is followed out of it."""
+    rel = Path(rel)
+    if rel.is_absolute() or ".." in rel.parts:
+        sys.exit(f"{home / rel}: not a path inside this project's home")
+    p = home
+    for i, part in enumerate(rel.parts):
+        p = p / part
+        if (leaf or i < len(rel.parts) - 1) and p.is_symlink():
+            sys.exit(f"{p} is a symlink in this project's home, probably created inside the jail: openjail does not "
+                     "follow links there; remove it and start again")
+    if not (p if leaf else p.parent).resolve().is_relative_to(home.resolve()):
+        sys.exit(f"{p} resolves outside this project's home ({home}): remove what was created inside the jail")
+    return p
+
+
 def prepare_home(a, home):
     """Before a container of this project and tool starts: drop empty stubs left by earlier read-only config mounts,
     then create the mountpoints of the current ones as the user (Docker would create missing ones as root)."""
     if DRY:
         return
     for d in (".local/share", ".local/state", ".cache"):
-        (home / d).mkdir(parents=True, exist_ok=True)
-    cfg = home / {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode")
+        home_path(home, d).mkdir(parents=True, exist_ok=True)
+    cfg = home_path(home, {"claude": ".claude", "pi": ".pi/agent"}.get(TOOL, ".config/opencode"))
     cfg.mkdir(parents=True, exist_ok=True)
     entries = config_entries(a)
     current = {Path(dst).relative_to(HOME) for _, dst in entries}
@@ -1096,7 +1280,7 @@ def prepare_home(a, home):
             elif e.is_file() and e.stat().st_size == 0:
                 e.unlink()
     for src, dst in entries:
-        t = home / Path(dst).relative_to(HOME)
+        t = home_path(home, Path(dst).relative_to(HOME))
         t.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             t.mkdir(exist_ok=True)
@@ -1199,7 +1383,7 @@ def pi_settings(a, agent):
             sys.exit(f"{subs}: expected a plain file")
         defaults = PI_SUBAGENTS_DEFAULT | (PI_HUB_DEFAULT if "pi-subagents-hub" in baked else {})
         subs.write_text(json.dumps(defaults, indent=2) + "\n")  # rewritten each start
-    perm = agent / "extensions" / "pi-permission-system" / "config.json"
+    perm = home_path(agent, "extensions/pi-permission-system/config.json", leaf=False)  # the leaf: checked below
     mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
     if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json
         perm.parent.mkdir(parents=True, exist_ok=True)
@@ -1241,7 +1425,7 @@ def check_image(img):
     o = other_engine()
     if o and subprocess.run([o, "image", "inspect", img], capture_output=True).returncode == 0:
         how = (f"docker save {img} | podman load" if o == "docker" else
-               f"OPENJAIL_ENGINE=podman openjail export -o b.tar, then OPENJAIL_ENGINE=docker openjail import "
+               "OPENJAIL_ENGINE=podman openjail export -o b.tar, then OPENJAIL_ENGINE=docker openjail import "
                "<the bundle's images.tar.gz>")
         sys.exit(f"{img} is in {o}, not in {engine()} (separate image stores; openjail uses {engine()}: {ENGINE_WHY}).\n"
                  f"  copy it: {how}\n  or use {o}: OPENJAIL_ENGINE={o}, or engine = \"{o}\" in openjail.toml")
@@ -1301,7 +1485,9 @@ def run_args(a, role, detach=False):
 def go(args):
     if DRY:
         return print(engine(), *args)
-    os.execvp(engine(), [engine(), *args])
+    sys.stdout.flush()  # exec replaces this process: what was printed to a pipe or a file would be lost
+    sys.stderr.flush()
+    os.execvpe(engine(), [engine(), *args], {**os.environ, **CLIENT_ENV})
 
 
 def exec_opencode(name, rest):
@@ -1565,6 +1751,13 @@ def web_accepts(ip, port, pw):
         return False
 
 
+def set_service_password(name, pw, **kw):
+    """`opencode service set password`: opencode takes the password as an argument, so it is read from the
+    container-side environment by a shell: it is never in the host-side engine client's argv."""
+    flags, env = exec_env([("P", pw)], {"P"})
+    return docker("exec", *flags, name, "sh", "-c", 'exec opencode service set password "$P"', client_env=env, **kw)
+
+
 def cmd_web(a):
     """Web UI on the container's bridge IP: a fixed login if web_password is set, else a one-time link."""
     name = pick(a.name)
@@ -1573,9 +1766,11 @@ def cmd_web(a):
         print("warning: rootless engine: the container's IP is inside its own network namespace and is "
               "probably not reachable from the host (untested)", file=sys.stderr)
     if DRY:
-        for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0"),
-                  *((("service", "set", "password", pw),) if pw else ()), ("pair",)):
+        for c in (("service", "status"), ("service", "set", "hostname", "0.0.0.0")):
             docker("exec", name, "opencode", *c)
+        if pw:
+            set_service_password(name, pw)
+        docker("exec", name, "opencode", "pair")
         return docker("inspect", "-f", IPFMT, name)
 
     def oc(*args):
@@ -1591,7 +1786,10 @@ def cmd_web(a):
         print(f"setting service {' and '.join(k for k, _ in todo)} and restarting it (a running agent is interrupted)",
               file=sys.stderr)
         for k, v in todo:
-            docker("exec", name, "opencode", "service", "set", k, v, check=True, stdout=subprocess.DEVNULL)
+            if k == "password":
+                set_service_password(name, v, check=True, stdout=subprocess.DEVNULL)
+            else:
+                docker("exec", name, "opencode", "service", "set", k, v, check=True, stdout=subprocess.DEVNULL)
         docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
     if pw:
         for _ in range(10):  # right after a restart the service may not answer yet
@@ -1645,6 +1843,11 @@ def chamber_cfg(check=True):
                      "both log in with it")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             sys.exit(f"openchamber_port = {port!r}: a port number")
+        bind = PRJ.cfg.get("openchamber_bind", "127.0.0.1")
+        try:
+            ipaddress.ip_address(bind if isinstance(bind, str) else None)
+        except ValueError:
+            sys.exit(f"openchamber_bind = {bind!r}: an IPv4 or IPv6 address, e.g. \"127.0.0.1\" or \"::1\"")
     return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "password": pw}
 
 
@@ -1742,7 +1945,8 @@ def chamber_run_args():
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
         print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
               file=sys.stderr)
-    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{oc['bind']}:{oc['port']}:{OC_PORT}"]
+    bind = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
+    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{bind}:{oc['port']}:{OC_PORT}"]
 
 
 CHAMBER_SEED = r"""
@@ -1764,8 +1968,9 @@ os.replace(p + ".tmp", p)
 """
 
 
-def chamber_sh(name, script, env=(), **kw):
-    return docker("exec", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c", script, **kw)
+def chamber_sh(name, script, env=(), secret=(), **kw):
+    flags, cenv = exec_env(env, secret)
+    return docker("exec", *flags, name, "sh", "-c", script, client_env=cenv, **kw)
 
 
 def chamber_running(name):
@@ -1850,13 +2055,13 @@ def connector_start(name):
 def opencode_password(name, pw, port):
     """The opencode service must accept web_password (OpenChamber logs in with it)."""
     login = f'curl -s -o /dev/null -w "%{{http_code}}" -u "opencode:$P" http://127.0.0.1:{port}/api/info'
-    if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() != "200":
+    if chamber_sh(name, login, [("P", pw)], ["P"], capture_output=True, text=True).stdout.strip() != "200":
         print("setting the opencode service's password to web_password and restarting it (a running agent is "
               "interrupted)", file=sys.stderr)
-        docker("exec", name, "opencode", "service", "set", "password", pw, check=True, stdout=subprocess.DEVNULL)
+        set_service_password(name, pw, check=True, stdout=subprocess.DEVNULL)
         docker("exec", name, "opencode", "service", "restart", check=True, stdout=subprocess.DEVNULL)
         for _ in range(20):
-            if chamber_sh(name, login, [("P", pw)], capture_output=True, text=True).stdout.strip() == "200":
+            if chamber_sh(name, login, [("P", pw)], ["P"], capture_output=True, text=True).stdout.strip() == "200":
                 break
             time.sleep(0.5)
         else:
@@ -1876,9 +2081,10 @@ def chamber_launch(name, oc, pw, port):
         env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc).rstrip("/")))  # what a phone reaches, not the container IP
     if TOOL == "pi":  # OpenChamber wants an opencode binary even when it only connects (Pi-only images have none):
         env += [("OPENCODE_BINARY", OC_PI_STUB), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]  # the connector's version
-    docker("exec", "-d", *(x for k, v in env for x in ("-e", f"{k}={v}")), name, "sh", "-c",
+    flags, cenv = exec_env(env, {"OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD"})
+    docker("exec", "-d", *flags, name, "sh", "-c",
            f"mkdir -p {HOME}/.local/state; exec {OC_DIR}/openchamber {OC_CLI} serve --foreground "
-           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", check=True, stdout=subprocess.DEVNULL)
+           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", client_env=cenv, check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
         if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{OC_PORT}/health", capture_output=True).returncode == 0:
             print(f"OpenChamber: {chamber_url(oc)}  password: {oc['password']}")
@@ -3134,21 +3340,58 @@ def cmd_gc(a):
         print(("removed " if r.returncode == 0 else "in use, kept ") + t)
 
 
+UNKNOWN_BUILD = "unknown (not a git checkout, not an exported bundle)"
+
+
+def build_identity():
+    """`git describe --tags --always --dirty` and the commit date of the checkout this script is in, or "". Only when
+    the script's own directory is the top of a git checkout that tracks the script: a copy dropped into some other
+    repository does not report that repository. Never raises; each git call has a timeout."""
+    me = Path(__file__).resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(me.parent), *args], capture_output=True, text=True, env=env,
+                               timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    top = git("rev-parse", "--show-toplevel")
+    if not top or Path(top).resolve() != me.parent or git("ls-files", "--error-unmatch", "--", me.name) is None:
+        return ""
+    described = git("describe", "--tags", "--always", "--dirty")
+    date = git("log", "-1", "--format=%cd", "--date=short")
+    return f"{described} ({date})" if described and date else described or ""
+
+
+def version_line():
+    return f"openjail {BUILD or build_identity() or UNKNOWN_BUILD}"
+
+
 OFFLINE_README = """# openjail offline bundle
 
-Runs opencode v2 in a hardened per-project Docker container. This bundle holds everything needed on a machine
-without internet or registry: the `openjail` script and the Docker image(s) in `images.tar.gz`.
+Runs a coding agent (opencode, Claude Code or Pi) in a hardened per-project container. This bundle holds everything
+needed on a machine without internet or registry: the `openjail` script and the image(s) in `images.tar.gz`.
 
-Needs: Docker (your user must be able to run it) and Python 3.11+.
+Needs: Docker (your user must be able to run it) or Podman, and Python 3.11+. openjail uses rootless Podman when it
+works and Docker otherwise; `OPENJAIL_ENGINE=docker` or `podman` forces one.
 
 ```
 tar xf openjail-bundle.tar && cd openjail-bundle
-./openjail import images.tar.gz                  # loads the image(s) into Docker
+./openjail import images.tar.gz                  # loads the image(s) into the engine
 ln -s "$PWD/openjail" ~/.local/bin/openjail      # optional: put it on your PATH
-cd ~/some/project && openjail run                # starts the container and opens the TUI here
+cd ~/some/project && openjail run                # starts the container and opens the opencode TUI here
 ```
 
-`openjail stop` ends the container, `openjail --help` lists the other commands.
+What an image holds is listed under Image contents below, one line per image: opencode (a Pi-only image has none),
+and Claude Code or Pi when it was built with them. `openjail claude` or `openjail pi` starts that agent in place
+of opencode.
+
+`openjail stop` ends the container, `openjail --help` lists the other commands and `openjail --version` says which
+openjail this is. When something fails, run `openjail doctor` first: it checks the host, the engine and the project's
+config, and prints a fix for each problem.
 
 To give a project its own settings (GPU, env, mounts), create a jail dir first: `openjail init ~/myproject` makes
 `config/` and `workspace/`; then use `openjail -C ~/myproject run`.
@@ -3157,9 +3400,9 @@ To give a project its own settings (GPU, env, mounts), create a jail dir first: 
 OFFLINE_README_PROJECT = """
 ## Project template (`project/`)
 
-This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/`, `opencode/` if the project
-has one, and an empty `workspace/`),
-with the project's own image in `images.tar.gz`. Use it instead of the last two steps above:
+This bundle was made with `--with-project`: `project/` is a ready-to-use jail dir (`config/`, `opencode/` and `pi/` if
+the project has them, and an empty `workspace/`), with the project's own image in `images.tar.gz`. Use it instead of
+the import and run steps above:
 
 ```
 cp -r project ~/myproject
@@ -3168,7 +3411,8 @@ cp -r project ~/myproject
 ```
 
 Edit `~/myproject/config/openjail.toml` first: it was copied from the original machine, so host paths (`config_dir`,
-`[[mounts]]` sources) and the `gpu` setting may need changing. Leave the other files in `config/` (the Dockerfile and
+`[[mounts]]` sources) and the `gpu` setting may need changing, and it may hold secrets (`web_password`, `[env]` keys
+such as API tokens): keep this bundle private or edit them out. Leave the other files in `config/` (the Dockerfile and
 what it copies) as they are: if they change, openjail rebuilds the image, which needs the network.
 """
 
@@ -3262,6 +3506,13 @@ def cmd_export(a):
         if not PRJ.jail or not (PRJ.jail / "config" / "Dockerfile").is_file():
             sys.exit("--project: no config/Dockerfile in this project")
         base.append(image_for(a))
+        env = PRJ.cfg.get("env")
+        secrets = sorted(k for k in (env if isinstance(env, dict) else {}) if SECRET_ENV.search(k))
+        if PRJ.cfg.get("web_password"):
+            secrets.insert(0, "web_password")
+        if secrets:  # the template is the whole config.toml, as it is: say what is in it
+            print(f"warning: --with-project copies config/openjail.toml as it is; the bundle will contain "
+                  f"{', '.join(secrets)} (values included): keep it private", file=sys.stderr)
     for img in a.llm or []:
         r = engine_run("image", "inspect", "-f", '{{index .Config.Labels "openjail.llm"}}', img)
         if r is not None and (r.returncode or r.stdout.strip() != "1"):
@@ -3277,7 +3528,12 @@ def cmd_export(a):
               f"(with README.md, the openjail script{', an LLM folder' if a.llm else ''}"
               f"{', this project' if a.with_project else ''}); nothing written")
         return
-    contents = "\n## Image contents\n\n" + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n"
+    script = Path(__file__).resolve().read_bytes()
+    identity = BUILD or build_identity()
+    if identity and not BUILD:  # the bundled copy differs from this file in that one line only
+        script = re.sub(rb'(?m)^BUILD = ""$', f"BUILD = {json.dumps(identity)}".encode(), script, count=1)
+    contents = (f"\n## Image contents\n\nopenjail script: {identity or UNKNOWN_BUILD}\n\n"
+                + "\n".join(image_summary(ts) for ts in by_id.values()) + "\n")
     print("exporting:\n" + contents.split("\n\n", 1)[1], file=sys.stderr)
     out_path = Path(a.output).resolve()
     tmp = out_path.with_name(out_path.name + ".images.part")
@@ -3326,7 +3582,9 @@ def cmd_export(a):
                 ti.uname = ti.gname = ""
                 ti.mode = mode or (0o755 if ti.isdir() else 0o644)
                 return ti
-            tar.add(Path(__file__).resolve(), arcname=f"{root}/openjail", filter=lambda t: plain(t, 0o755))
+            ti = tarfile.TarInfo(f"{root}/openjail")
+            ti.size, ti.mtime = len(script), int(Path(__file__).resolve().stat().st_mtime)
+            tar.addfile(plain(ti, 0o755), io.BytesIO(script))
             tar.add(tmp, arcname=f"{root}/images.tar.gz", filter=plain)
             if a.llm:  # what `openjail llm` reads next to the script: the config template, docs, the build files
                 tar.add(HERE / "llm", arcname=f"{root}/llm",
@@ -3335,6 +3593,8 @@ def cmd_export(a):
                 tar.add(PRJ.jail / "config", arcname=f"{root}/project/config", filter=plain)
                 if (PRJ.jail / "opencode").is_dir():  # the project's own opencode config, if any
                     tar.add(PRJ.jail / "opencode", arcname=f"{root}/project/opencode", filter=plain)
+                if (PRJ.jail / "pi").is_dir():  # and its Pi config folder (see pi_root)
+                    tar.add(PRJ.jail / "pi", arcname=f"{root}/project/pi", filter=plain)
                 ws = tarfile.TarInfo(f"{root}/project/workspace")
                 ws.type, ws.mtime = tarfile.DIRTYPE, int(time.time())
                 tar.addfile(plain(ws))
@@ -3391,7 +3651,24 @@ def cmd_init(a):
     toml = root / "config" / "openjail.toml"
     if not toml.exists():
         toml.write_text(template())
+    owner = workspace_owner(root)
+    if owner and not is_known(root):
+        print(f"note: {root} is inside the workspace of {owner}: agents running there can edit this jail dir's "
+              "config/", file=sys.stderr)
+    if owner or git_above(root):  # where check_trust would refuse it: `init` by the user on this host approves it
+        mark_known(root)
     print(f"jail dir: {root}\n  config/openjail.toml  (never mounted)\n  workspace/            (mounted at /workspace)")
+
+
+def cmd_trust(a):
+    """Approve a jail dir that check_trust refuses (a clone, or one inside another project's workspace)."""
+    root = Path(a.dir or a.project or ".").expanduser().resolve()
+    if not (root / "config" / "openjail.toml").is_file():
+        sys.exit(f"{root} is not a jail dir (no config/openjail.toml); name the jail dir itself")
+    if DRY:
+        return print(f"dry run: would record {root} as trusted")
+    mark_known(root)
+    print(f"trusted: {root}\n  its config/ now decides mounts, env, ports and the image build for this jail")
 
 
 def dir_size(p):
@@ -3412,24 +3689,54 @@ def human(n):
 
 def cmd_uninstall(a):
     """List everything openjail put on this host (containers, images, volumes, its directories in your home), with
-    sizes; remove it after confirmation. Says what it leaves and how to remove that."""
-    def lines(*cmd):
-        return subprocess.run([engine(), *cmd], capture_output=True, text=True).stdout.splitlines()
+    sizes; remove it after confirmation. Says what it leaves and how to remove that. Both engines when both are
+    installed separately (Docker and rootless Podman keep separate stores); the other one is best effort."""
+    class Unreachable(Exception):
+        pass
 
-    containers = [l.split("\t") for l in lines("ps", "-a", "--filter", "label=openjail=1", "--format",
-                                                 "{{.Names}}\t{{.Image}}\t{{.Status}}")]
-    images = {}
-    for l in lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):
-        ref, iid, size = l.split("\t")
-        if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", ref):
-            images.setdefault(iid, [size, []])[1].append(ref)
-    for l in lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
-                   "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"):  # LLM images under other names
-        ref, iid, size = l.split("\t")
-        if ref not in images.setdefault(iid, [size, []])[1]:
-            images[iid][1].append(ref)
-    volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
-                     | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
+    def inventory(e, own):
+        """What engine e holds: (containers, images, volumes). The project's own engine answers with what it can; for
+        the other one a failing call (daemon down, no permission, too slow) raises Unreachable with the reason."""
+        def lines(*cmd):
+            try:
+                r = subprocess.run([e, *cmd], capture_output=True, text=True, timeout=None if own else 20)
+            except subprocess.TimeoutExpired:
+                raise Unreachable("no answer within 20 s")
+            except OSError as x:
+                raise Unreachable(str(x))
+            if r.returncode and not own:
+                raise Unreachable((r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1])
+            return r.stdout.splitlines()
+
+        def rows(ls, n):  # tab-separated rows; one that does not have n fields is not ours to read
+            return [f for f in (l.split("\t") for l in ls) if len(f) == n]
+
+        containers = rows(lines("ps", "-a", "--filter", "label=openjail=1", "--format",
+                                "{{.Names}}\t{{.Image}}\t{{.Status}}"), 3)
+        images = {}
+        for ref, iid, size in rows(lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):
+            # Podman lists local images as localhost/<name> and loaded ones as docker.io/<name>; remove by the listed ref
+            short = ref.removeprefix("localhost/").removeprefix("docker.io/")
+            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
+                images.setdefault(iid, [size, []])[1].append(ref)
+        for ref, iid, size in rows(lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
+                                         "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):  # LLM images under other names
+            if ref not in images.setdefault(iid, [size, []])[1]:
+                images[iid][1].append(ref)
+        for iid, (_size, refs) in images.items():  # an untagged image (<none>:<none>) is removed by its id
+            refs[:] = [r for r in refs if "<none>" not in r] or [iid]
+        volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
+                         | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
+        return containers, images, volumes
+
+    found = {}  # engine -> (containers, images, volumes)
+    unreachable = {}  # engine -> why it could not be queried
+    for e in filter(None, (engine(), other_engine())):
+        try:
+            found[e] = inventory(e, e == engine())
+        except Unreachable as x:
+            unreachable[e] = str(x)
+    multi = len(found) + len(unreachable) > 1
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openjail"
     config = llm_config_path().parent
     dirs = [(data_dir(), "per-project homes and /tmp: opencode sessions and history of every project", a.keep_data),
@@ -3438,13 +3745,16 @@ def cmd_uninstall(a):
     dirs = [(p, what, keep) for p, what, keep in dirs if p.exists()]
 
     print("openjail uninstall: what openjail put on this host\n")
-    print(f"containers ({len(containers)}; all users' on this Docker host):")
-    for name, image, status in containers:
-        print(f"  {name}  ({image}, {status})")
-    print(f"images ({len(images)}):")
-    for iid, (size, refs) in images.items():
-        print(f"  {', '.join(refs)}  {size}")
-    print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
+    for e, (containers, images, volumes) in found.items():
+        if multi:
+            print(f"{e}:")
+        print(f"containers ({len(containers)}" + ("; all users' on this Docker host" if e == "docker" else "") + "):")
+        for name, image, status in containers:
+            print(f"  {name}  ({image}, {status})")
+        print(f"images ({len(images)}):")
+        for iid, (size, refs) in images.items():
+            print(f"  {', '.join(refs)}  {size}")
+        print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
     print("directories (yours):")
     for p, what, keep in dirs:
         print(f"  {p}  {human(dir_size(p))}: {what}" + ("  [kept]" if keep else ""))
@@ -3457,9 +3767,11 @@ def cmd_uninstall(a):
     print("  your projects (workspaces, config/openjail.toml of jail dirs)")
     if llm_models:
         print(f"  the model files: {llm_models}")
+    for e, why in unreachable.items():
+        print(f"  {e}'s containers, images and volumes: it could not be queried ({why}); fix that and run this again")
     print("  Docker's build cache, shared with everything else on this host: `docker builder prune` (all of it)")
     print("  changes made as root for openjail, if any: firewall rules for docker0, the NVIDIA container toolkit / CDI spec")
-    if not (containers or images or volumes or any(not keep for _p, _w, keep in dirs)):
+    if not (any(c or i or v for c, i, v in found.values()) or any(not keep for _p, _w, keep in dirs)):
         return print("\nnothing to remove")
     if DRY:
         return print("\n(dry run: nothing removed)")
@@ -3469,18 +3781,21 @@ def cmd_uninstall(a):
         if input("\nRemove all of the above (except what is marked [kept])? [y/N] ").strip().lower() not in ("y", "yes"):
             return print("nothing removed")
     failed = 0
-    for name, _image, _status in containers:
-        r = subprocess.run([engine(), "rm", "-f", name], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed container " if not r.returncode else "FAILED container ") + name + (f": {r.stderr.strip()}" if r.returncode else ""))
-    for iid, (_size, refs) in images.items():
-        r = subprocess.run([engine(), "rmi", *refs], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed image " if not r.returncode else "FAILED image ") + ", ".join(refs) + (f": {r.stderr.strip()}" if r.returncode else ""))
-    for v in volumes:
-        r = subprocess.run([engine(), "volume", "rm", v], capture_output=True, text=True)
-        failed += bool(r.returncode)
-        print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
+    for e, (containers, images, volumes) in found.items():
+        if multi and (containers or images or volumes):
+            print(f"{e}:")
+        for name, _image, _status in containers:
+            r = subprocess.run([e, "rm", "-f", name], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed container " if not r.returncode else "FAILED container ") + name + (f": {r.stderr.strip()}" if r.returncode else ""))
+        for iid, (_size, refs) in images.items():
+            r = subprocess.run([e, "rmi", *refs], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed image " if not r.returncode else "FAILED image ") + ", ".join(refs) + (f": {r.stderr.strip()}" if r.returncode else ""))
+        for v in volumes:
+            r = subprocess.run([e, "volume", "rm", v], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
     for p, _what, keep in dirs:
         if keep:
             continue
@@ -4003,7 +4318,7 @@ def llm_run_args(path, c):
         addr = gateway_ip() if b == "docker0" else b
         if b == "docker0" and podman() and not iface_ipv4("docker0"):
             sys.exit('[container] bind "docker0": this host has no docker0 interface (Docker is not installed), so '
-                     "Podman jails have no host-only address to reach the server on yet: see the dev notes (Podman-only hosts)")
+                     "Podman jails have no host-only address to reach the server on yet (llm/README.md, section Podman)")
         if not (addr.startswith("127.") or b == "docker0"):
             print(f"warning: inference port published on {addr}: the gate has no API keys yet, firewall it",
                   file=sys.stderr)
@@ -4566,7 +4881,7 @@ def cmd_llm_bench(a):
                  "(the benchmark needs them to itself)")
     samples, stop = [], threading.Event()
     sampler = threading.Thread(target=bench_sampler, args=(port, stop, samples), daemon=True)
-    env = [x for k, v in spec["env"].items() for x in ("-e", f"{k}={v}")]
+    env, client_env = exec_env(spec["env"].items(), set(spec["env"]))  # values off the engine's command line
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     print(f"{tool} {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "") + ": "
           + " ".join(args), file=sys.stderr)
@@ -4575,7 +4890,7 @@ def cmd_llm_bench(a):
     try:
         proc = subprocess.Popen([engine(), "exec", *env, LLM_NAME, "sh", "-c",
                                  f'echo $$ > /tmp/openjail-bench.pid; exec /opt/llama/{tool} "$@"', "sh", *args],
-                                stdout=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, text=True, env={**os.environ, **client_env})
         out, _ = proc.communicate()
     except KeyboardInterrupt:
         subprocess.run([engine(), "exec", LLM_NAME, "sh", "-c", 'kill "$(cat /tmp/openjail-bench.pid)"'],
@@ -4771,6 +5086,17 @@ def add_llm_parser(s):
     ld.add_argument("--instance", help="where to load it (needed when several instances serve the model)")
 
 
+class VersionAction(argparse.Action):
+    """--version: looked up when it is used, not on every run (it may call git)."""
+    def __init__(self, option_strings, dest, **kw):
+        super().__init__(option_strings, argparse.SUPPRESS, nargs=0, default=argparse.SUPPRESS,
+                         help="print the openjail version (the commit of the checkout or of the exported bundle) and exit")
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(version_line())
+        parser.exit()
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="openjail", description=__doc__)
     p.add_argument("-C", "--project", metavar="DIR", help="project directory (default: current directory)")
@@ -4782,6 +5108,7 @@ def build_parser():
                    help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
     p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
+    p.add_argument("--version", action=VersionAction)
     s = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, f, help, project=True, **kw):
@@ -4791,6 +5118,8 @@ def build_parser():
 
     bp = add("build", cmd_build, "fetch opencode, build the image", project=False)
     bp.add_argument("--version", metavar="X.Y.Z", help=f"opencode version, or latest (default: {OPENCODE_PIN}, pinned)")
+    bp.add_argument("--opencode-sha256", metavar="HEX",
+                    help="SHA-256 the opencode tarball must have (for a --version other than the pinned one, which is always checked)")
     bp.add_argument("--plugin", action="append", metavar="SPEC",
                     help="plugin baked into the image (repeatable; replaces the Dockerfile default; --plugin '' = none)")
     bp.add_argument("--claude", dest="with_claude", action="store_true", help="also install Claude Code")
@@ -4801,6 +5130,8 @@ def build_parser():
     bp.add_argument("--pi", dest="with_pi", action="store_true",
                     help=f"also install Pi and the extensions in pi/package.json (with Node.js {NODE_PIN})")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
+    add("trust", cmd_trust, "approve a jail dir openjail refuses to use: a clone, or one inside another project's "
+        "workspace", project=False).add_argument("dir", nargs="?")
     add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
     add("claude", cmd_claude, "run Claude Code here (implies --claude); options after it go to claude")
     add("pi", cmd_pi, "run Pi here (implies --pi); options after it go to pi")

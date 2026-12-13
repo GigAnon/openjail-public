@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the openjail-llm gate: leases (ported from the previous gate), data-plane policy, and the
+"""Tests for the openjail-llm gate: leases, data-plane policy, and the
 llama-server lifecycle against a real child process (fake_llama_server.py).
 
     python3 -m unittest -v test_llm_gate      (from this directory; needs aiohttp)
@@ -136,11 +136,22 @@ file = "/abs/beta.gguf"
 
 
 # ============================================================================
-# Leases (ported from the previous gate's tests, same contract)
+# Leases
 # ============================================================================
 
 class LeaseTests(GateCase):
     gate_toml = 'default_state = "running"\ndefault_ttl = 3600\n'
+
+    async def test_requests_from_a_web_page_are_refused(self):
+        h = {"Origin": "https://example.com"}
+        for client, method, path in ((self.control, "POST", "/gate/unload"), (self.control, "POST", "/gate/pause"),
+                                     (self.control, "GET", "/gate/status"), (self.data, "POST", "/v1/chat/completions"),
+                                     (self.data, "OPTIONS", "/v1/chat/completions"), (self.data, "GET", "/v1/models")):
+            r = await client.request(method, path, headers=h)
+            self.assertEqual(r.status, 403, (method, path))
+            self.assertEqual((await r.json())["error"], "origin_not_allowed")
+        self.assertEqual((await self.control.get("/gate/status")).status, 200)  # no Origin: served
+        self.assertFalse((await (await self.control.get("/gate/status")).json()).get("paused"))
 
     async def test_running_status_has_no_lease_fields(self):
         body = await self.status()

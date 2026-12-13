@@ -777,6 +777,12 @@ def main():
     if log:
         with open(log, "a") as fh:
             fh.write(line + "\n")
+    envlog = os.environ.get("FAKE_ENGINE_ENVLOG")
+    if envlog and argv[:1] in (["run"], ["exec"]):
+        # `-e NAME` takes the value from this process's environment: record the name-only ones with their values
+        names = [argv[i + 1] for i, x in enumerate(argv[:-1]) if x in ("-e", "--env") and "=" not in argv[i + 1]]
+        with open(envlog, "a") as fh:
+            fh.write(json.dumps({"argv": argv, "env": {n: os.environ.get(n, "") for n in names}}) + "\n")
     PATH_STATE = (os.environ.get("FAKE_ENGINE_STATE_PODMAN") if PODMAN else None) or os.environ.get("FAKE_ENGINE_STATE") or None
     ST = load_state()
     before = json.dumps(ST, sort_keys=True)

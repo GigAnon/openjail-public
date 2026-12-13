@@ -104,8 +104,9 @@ tar xf openjail-bundle.tar && cd openjail-bundle
 cd ~/some/project && /path/to/openjail-bundle/openjail run
 ```
 
-With `--with-project` the bundle also holds `project/`: the project's `config/` (toml included) and an empty
-`workspace/`, a ready-to-use jail dir. On the target: `cp -r project ~/myproject`, edit the host paths in its
+With `--with-project` the bundle also holds `project/`: the project's `config/` (toml included), its `opencode/` and
+`pi/` folders if it has them, and an empty `workspace/`, a ready-to-use jail dir. The toml is copied as it is: export
+warns when it holds `web_password` or secret-looking `[env]` keys, and such a bundle is to be kept private. On the target: `cp -r project ~/myproject`, edit the host paths in its
 `config/openjail.toml`, then `./openjail -C ~/myproject import images.tar.gz` (this also re-tags the project image for
 that directory) and `./openjail -C ~/myproject run`. Keep the rest of `config/` unchanged: otherwise openjail would try
 to rebuild the image, which needs the network.
@@ -113,12 +114,13 @@ to rebuild the image, which needs the network.
 ## Commands
 
 ```
-./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned); fetch opencode (x64 glibc), build openjail/opencode:<ver>
+./openjail build [--version X.Y.Z|latest] [--plugin SPEC]   # default 2.2.7 (pinned, download SHA-256 checked); fetch opencode (x64 glibc), build openjail/opencode:<ver>
+#   --opencode-sha256 HEX is the SHA-256 to check another --version against (without it that download is not verified: a warning prints the hash)
 #   --claude also installs Claude Code (signed apt repo; --claude-channel stable|latest, --claude-version X.Y.Z)
 #   --pi also installs Pi and its extensions (pi/package.json, locked), with a checksum-verified Node.js
 #   --pi-package NAME@X.Y.Z (repeatable, implies --pi) bakes one more Pi package
 #   openjail --pi build: Pi only, no opencode (openjail/opencode:pi-<Pi version>; opencode commands refuse it)
-#   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.0, `--plugin ''` = none
+#   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.2, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
 openjail [opts] opencode [opencode args]
@@ -148,12 +150,16 @@ openjail llm pause|resume|unload|load                 # its gate: pause inferenc
 openjail llm config|reload|history                    # model command lines and warnings; apply config edits; lifecycle
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
-openjail uninstall                                    # list what openjail put on this host (sizes), remove it on confirmation
+openjail uninstall                                    # list what openjail put on this host (sizes; Docker and Podman when both are installed), remove it on confirmation
+openjail trust [DIR]                                  # approve a jail dir openjail refuses (a clone, or one inside another project's workspace)
+openjail --version                                    # which openjail this is (git describe, or the identity `export` stamped into a bundle's copy)
 openjail completion                                   # how to turn on Tab completion (argcomplete)
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
-`-e K[=V]`, `--image`, `--claude`, `--dry-run`. The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
+`-e K[=V]`, `--image`, `--claude`, `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
+environment, not its command line (other users of the host cannot read them in the process list; `--dry-run` shows
+the names only). The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
 or `podman` forces one.
 
 Tab completion (optional) uses [argcomplete](https://github.com/kislyuk/argcomplete): `pip install --user argcomplete`
@@ -224,7 +230,7 @@ Then `openjail reload` (the AppImage is mounted and the port published when the 
 - Pi jails: `openjail --pi chamber` runs the same OpenChamber against Pi, through a connector that answers it as
   opencode's service would (baked into the image with `--pi`; see Pi).
 
-## Claude Code (experimental)
+## Claude Code
 
 `openjail build --claude` puts Claude Code (native binary from Anthropic's signed apt repo, no node) into the same
 image as opencode. `--claude` then picks it for a command: `openjail --claude run` (or `openjail claude [ARGS]`)
@@ -543,8 +549,10 @@ Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` bui
 silently, whenever it or the base image changes: start it with `ARG BASE=openjail/opencode:latest` / `FROM ${BASE}` (the default only silences a Docker lint warning; openjail always passes `BASE`).
 
 Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a repository cloned into `workspace/`
-cannot ship openjail config (it still can ship opencode's own project config: `opencode.json*`, `.opencode/`). Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
-repository). Env values are visible to the agent inside the container: no secrets.
+cannot ship openjail config (it still can ship opencode's own project config: `opencode.json*`, `.opencode/`). A jail dir that is (or is in) a git
+repository below your home and was never used on this host is refused until you approve it with `openjail trust DIR`,
+and so is a jail dir inside another project's workspace: read its `config/` first (mounts, env, ports, Dockerfile).
+`openjail init` approves the jail dir it makes. Env values are visible to the agent inside the container: no secrets.
 
 ## Limits
 

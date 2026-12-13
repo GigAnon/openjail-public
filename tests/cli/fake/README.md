@@ -6,6 +6,10 @@
 ## Env
 
 - `FAKE_ENGINE_LOG`: each call appends one line: `<program> <argv joined with shlex.join>`, even failing calls.
+- `FAKE_ENGINE_ENVLOG`: each `run` and `exec` call appends one JSON line `{"argv": [...], "env": {NAME: value}}`; `env`
+  holds the `-e NAME` (no `=`) variables of the call with the values the fake got in its own environment, as a real
+  engine client would pass them on (openjail keeps secrets off the client's command line this way). `run` also records
+  them in the container's `env`.
 - `FAKE_ENGINE_STATE`: JSON state file, read at every call, rewritten only when it changed. Unset: empty, not saved.
 
 ## State
