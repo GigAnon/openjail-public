@@ -659,6 +659,82 @@ def check_toml_keys(cfg, where):
     check_toml_types(cfg)
 
 
+def known_projects():
+    """Project directories used on this host: the `path` file each one's state folder holds (written at its first
+    start, by `openjail init` and by `openjail trust`)."""
+    out = []
+    for f in sorted(data_dir().glob("*/path")):
+        with contextlib.suppress(OSError, ValueError):
+            out.append(Path(f.read_text().strip()))
+    return out
+
+
+def is_known(jail):
+    f = data_dir() / phash(jail) / "path"
+    try:
+        return f.read_text().strip() == str(jail)
+    except (OSError, ValueError):
+        return False
+
+
+def workspace_owner(d):
+    """The project whose workspace holds the directory d, a place its agent can write: a jail dir above d (its
+    workspace/), or a project used on this host (its workspace/ wherever that resolves to, or the directory itself
+    for one without a jail dir). None when there is none."""
+    def writable(root):
+        return (root / "workspace").resolve() if (root / "config" / "openjail.toml").is_file() else root.resolve()
+
+    above = [o for o in d.parents if (o / "config" / "openjail.toml").is_file()]
+    for root in [*above, *known_projects()]:
+        if root == d:
+            continue
+        try:
+            ws = writable(root)
+        except OSError:
+            continue
+        if d == ws or ws in d.parents:
+            return root
+    return None
+
+
+def git_above(jail):
+    """The git repository a jail dir is (or is in), looking no higher than the user's home: a home kept in git does
+    not make every jail in it a clone."""
+    home = Path.home().resolve()
+    for d in (jail, *jail.parents):
+        if home in jail.parents and (d == home or d in home.parents):
+            return None
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def check_trust(jail):
+    """A jail dir's config/ decides mounts, env, ports and the image build: it is trusted. Refuse one this user has
+    not used or approved on this host when it sits where someone else could have put it: in a workspace an agent
+    can write, or in a git repository (a clone)."""
+    if is_known(jail):
+        return
+    fix = (f"If you made it or have read its config/ (openjail.toml: mounts, env, ports; the Dockerfile): "
+           f"`openjail trust {jail}`")
+    owner = workspace_owner(jail)
+    if owner:
+        sys.exit(f"{jail} is a jail dir inside the workspace of {owner}: an agent can write there, so its config/ "
+                 f"is not trusted. Run openjail from {owner} (or its workspace), or move it out. {fix}")
+    git = git_above(jail)
+    if git:
+        where = "is a git repository" if git == jail else f"is inside the git repository {git}"
+        sys.exit(f"{jail} {where} and has not been used on this host: a cloned jail dir's config/ is not trusted "
+                 f"until you say so. {fix}")
+
+
+def mark_known(jail):
+    base = data_dir() / phash(jail)
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    (base / "path").write_text(f"{jail}\n")
+
+
 class Project:
     """A jail dir (<root>/config/openjail.toml + <root>/workspace/), found by walking up; else the plain
     directory itself is the workspace and there is no project config."""
@@ -666,14 +742,8 @@ class Project:
     def __init__(self, start):
         start = start.resolve()
         self.jail = next((d for d in (start, *start.parents) if (d / "config" / "openjail.toml").is_file()), None)
-        # A jail's workspace/ is writable from inside the jail: a jail dir found in one (planted by an agent or a
-        # cloned repository) must not become the trusted project config.
-        for outer in self.jail.parents if self.jail else ():
-            ws = (outer / "workspace").resolve()
-            if (outer / "config" / "openjail.toml").is_file() and (self.jail == ws or ws in self.jail.parents):
-                sys.exit(f"{self.jail} is a jail dir inside the workspace of the jail {outer}: an agent can write "
-                         f"there, so its config/ is not trusted. Run openjail from {outer} (or its workspace), or "
-                         f"move {self.jail} out of {ws} if you made it yourself")
+        if self.jail:
+            check_trust(self.jail)
         self.cfg, self.workdir = {}, "/workspace"
         if not self.jail:
             self.root = self.workspace = start
@@ -688,13 +758,6 @@ class Project:
             self.workspace = (self.jail / "workspace").resolve()
             if not self.workspace.is_dir():
                 sys.exit(f"{self.jail}/workspace is not a directory (openjail init creates it)")
-            git = next((d for d in (self.jail, *self.jail.parents) if (d / ".git").exists()), None)
-            if git == self.jail:
-                print(f"warning: {self.jail} is a git repository; was this jail dir cloned? config/ is trusted",
-                      file=sys.stderr)
-            elif git:
-                print(f"warning: {self.jail} is inside the git repository {git}; was this jail dir cloned? "
-                      "config/ is trusted", file=sys.stderr)
             if start == self.workspace or self.workspace in start.parents:
                 self.workdir = "/workspace" + ("/" + start.relative_to(self.workspace).as_posix()
                                                  if start != self.workspace else "")
@@ -1362,7 +1425,7 @@ def check_image(img):
     o = other_engine()
     if o and subprocess.run([o, "image", "inspect", img], capture_output=True).returncode == 0:
         how = (f"docker save {img} | podman load" if o == "docker" else
-               f"OPENJAIL_ENGINE=podman openjail export -o b.tar, then OPENJAIL_ENGINE=docker openjail import "
+               "OPENJAIL_ENGINE=podman openjail export -o b.tar, then OPENJAIL_ENGINE=docker openjail import "
                "<the bundle's images.tar.gz>")
         sys.exit(f"{img} is in {o}, not in {engine()} (separate image stores; openjail uses {engine()}: {ENGINE_WHY}).\n"
                  f"  copy it: {how}\n  or use {o}: OPENJAIL_ENGINE={o}, or engine = \"{o}\" in openjail.toml")
@@ -3586,7 +3649,24 @@ def cmd_init(a):
     toml = root / "config" / "openjail.toml"
     if not toml.exists():
         toml.write_text(template())
+    owner = workspace_owner(root)
+    if owner and not is_known(root):
+        print(f"note: {root} is inside the workspace of {owner}: agents running there can edit this jail dir's "
+              "config/", file=sys.stderr)
+    if owner or git_above(root):  # where check_trust would refuse it: `init` by the user on this host approves it
+        mark_known(root)
     print(f"jail dir: {root}\n  config/openjail.toml  (never mounted)\n  workspace/            (mounted at /workspace)")
+
+
+def cmd_trust(a):
+    """Approve a jail dir that check_trust refuses (a clone, or one inside another project's workspace)."""
+    root = Path(a.dir or a.project or ".").expanduser().resolve()
+    if not (root / "config" / "openjail.toml").is_file():
+        sys.exit(f"{root} is not a jail dir (no config/openjail.toml); name the jail dir itself")
+    if DRY:
+        return print(f"dry run: would record {root} as trusted")
+    mark_known(root)
+    print(f"trusted: {root}\n  its config/ now decides mounts, env, ports and the image build for this jail")
 
 
 def dir_size(p):
@@ -4799,7 +4879,7 @@ def cmd_llm_bench(a):
                  "(the benchmark needs them to itself)")
     samples, stop = [], threading.Event()
     sampler = threading.Thread(target=bench_sampler, args=(port, stop, samples), daemon=True)
-    env = [x for k, v in spec["env"].items() for x in ("-e", f"{k}={v}")]
+    env, client_env = exec_env(spec["env"].items(), set(spec["env"]))  # values off the engine's command line
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     print(f"{tool} {spec['model']}" + (f" (instance {spec['instance']})" if c["explicit"] else "") + ": "
           + " ".join(args), file=sys.stderr)
@@ -4808,7 +4888,7 @@ def cmd_llm_bench(a):
     try:
         proc = subprocess.Popen([engine(), "exec", *env, LLM_NAME, "sh", "-c",
                                  f'echo $$ > /tmp/openjail-bench.pid; exec /opt/llama/{tool} "$@"', "sh", *args],
-                                stdout=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, text=True, env={**os.environ, **client_env})
         out, _ = proc.communicate()
     except KeyboardInterrupt:
         subprocess.run([engine(), "exec", LLM_NAME, "sh", "-c", 'kill "$(cat /tmp/openjail-bench.pid)"'],
@@ -5048,6 +5128,8 @@ def build_parser():
     bp.add_argument("--pi", dest="with_pi", action="store_true",
                     help=f"also install Pi and the extensions in pi/package.json (with Node.js {NODE_PIN})")
     add("init", cmd_init, "create config/ and workspace/ in a directory", project=False).add_argument("dir", nargs="?")
+    add("trust", cmd_trust, "approve a jail dir openjail refuses to use: a clone, or one inside another project's "
+        "workspace", project=False).add_argument("dir", nargs="?")
     add("opencode", cmd_opencode, "run opencode here; options after it go to opencode")
     add("claude", cmd_claude, "run Claude Code here (implies --claude); options after it go to claude")
     add("pi", cmd_pi, "run Pi here (implies --pi); options after it go to pi")

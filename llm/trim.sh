@@ -46,6 +46,7 @@ for d in $rocm_dirs; do
     seeds="$seeds $(ls "$d"/libamdhip64.so* "$d"/libamd_comgr.so* "$d"/libhsa-runtime64.so* 2>/dev/null | tr '\n' ' ')"
 done
 # rocminfo, to check the GPUs from inside the container
+# shellcheck disable=SC2044  # paths under /opt in our own image: no spaces
 for b in $(find /opt -maxdepth 4 -path '*/bin/rocminfo' 2>/dev/null); do seeds="$seeds $b"; done
 
 # transitive closure of the shared-library dependencies
@@ -86,6 +87,7 @@ for d in $rocm_dirs; do
 done
 
 # marketing names of the GPUs (libdrm), cosmetic but cheap
+# shellcheck disable=SC2044
 for ids in $(find /opt -maxdepth 6 -name amdgpu.ids 2>/dev/null); do copy "$ids"; done
 
 # the dynamic-linker registration goes with the tree (the runtime base runs ldconfig)

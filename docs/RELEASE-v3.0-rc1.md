@@ -1,7 +1,6 @@
-<!-- Draft release notes for the next release candidate. The maintainer picks the tag name and renames this file to docs/RELEASE-<tag>.md. Covers main since v2.0-rc1. -->
-# openjail (next release candidate)
+# openjail v3.0-rc1
 
-A release candidate. Since v2.0-rc1: Pi as a third agent (with tmux, subagents, permissions and OpenChamber support),
+A release candidate for 3.0. Since v2.0-rc1: Pi as a third agent (with tmux, subagents, permissions and OpenChamber support),
 opencode pinned to 2.2.7 with a checked download, telemetry off for every agent, the container user renamed to
 `openjail`, llama.cpp v1.1.1 for `openjail llm`, and a test suite for the CLI that found and fixed a number of bugs.
 
@@ -20,6 +19,16 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   looked at opencode containers.
 - **The base image is about 250 MB larger**: a C/C++ toolchain (`build-essential`, `pkg-config`, `python3-dev`), for
   pip packages without wheels, node-gyp, cgo, cargo's linker and `make`.
+
+- **A cloned jail dir must be approved once**: a jail dir that is, or is inside, a git repository (below your home)
+  and was never used on this host is refused until `openjail trust DIR`; so is a jail dir inside the workspace of
+  another project (where an agent can write). Jail dirs you already use keep working; `openjail init` approves the
+  one it makes. Before, openjail printed a warning and used the jail's `config/` anyway.
+- **`[env]` values and `-e K=V` no longer appear on the engine's command line**: they reach it through its
+  environment (`-e NAME`), so other users of the host cannot read them in the process list. `--dry-run` shows the
+  names only. `web_password` and OpenChamber's passwords travel the same way.
+- **`openjail.toml` is type-checked**: a `[[mounts]]` entry without `src`/`dst`, a boolean in `[env]` or a
+  non-string where a string is expected is now an error with a one-line message.
 
 ## New
 
@@ -54,6 +63,15 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   `--opencode-sha256 HEX` supplies the hash, and without it the build warns and prints the hash it computed.
 - `openjail build --dry-run` prints the URLs it would download and downloads nothing.
 
+- **`openjail --version`**: `git describe` and the commit date from a checkout; `export` stamps that identity into
+  the bundled script and the bundle's README, so an offline host can say which openjail it runs.
+- **`openjail uninstall` covers Docker and Podman** when both are installed, and finds Podman's `localhost/` images.
+- **Offline bundles**: the README describes Docker or Podman and all three agents; `--with-project` also packs the
+  jail's `pi/` folder and warns when `openjail.toml` holds `web_password` or secret-looking `[env]` keys.
+- **The project home is never followed out of**: a symlink planted there from inside the jail stops the start
+  instead of having the host create files at its target.
+- **`openchamber_bind`** accepts IPv6 addresses and is checked to be an IP address.
+
 ### Image
 - C/C++ toolchain: see Breaking changes.
 
@@ -70,6 +88,10 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   documented with workarounds (`GGML_CUDA_ALLREDUCE = "none"`, `NCCL_P2P_DISABLE = "1"`) in `llm/README.md`.
 - Benchmarks (`llm/BENCHMARKS.md`) for tensor split on two and three cards and for a single card; a design note for a
   router in front of several endpoints (`llm/ROUTER.md`, nothing implemented).
+
+- **The gate refuses requests from web pages** (any request with an `Origin` header): its ports have no
+  authentication, and a page open in a browser on the host could otherwise pause or unload it.
+- **`openjail llm bench`** passes the model's environment through the engine's environment, like `[env]`.
 
 ### Project
 - **Licence: BSD 3-Clause.**

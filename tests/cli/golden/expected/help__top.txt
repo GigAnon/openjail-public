@@ -1,15 +1,17 @@
 rc=0
 usage: openjail [-h] [-C DIR] [--config-dir CONFIG_DIR] [--gpu GPU] [-e K[=V]]
                 [--image IMAGE] [--claude] [--pi] [--dry-run] [--version]
-                {build,init,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
+                {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
 
 openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a
 hardened, per-project container.
 
 positional arguments:
-  {build,init,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion}
+  {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion}
     build               fetch opencode, build the image
     init                create config/ and workspace/ in a directory
+    trust               approve a jail dir openjail refuses to use: a clone,
+                        or one inside another project's workspace
     opencode            run opencode here; options after it go to opencode
     claude              run Claude Code here (implies --claude); options after
                         it go to claude

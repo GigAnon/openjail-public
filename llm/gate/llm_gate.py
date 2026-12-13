@@ -1457,6 +1457,17 @@ def json_response(status: int, obj) -> web.Response:
                              headers={"Cache-Control": "no-store"})
 
 
+@web.middleware
+async def refuse_browser_origin(request: web.Request, handler):
+    """The gate has no authentication, and its ports are reachable from a browser on the host: a web page there
+    could pause, unload or run inference with a cross-site request. Browsers put an Origin header on those (and on
+    every preflight); the gate's own clients are not browsers and send none, so a request carrying one is refused."""
+    if "Origin" in request.headers:
+        return json_response(403, {"error": "origin_not_allowed",
+                                   "message": "the openjail-llm gate does not serve requests from web pages"})
+    return await handler(request)
+
+
 class AmbiguousInstance(ConfigError):
     """A control request that applies to one instance, without saying which, while there are several."""
 
@@ -1649,10 +1660,10 @@ class Gate:
 
     def apps(self) -> tuple[dict[str, web.Application], web.Application]:
         """One data application per instance (served on its port), and the control application."""
-        control = web.Application(client_max_size=1024 * 1024)
+        control = web.Application(client_max_size=1024 * 1024, middlewares=[refuse_browser_origin])
         datas = {}
         for inst in self.instances.values():
-            data = web.Application(client_max_size=self.s.max_body)
+            data = web.Application(client_max_size=self.s.max_body, middlewares=[refuse_browser_origin])
             data.router.add_get("/healthz", self.healthz)
             datas[inst.name] = data
         for app in (control, *datas.values()) if self.s.control_on_data else (control,):

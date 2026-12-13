@@ -755,8 +755,9 @@ class TestC63Project(UnitCase):
         self.assertIn("is not a directory (openjail init creates it)", str(cm.exception))
         jail = make_jail(self.base / "g")
         (jail / ".git").mkdir()
-        _, err = stderr_of(mod.Project, jail)
-        self.assertIn("is a git repository", err)
+        with self.assertRaises(SystemExit) as cm:
+            mod.Project(jail)
+        self.assertIn("is a git repository and has not been used on this host", str(cm.exception))
 
     def test_a_malformed_toml_is_a_message(self):
         jail = make_jail(self.base, toml="this is = = not toml\n")

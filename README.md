@@ -151,6 +151,7 @@ openjail llm config|reload|history                    # model command lines and 
 openjail llm bench [MODEL] [-d 0,65536]               # llama-bench with the GPUs freed, temperatures/power sampled
 openjail export --llm IMAGE                           # add an LLM image (and llm/) to the offline bundle
 openjail uninstall                                    # list what openjail put on this host (sizes; Docker and Podman when both are installed), remove it on confirmation
+openjail trust [DIR]                                  # approve a jail dir openjail refuses (a clone, or one inside another project's workspace)
 openjail --version                                    # which openjail this is (git describe, or the identity `export` stamped into a bundle's copy)
 openjail completion                                   # how to turn on Tab completion (argcomplete)
 ```
@@ -548,8 +549,10 @@ Flags override the toml (`--gpu`, `--config-dir`, `-e`). `config/Dockerfile` bui
 silently, whenever it or the base image changes: start it with `ARG BASE=openjail/opencode:latest` / `FROM ${BASE}` (the default only silences a Docker lint warning; openjail always passes `BASE`).
 
 Trust: `config/` is as trusted as your shell. The agent cannot reach it, and a repository cloned into `workspace/`
-cannot ship openjail config (it still can ship opencode's own project config: `opencode.json*`, `.opencode/`). Do not clone a whole jail dir from an untrusted source (openjail warns if the jail dir is a git
-repository). Env values are visible to the agent inside the container: no secrets.
+cannot ship openjail config (it still can ship opencode's own project config: `opencode.json*`, `.opencode/`). A jail dir that is (or is in) a git
+repository below your home and was never used on this host is refused until you approve it with `openjail trust DIR`,
+and so is a jail dir inside another project's workspace: read its `config/` first (mounts, env, ports, Dockerfile).
+`openjail init` approves the jail dir it makes. Env values are visible to the agent inside the container: no secrets.
 
 ## Limits
 

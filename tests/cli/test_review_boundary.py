@@ -3,7 +3,8 @@
 1. A jail dir found inside another jail's workspace/ is refused: the agent can write there, so a config/openjail.toml
    planted in it (a [[mounts]] of the host home, read-write) must never become the project config. A jail elsewhere
    (a sibling of another jail, outside its workspace, or found from deep inside its own workspace) still works.
-   A .git in the jail dir or in any folder above it gives a warning.
+   A jail dir that is (or is in) a git repository below the user's home, and was never used here, is refused
+   until `openjail trust`; so is one inside the workspace of any project used on this host.
 2. The host prepares the per-project home (mount stubs, stale stub cleanup, Pi's settings) as the user, in a folder
    the agent can write: a symlink planted there (a home component, or a mount stub itself) stops the start before
    anything is created, written or removed through it.
@@ -122,27 +123,34 @@ class TestJailsThatStillWork(BoundaryCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
-class TestGitWarning(BoundaryCase):
-    def test_no_warning_without_git(self):
+class TestGitClone(BoundaryCase):
+    """A jail dir that is, or is inside, a git repository is refused until it was used here or `openjail trust`ed."""
+
+    def test_no_refusal_without_git(self):
         r = self.oj("--dry-run", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("git repository", r.stderr)
 
-    def test_git_in_the_jail_dir(self):
+    def test_git_in_the_jail_dir_is_refused_then_trusted(self):
         (self.jail / ".git").mkdir()
         r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"{self.jail.resolve()} is a git repository and has not been used on this host", r.stderr)
+        self.assertIn(f"`openjail trust {self.jail.resolve()}`", r.stderr)
+        self.assertEqual(self.oj("info").returncode, 1)
+        t = self.oj_in(self.jail.parent, "trust", str(self.jail))
+        self.assertEqual(t.returncode, 0, t.stderr)
+        r = self.oj("--dry-run", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"warning: {self.jail.resolve()} is a git repository", r.stderr)
-        self.assertIn("config/ is trusted", r.stderr)
+        self.assertNotIn("git repository", r.stderr)
 
     def test_git_in_an_ancestor_of_the_jail_dir(self):
         repo = self.jail.parent / "checkout"
         (repo / ".git").mkdir(parents=True)
         j = self.make_jail(repo / "deploy" / "j")
         r = self.oj_in(j / "workspace", "--dry-run", "serve")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"warning: {j.resolve()} is inside the git repository {repo.resolve()}", r.stderr)
-        self.assertIn("config/ is trusted", r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"{j.resolve()} is inside the git repository {repo.resolve()}", r.stderr)
 
     def test_git_file_of_a_worktree_counts(self):
         repo = self.jail.parent / "wt"
@@ -150,14 +158,76 @@ class TestGitWarning(BoundaryCase):
         (repo / ".git").write_text("gitdir: /elsewhere\n")
         j = self.make_jail(repo / "j")
         r = self.oj_in(j / "workspace", "info")
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("git repository", r.stderr)
 
-    def test_git_inside_the_workspace_is_not_a_warning(self):
+    def test_a_jail_used_before_it_became_a_repository_keeps_working(self):
+        self.assertEqual(self.oj("serve").returncode, 0)  # first start: its state folder now names it
+        (self.jail / ".git").mkdir()
+        r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_git_at_or_above_the_users_home_does_not_count(self):
+        home = Path(self.env["HOME"])
+        (home / ".git").mkdir(parents=True, exist_ok=True)
+        j = self.make_jail(home / "projects" / "j")
+        r = self.oj_in(j, "--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (home / "projects" / ".git").mkdir()  # a repository below the home does
+        self.assertEqual(self.oj_in(j, "--dry-run", "serve").returncode, 1)
+
+    def test_git_inside_the_workspace_is_not_a_refusal(self):
         (self.workspace / "repo" / ".git").mkdir(parents=True)
         r = self.oj_in(self.workspace / "repo", "--dry-run", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("git repository", r.stderr)
+
+    def test_init_in_a_repository_approves_it(self):
+        repo = self.jail.parent / "mine"
+        (repo / ".git").mkdir(parents=True)
+        self.assertEqual(self.oj_in(repo, "init", str(repo / "j")).returncode, 0)
+        r = self.oj_in(repo / "j", "--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_trust_wants_the_jail_dir_itself(self):
+        r = self.oj_in(self.workspace, "trust")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a jail dir", r.stderr)
+
+
+class TestKnownWorkspaces(BoundaryCase):
+    """Workspaces of projects used on this host count too, not only a jail dir found by walking up."""
+
+    def test_jail_planted_behind_a_symlinked_workspace(self):
+        real = self.jail.parent / "elsewhere"
+        self.workspace.rmdir()
+        real.mkdir()
+        self.workspace.symlink_to(real)
+        self.assertEqual(self.oj("serve").returncode, 0)  # the project is used once: known
+        inner = self.make_jail(real / "repo" / "sub", PLANTED)
+        r = self.oj_in(inner, "--dry-run", "serve")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("not trusted", r.stderr)
+        self.assertNotIn("/hosthome", r.stdout + r.stderr)
+
+    def test_jail_planted_in_a_plain_directory_project(self):
+        plain = self.jail.parent / "plain"
+        plain.mkdir()
+        self.assertEqual(self.oj_in(plain, "serve").returncode, 0)  # no jail dir: the directory is the workspace
+        inner = self.make_jail(plain / "sub", PLANTED)
+        r = self.oj_in(inner, "--dry-run", "serve")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("not trusted", r.stderr)
+        t = self.oj_in(plain, "trust", str(inner))
+        self.assertEqual(t.returncode, 0, t.stderr)
+        self.assertEqual(self.oj_in(inner, "--dry-run", "serve").returncode, 0)
+
+    def test_init_inside_a_workspace_notes_it_and_approves(self):
+        inner = self.workspace / "mine"
+        r = self.oj_in(self.workspace, "init", str(inner))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agents running there can edit", r.stderr)
+        self.assertEqual(self.oj_in(inner, "--dry-run", "serve").returncode, 0)
 
 
 class HomeCase(BoundaryCase):
