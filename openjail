@@ -1327,7 +1327,7 @@ def migrate_homes(base):
         st = {"moved": 0, "left": [], "errors": []}
         _merge_old_home(old, home, st)
         left = f"{old.name}.merged"
-        if not any(True for _ in os.scandir(old)):
+        if not os.listdir(old):
             old.rmdir()
             left = None
         else:
