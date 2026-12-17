@@ -562,11 +562,19 @@ class TestC61FingerprintRootsIdentityEngineArgs(UnitCase):
             mod.config_root(self.args(config_dir=str(self.base / "nope")))
         self.assertIn("config dir not found", str(cm.exception))
         with self.assertRaises(SystemExit) as cm:
-            mod.claude_root(self.args(config_dir=str(self.base / "nope")))
+            mod.claude_root(self.args(config_dir=str(self.base / "nope"), tool="claude"))
         self.assertIn("claude config dir not found", str(cm.exception))
         with self.assertRaises(SystemExit) as cm:
-            mod.pi_root(self.args(config_dir=str(self.base / "nope")))
+            mod.pi_root(self.args(config_dir=str(self.base / "nope"), tool="pi"))
         self.assertIn("pi config dir not found", str(cm.exception))
+
+    def test_config_dir_names_only_the_config_of_the_agent_the_command_runs(self):
+        self.set_jail()
+        nope = str(self.base / "nope")
+        self.assertIsNone(mod.claude_root(self.args(config_dir=nope)))  # opencode's --config-dir: not Claude Code's
+        self.assertIsNone(mod.pi_root(self.args(config_dir=nope)))
+        self.assertIsNone(mod.config_root(self.args(config_dir=nope, tool="pi")))
+        self.assertEqual(mod.pi_source(self.args(config_dir=nope)), "default ~/.pi/agent")
 
     def test_pi_root_prefers_the_jail_pi_folder(self):
         jail = self.set_jail()
@@ -772,6 +780,7 @@ class TestC64InfoTextAndAudit(UnitCase):
             "engine": {"name": "docker", "version": None, "rootless": None, "chosen_by": "test", "other": None},
             "state": {"dir": "/d", "exists": False, "dirs": []},
             "mounts": {"config_error": None, "config_root": None, "config_source": "default", "config_entries": [],
+                       "configs": [{"tool": "opencode", "root": None, "source": "default", "entries": [], "error": None}],
                        "extra": [], "identity": ["/c/passwd", "/c/group"], "gpu": None},
             "limits": {"error": "[limits] broken"}, "security": ["--read-only"], "env": [],
             "image": {"base": None, "base_in_other_engine": None, "project": None},
@@ -807,7 +816,9 @@ class TestC64InfoTextAndAudit(UnitCase):
                 "opencode": "1.0.0", "plugins": None, "claude_code": None, "pi": None, "pi_packages": []}
         i = self.info(image={"base": base, "base_in_other_engine": None, "project": None})
         i["project"]["tool"] = "pi"
-        i["mounts"].update(config_root="/cfg", config_source="the jail's pi/ folder", config_entries=[])
+        i["mounts"].update(config_root="/cfg", config_source="the jail's pi/ folder", config_entries=[],
+                           configs=[{"tool": "pi", "root": "/cfg", "source": "the jail's pi/ folder", "entries": [],
+                                     "error": None}])
         i["engine"]["version"] = "27"
         t = self.text(i, tool_name="pi")
         self.assertIn("config     /cfg (the jail's pi/ folder), read-only: nothing", t)
@@ -815,8 +826,9 @@ class TestC64InfoTextAndAudit(UnitCase):
         self.assertIn("Claude Code: no, Pi: no", t)
 
     def test_running_containers_show_their_config_currency(self):
-        i = self.info(running=[{"name": "openjail-x-1", "engine": "docker", "tool": "opencode", "role": "server",
-                                "status": "running", "started": "2026-01-01 10:00:00", "current_config": False}])
+        i = self.info(running=[{"name": "openjail-x-1", "engine": "docker", "tools": ["opencode"], "legacy": False,
+                                "role": "server", "status": "running", "started": "2026-01-01 10:00:00",
+                                "current_config": False}])
         self.assertIn("OLDER config: openjail reload", self.text(i))
 
     def test_image_summary_for_base_and_llm_images(self):

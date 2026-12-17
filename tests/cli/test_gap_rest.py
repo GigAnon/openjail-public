@@ -8,7 +8,7 @@ Section 1, MED
   2.  info / info --json with 2-3 running containers ....... new: InfoEachRunningContainer (json rows, text lines)
   3.  cross-engine guard only for opencode ................. new: CrossEngineGuard (pi/claude refused, opencode allowed)
   4.  chamber follow semantics (status/stop/logs, pi only) .. covered in part by test_gap_med (status, logs with flag);
-                                                              new: ChamberFollowsOnlyPi (logs and stop without a flag)
+                                                              new: ChamberOnTheOneContainer (logs and stop; was ChamberFollowsOnlyPi)
   5.  claude / join on a tty (exec -it) ..................... new: ClaudeOnATerminal (no container; running container)
   6.  fingerprint per tool at run-line level ............... new: FingerprintPerTool (dry-run run lines: label per tool).
                                                               golden normaliser now shows `openjail.fp=<FP>` (the hash
@@ -29,7 +29,7 @@ Section 2, MED
                                                               ExportDryRunWithAnEngineError (expectedFailure)
   15. `<container>` placeholder in dry-run goldens .......... new: PickPlaceholders (join, reload-opencode, plugin, logs,
                                                               web with three tools running; exact engine calls) and
-                                                              PickErrorNamesTheOtherTool (pi only, join)
+                                                              PickFindsTheOneContainer (was PickErrorNamesTheOtherTool)
   16. (LOW) TestC52 import missing archive asserts rc only .. fixed in test_scen_b.TestC52Import (exact engine line); the
                                                               bug (openjail raises CalledProcessError): new
                                                               ImportMissingArchive (expectedFailure)
@@ -82,7 +82,7 @@ PROBES (scratch copy /tmp/mut-r/openjail, run with OPENJAIL_UNDER_TEST; each cau
   P5  doctor throwaway runs without SEED                       [ProbeRunsSeedForEveryTool]
   P6  uninstall takes n as yes                                 [UninstallOnATerminal]
   P7  info current_config computed for every tool              [InfoEachRunningContainer]
-  P8  pick error without the other-tool hint                   [PickErrorNamesTheOtherTool]
+  P8  pick error without the other-tool hint                   [PickFindsTheOneContainer: the hint is gone with follow_running]
 Flake check: test_scen_b.TestC53Uninstall run 20 times in a row: 0 failures.
 
 Run: cd tests/cli && python3 -m unittest test_gap_rest test_fake_engine_r -q
@@ -219,44 +219,55 @@ class RCase(BCase):
 # ------------------------------------------------------------------------------------------------- info, several tools
 
 class InfoEachRunningContainer(RCase):
-    """REVIEW section 1 MED (info with 2-3 running containers) and LOW (text per container)."""
+    """info with the project's one container, and with one an older openjail made (text per container)."""
 
     def setUp(self):
         super().setUp()
         self.oc = self.serve()
-        self.cl = self.serve("--claude")
-        self.pi = self.serve("--pi")
         self.created = {c["name"]: c["created"] for c in self.containers()}
 
     def started(self, name):
         return self.created[name][:19].replace("T", " ")
 
-    def test_info_json_rows_carry_engine_tool_role_status_started_and_config_state(self):
+    def add_legacy(self):
+        def edit(st):
+            c = json.loads(json.dumps(st["containers"][0]))
+            c["name"], c["id"] = "openjail-pi-jail-0a0a", "e" * 64
+            c["labels"] = {k: v for k, v in c["labels"].items() if k != "openjail.tools"} | {"openjail.tool": "pi"}
+            st["containers"].append(c)
+        self.edit_state(edit)
+        self.created["openjail-pi-jail-0a0a"] = self.created[self.oc]
+
+    def test_info_json_rows_carry_engine_tools_role_status_started_and_config_state(self):
         r = self.oj("info", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = json.loads(r.stdout)["running"]
-        self.assertEqual([(c["name"], c["engine"], c["tool"], c["role"], c["status"]) for c in rows], [
-            (self.oc, "docker", "opencode", "server", "running"),
-            (self.cl, "docker", "claude", "server", "running"),
-            (self.pi, "docker", "pi", "server", "running")])
-        self.assertEqual([c["started"] for c in rows], [self.started(n) for n in (self.oc, self.cl, self.pi)])
-        self.assertEqual([c["current_config"] for c in rows], [True, None, None])  # only the active tool's config
+        self.assertEqual([(c["name"], c["engine"], c["tools"], c["legacy"], c["role"], c["status"]) for c in rows], [
+            (self.oc, "docker", ["opencode", "claude", "pi"], False, "server", "running")])
+        self.assertEqual([c["started"] for c in rows], [self.started(self.oc)])
+        self.assertEqual([c["current_config"] for c in rows], [True])
 
-    def test_info_text_has_one_running_line_per_container_and_the_active_tools_config_state(self):
+    def test_an_older_openjails_container_is_listed_as_legacy_without_a_config_verdict(self):
+        self.add_legacy()
+        rows = {c["name"]: c for c in json.loads(self.oj("info", "--json").stdout)["running"]}
+        old = rows["openjail-pi-jail-0a0a"]
+        self.assertEqual((old["tools"], old["legacy"], old["current_config"]), (["pi"], True, None))
+        self.assertIs(rows[self.oc]["current_config"], True)
+
+    def test_info_text_has_one_running_line_per_container_and_the_config_state(self):
+        self.add_legacy()
         r = self.oj("info")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("running ")], [
-            f"running    {self.oc} (docker, opencode, server, running since {self.started(self.oc)})   current config",
-            f"running    {self.cl} (docker, claude, server, running since {self.started(self.cl)})",
-            f"running    {self.pi} (docker, pi, server, running since {self.started(self.pi)})"])
+            f"running    {self.oc} (docker, opencode+claude+pi, server, running since {self.started(self.oc)})   current config",
+            f"running    openjail-pi-jail-0a0a (docker, pi, server, running since {self.started(self.oc)})"
+            "   made by an older openjail: stopped at the next start"])
 
-    def test_info_for_claude_marks_the_claude_container_only(self):
+    def test_info_for_claude_gives_the_same_verdict(self):
         r = self.oj("--claude", "info")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("running ")][1:2], [
-            f"running    {self.cl} (docker, claude, server, running since {self.started(self.cl)})   current config"])
-        self.assertFalse(any(l.endswith("current config") for l in r.stdout.splitlines()
-                             if l.startswith("running ") and self.oc in l))
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("running ")], [
+            f"running    {self.oc} (docker, opencode+claude+pi, server, running since {self.started(self.oc)})   current config"])
 
 
 # ------------------------------------------------------------------------------------------------- cross-engine guard
@@ -266,32 +277,18 @@ GUARD = ("this project runs under {eng} ({names}): stop it with `OPENJAIL_ENGINE
 
 
 class CrossEngineGuard(RCase):
-    """REVIEW section 1 MED: other_engine_guard counts only the active tool's containers, in the other engine."""
+    """other_engine_guard is per project: any agent's start is refused while the other engine runs the project's
+    container (one container, one home)."""
 
-    def test_pi_serve_under_podman_is_refused_while_the_docker_pi_container_runs(self):
-        docker_pi = self.serve("--pi")
+    def test_every_agent_is_refused_under_podman_while_the_docker_container_runs(self):
+        docker_name = self.serve("--pi")
         self.set_engine_podman()
-        r = self.oj("--pi", "serve")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertEqual(r.stderr, GUARD.format(eng="docker", names=docker_pi))
-        self.assertEqual(self.runs("podman"), [])
-
-    def test_claude_serve_under_podman_is_refused_while_the_docker_claude_container_runs(self):
-        docker_cl = self.serve("--claude")
-        self.set_engine_podman()
-        r = self.oj("--claude", "serve")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertEqual(r.stderr, GUARD.format(eng="docker", names=docker_cl))
-        self.assertEqual(self.runs("podman"), [])
-
-    def test_pi_serve_under_podman_starts_while_only_a_docker_opencode_container_runs(self):
-        self.serve()  # opencode, in docker: another tool, so no refusal
-        self.set_engine_podman()
-        r = self.oj("--pi", "serve")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([c["labels"]["openjail.tool"] for c in self.pcontainers()], ["pi"])
-        self.assertEqual(r.stdout, self.pcontainers()[0]["name"] + "\n")
-        self.assertEqual(len(self.runs("podman")), 1)
+        for args in (("--pi", "serve"), ("--claude", "serve"), ("serve",)):
+            with self.subTest(args=args):
+                r = self.oj(*args)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(r.stderr, GUARD.format(eng="docker", names=docker_name))
+                self.assertEqual(self.runs("podman"), [])
 
 
 # ------------------------------------------------------------------------------------------------- claude on a terminal
@@ -304,9 +301,11 @@ class ClaudeOnATerminal(RCase):
         r = tty_run(self, ["claude"])
         self.assertEqual(r.returncode, 0, r.stderr)
         name = self.containers()[0]["name"]
-        self.assertEqual(self.containers()[0]["labels"]["openjail.tool"], "claude")
+        self.assertEqual(self.containers()[0]["labels"]["openjail.tools"], "opencode,claude,pi")
         self.assertEqual(len(self.runs()), 1)
-        self.assertEqual(self.execs(), [["exec", "-it", "-w", "/workspace", name, "claude"]])
+        self.assertEqual(self.execs()[-1], ["exec", "-it", "-w", "/workspace", name, "claude"])
+        self.assertEqual(self.execs()[1], ["exec", name, "opencode", "service", "start"])  # the image holds opencode too
+        self.assertEqual(len(self.execs()), 3)  # seed, service, claude
 
     def test_claude_with_a_running_container_says_so_and_execs_on_the_tty(self):
         name = self.serve("--claude")
@@ -359,8 +358,9 @@ class FingerprintPerTool(RCase):
 
 # ------------------------------------------------------------------------------------------------- chamber follow
 
-class ChamberFollowsOnlyPi(RCase):
-    """REVIEW section 1 MED: `chamber logs` and `chamber stop` without a flag, with only a pi container running."""
+class ChamberOnTheOneContainer(RCase):
+    """`chamber logs` and `chamber stop` reach the project's one container, even one that Pi started; the flag says
+    which instance they are about."""
 
     def setUp(self):
         super().setUp()
@@ -368,14 +368,19 @@ class ChamberFollowsOnlyPi(RCase):
         self.pi = self.serve("--pi")
         self.clear_log()
 
-    def test_chamber_logs_without_a_flag_tails_both_logs_in_the_pi_container(self):
+    def test_chamber_logs_without_a_flag_tails_the_opencode_log(self):
         r = self.oj("chamber", "logs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.execs(), [["exec", self.pi, "tail", "-n", "100", OC_LOG]])
+
+    def test_chamber_logs_with_pi_tails_both_logs(self):
+        r = self.oj("--pi", "chamber", "logs")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.execs(), [["exec", self.pi, "tail", "-n", "100", OC_LOG, OC_PI_LOG]])
 
-    def test_chamber_stop_without_a_flag_ends_the_connector_then_the_chamber_in_the_pi_container(self):
+    def test_chamber_stop_with_pi_ends_the_connector_then_the_chamber(self):
         self.add_exec("pkill -f", stdout="stopped\n")
-        r = self.oj("chamber", "stop")
+        r = self.oj("--pi", "chamber", "stop")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.execs(), [
             ["exec", self.pi, "sh", "-c", f"pkill -f {OC_PI_PGREP}"],
@@ -516,16 +521,15 @@ class PickPlaceholders(RCase):
         self.assertIn("/auth/connect/tok", r.stdout)
 
 
-class PickErrorNamesTheOtherTool(RCase):
-    """REVIEW section 2 MED: with only a pi container running, an opencode command says so and names the flag."""
+class PickFindsTheOneContainer(RCase):
+    """`join` with only the container Pi started: it is the project's container, opencode runs in it."""
 
-    def test_join_with_only_pi_running_names_pi_and_its_flag(self):
-        self.serve("--pi")
+    def test_join_after_pi_started_the_container_execs_opencode_in_it(self):
+        pi = self.serve("--pi")
         self.clear_log()
         r = self.oj("join")
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr, "name needed; running for this project (opencode): none (also running: pi; --pi for it)\n")
-        self.assertEqual(self.execs(), [])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.execs(), [["exec", "-i", "-w", "/workspace", pi, "opencode"]])
 
 
 # ------------------------------------------------------------------------------------------------- uninstall on a terminal

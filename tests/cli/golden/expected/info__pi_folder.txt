@@ -8,7 +8,10 @@ rc=0
     "toml": "<WORK>/jail/config/openjail.toml",
     "tool": "pi",
     "workspace": "<WORK>/jail/workspace",
-    "workdir": "/workspace"
+    "workdir": "/workspace",
+    "tools": [
+      "pi"
+    ]
   },
   "engine": {
     "name": "docker",
@@ -27,21 +30,7 @@ rc=0
         "host": "<HOME>/.local/share/openjail/<HASH>/home",
         "container": "/home/openjail",
         "exists": false,
-        "used_by": "opencode"
-      },
-      {
-        "name": "claude-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/claude-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "claude"
-      },
-      {
-        "name": "pi-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/pi-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "pi"
+        "used_by": "all"
       },
       {
         "name": "tmp",
@@ -64,6 +53,24 @@ rc=0
       {
         "host": "<WORK>/jail/pi/extensions/pi-permission-system/config.json",
         "container": "/home/openjail/.pi/agent/extensions/pi-permission-system/config.json"
+      }
+    ],
+    "configs": [
+      {
+        "tool": "pi",
+        "root": "<WORK>/jail/pi",
+        "source": "the jail's pi/ folder",
+        "entries": [
+          {
+            "host": "<WORK>/jail/pi/models.json",
+            "container": "/home/openjail/.pi/agent/models.json"
+          },
+          {
+            "host": "<WORK>/jail/pi/extensions/pi-permission-system/config.json",
+            "container": "/home/openjail/.pi/agent/extensions/pi-permission-system/config.json"
+          }
+        ],
+        "error": null
       }
     ],
     "identity": [

@@ -89,15 +89,18 @@ class Scen(SmokeCase):
     def runs(self):
         return [c for c in self.calls() if c.startswith("docker run ")]
 
-    def run_argv(self, tool):
-        """The argv of the last `run` that started the given tool's container."""
-        r = next(c for c in reversed(self.runs()) if f"openjail.tool={tool}" in shlex.split(c))
-        return shlex.split(r)[1:]
+    def run_argv(self, tool=None):
+        """The argv of the last `run`. tool: the agent that container must offer (its `openjail.tools` label)."""
+        argv = shlex.split(self.runs()[-1])[1:]
+        if tool:
+            tools = next(x for x in values(argv, "--label") if x.startswith("openjail.tools="))
+            self.assertIn(tool, tools.split("=", 1)[1].split(","))
+        return argv
 
-    def name_of(self, tool):
-        """The running container of a tool (opencode: unlabelled or labelled)."""
-        return next(c["name"] for c in self.containers()
-                    if (c["labels"].get("openjail.tool") or "opencode") == tool)
+    def name_of(self, tool=None):
+        """The project's one container (one for every agent)."""
+        (c,) = self.containers()
+        return c["name"]
 
     def set_label(self, name, key, value):
         def edit(st):
@@ -154,7 +157,7 @@ class TestC32ServeWithOneRunning(Scen):
     def test_matching_fingerprint_reports_already_running(self):
         self.assertEqual(self.oj("serve").returncode, 0)
         name = self.containers()[0]["name"]
-        self.set_label(name, "openjail.tool", None)  # a container from before the tool label existed
+        self.set_label(name, "openjail.tools", None)  # a container from before the tools label existed
         r = self.oj("serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"already running: {name}", r.stdout)
@@ -171,14 +174,16 @@ class TestC32ServeWithOneRunning(Scen):
         self.assertIn("`openjail reload` to apply", r.stderr)
         self.assertEqual(len(self.runs()), 1)
 
-    def test_moved_config_names_the_tool_in_the_reload_hint(self):
-        for tool, flag in (("claude", "--claude"), ("pi", "--pi")):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.oj(flag, "serve").returncode, 0)
-                self.set_label(self.name_of(tool), "openjail.fp", "0000000000")
-                r = self.oj(flag, "serve")
+    def test_the_reload_hint_is_the_same_for_every_agent(self):
+        self.assertEqual(self.oj("serve").returncode, 0)
+        self.set_label(self.name_of(), "openjail.fp", "0000000000")
+        for flag in ("--claude", "--pi"):
+            with self.subTest(flag=flag):
+                r = self.oj(flag, "serve")  # the same container: nothing else to start
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn(f"`openjail {flag} reload` to apply", r.stderr)
+                self.assertIn("`openjail reload` to apply", r.stderr)
+                self.assertNotIn(f"openjail {flag} reload", r.stderr)
+        self.assertEqual(len(self.runs()), 1)
 
 
 class TestC33OpencodeWithRunningContainer(Scen):
@@ -206,7 +211,7 @@ class TestC33OpencodeWithRunningContainer(Scen):
 class TestC34NameNeededWhenNotOneIsRunning(Scen):
     COMMANDS = (("join",), ("bash",), ("logs",), ("web",), ("plugin", "add", "x@1.0.0"), ("reload-opencode",),
                 ("exec", "ls"))
-    NEEDED = "name needed; running for this project (opencode): "
+    NEEDED = "name needed; running for this project: "
 
     def test_none_running(self):
         for cmd in self.COMMANDS:
@@ -241,106 +246,91 @@ class TestC34NameNeededWhenNotOneIsRunning(Scen):
         self.assertIn(f"docker exec -it -w /workspace {first} bash", self.calls())
 
 
-class TestC35MixedTools(Scen):
-    def start_all(self):
-        for args in (("serve",), ("--claude", "serve"), ("--pi", "serve")):
-            self.assertEqual(self.oj(*args).returncode, 0)
-        return self.name_of("opencode"), self.name_of("claude"), self.name_of("pi")
+class TestC35OneContainerForEveryAgent(Scen):
+    def test_every_agent_finds_the_same_container(self):
+        self.assertEqual(self.oj("serve").returncode, 0)
+        name = self.name_of()
+        for flag in ("--claude", "--pi"):
+            r = self.oj(flag, "exec", "ls")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"docker exec -i -w /workspace {name} ls", self.calls())
+        self.assertEqual(len(self.runs()), 1)
 
-    def test_two_other_tools_running_are_named_in_the_hint(self):
-        self.oj("--claude", "serve")
-        self.oj("--pi", "serve")
-        for cmd in (("exec", "ls"), ("bash",)):
-            with self.subTest(cmd=cmd):
-                r = self.oj(*cmd)
-                self.assertNotEqual(r.returncode, 0)
-                self.assertIn("name needed; running for this project (opencode): none "
-                              "(also running: claude, pi; --claude or --pi for it)", r.stderr)
+    def test_a_container_started_by_claude_or_pi_is_found_without_a_flag(self):
+        for flag in ("--claude", "--pi"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.oj(flag, "serve").returncode, 0)
+                name = self.name_of()
+                r = self.oj("exec", "ls")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"docker exec -i -w /workspace {name} ls", self.calls())
+                self.assertEqual(self.oj("stop").returncode, 0)
 
-    def test_hint_offers_every_other_tools_flag(self):
-        self.oj("--claude", "serve")
-        self.oj("--pi", "serve")
-        r = self.oj("exec", "ls")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--claude", r.stderr)
-        self.assertIn("--pi", r.stderr)
-
-    def test_opencode_is_not_affected_by_other_tools(self):
+    def test_opencode_attaches_to_the_container_the_other_agents_started(self):
         self.assertEqual(self.oj("--claude", "serve").returncode, 0)
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
-        claude, pi = self.name_of("claude"), self.name_of("pi")
+        name = self.name_of()
         before = len(self.calls())
         r = self.oj("opencode")
         self.assertEqual(r.returncode, 0, r.stderr)
         new = self.calls()[before:]
-        self.assertTrue(any(c.startswith("docker run ") and "openjail.tool=opencode" in c for c in new), new)
-        self.assertFalse(any(name in c for c in new for name in (claude, pi)))  # no attach to the other tools
+        self.assertFalse(any(c.startswith("docker run ") for c in new), new)
+        self.assertIn(f"docker exec -i -w /workspace {name} opencode", new)
 
-    def test_one_other_tool_is_followed(self):
-        self.oj("--pi", "serve")
-        pi = self.name_of("pi")
-        r = self.oj("exec", "ls")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"docker exec -i -w /workspace {pi} ls", self.calls())
-
-    def test_flag_selects_the_tool_when_two_run(self):
-        _, claude, pi = self.start_all()
-        r = self.oj("--pi", "exec", "ls")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"docker exec -i -w /workspace {pi} ls", self.calls())
-        self.assertFalse(any(f"exec -i -w /workspace {claude} " in c for c in self.calls()))
-
-    def test_stop_without_flag_stops_every_tool(self):
-        names = self.start_all()
+    def test_stop_stops_the_container(self):
+        self.assertEqual(self.oj("serve").returncode, 0)
+        name = self.name_of()
         r = self.oj("stop")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for n in names:
-            self.assertIn(f"docker stop {n}", self.calls())
+        self.assertIn(f"docker stop {name}", self.calls())
         self.assertEqual(self.containers(), [])
 
-    def test_claude_stop_stops_only_claude(self):
-        oc, claude, pi = self.start_all()
-        r = self.oj("--claude", "stop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"docker stop {claude}", self.calls())
-        self.assertNotIn(f"docker stop {oc}", self.calls())
-        self.assertNotIn(f"docker stop {pi}", self.calls())
-        self.assertEqual(sorted(c["name"] for c in self.containers()), sorted([oc, pi]))
+    def test_agent_flags_on_stop_are_ignored_with_a_note(self):
+        for flag in ("--claude", "--pi"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.oj("serve").returncode, 0)
+                name = self.name_of()
+                r = self.oj(flag, "stop")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"note: {flag} ignored: one container serves every agent of this project", r.stderr)
+                self.assertIn(f"docker stop {name}", self.calls())
+                self.assertEqual(self.containers(), [])
 
     def test_stop_with_a_name_stops_that_one(self):
-        oc, claude, pi = self.start_all()
-        r = self.oj("stop", pi)
+        self.assertEqual(self.oj("serve").returncode, 0)
+        first = self.name_of()
+        self.clone_container("openjail-jail-beef")
+        r = self.oj("stop", "openjail-jail-beef")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls()[-1], f"docker stop {pi}")
-        self.assertEqual(sorted(c["name"] for c in self.containers()), sorted([oc, claude]))
+        self.assertEqual(self.calls()[-1], "docker stop openjail-jail-beef")
+        self.assertEqual([c["name"] for c in self.containers()], [first])
 
 
 class TestC36UnlabelledContainersAreOpencode(Scen):
+    """A container with no tools label at all (from before agents were labelled) is still the project's container."""
+
     def setUp(self):
         super().setUp()
         self.assertEqual(self.oj("serve").returncode, 0)
         self.name = self.containers()[0]["name"]
-        self.set_label(self.name, "openjail.tool", None)
+        self.set_label(self.name, "openjail.tools", None)
 
     def test_join_reaches_an_unlabelled_container(self):
         r = self.oj("join")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"docker exec -i -w /workspace {self.name} opencode", self.calls())
 
-    def test_list_shows_it_as_opencode(self):
+    def test_list_shows_it_as_an_old_opencode_one(self):
         r = self.oj("list")
         self.assertEqual(r.returncode, 0, r.stderr)
-        row = next(line.split() for line in r.stdout.splitlines() if self.name in line)
-        self.assertEqual(row[2], "opencode")  # NAMES ENGINE TOOL ...
+        row = " ".join(line for line in r.stdout.splitlines() if self.name in line).split()
+        self.assertEqual(row[2:4], ["opencode", "(old)"])  # NAMES ENGINE TOOLS ...
 
-    def test_claude_serve_does_not_take_it(self):
+    def test_claude_serve_takes_it(self):
         r = self.oj("--claude", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.runs()), 2)  # the opencode start, then a new claude one
-        self.assertTrue(self.name_of("claude").startswith("openjail-claude-"))
+        self.assertEqual(len(self.runs()), 1)  # no second container: this one is the project's
 
-    def test_exec_follows_it_while_pi_runs(self):
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
+    def test_exec_reaches_it(self):
         r = self.oj("exec", "ls")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"docker exec -i -w /workspace {self.name} ls", self.calls())
@@ -350,29 +340,40 @@ class TestC37Reload(Scen):
     def setUp(self):
         super().setUp()
         self.assertEqual(self.oj("serve").returncode, 0)
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
-        self.oc, self.pi = self.name_of("opencode"), self.name_of("pi")
+        self.name = self.name_of()
 
-    def test_reload_restarts_each_running_tool(self):
+    def test_reload_restarts_the_container(self):
         r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        for name, tool in ((self.oc, "opencode"), (self.pi, "pi")):
-            stop = first_index(calls, lambda c, n=name: c == f"docker stop {n}")
-            run = first_index(calls, lambda c, t=tool: c.startswith("docker run ") and f"openjail.tool={t}" in c,
-                              after=stop)
-            self.assertLess(stop, run)
-        for tool in ("opencode", "pi"):
-            self.assertEqual(self.run_argv(tool)[-3:], [IMG, "sleep", "infinity"])  # the base image, not the tool's
-        self.assertEqual(sorted(c["labels"]["openjail.tool"] for c in self.containers()), ["opencode", "pi"])
-        self.assertTrue(all(c["running"] for c in self.containers()))
+        stop = first_index(calls, lambda c: c == f"docker stop {self.name}")
+        run = first_index(calls, lambda c: c.startswith("docker run "), after=stop)
+        self.assertLess(stop, run)
+        self.assertEqual(self.run_argv("opencode")[-3:], [IMG, "sleep", "infinity"])  # the base image
+        self.assertEqual(len(self.containers()), 1)
+        self.assertTrue(self.containers()[0]["running"])
+        self.assertNotEqual(self.name_of(), self.name)
 
-    def test_pi_reload_leaves_opencode_alone(self):
-        r = self.oj("--pi", "reload")
+    def test_agent_flags_on_reload_are_ignored_with_a_note(self):
+        for flag in ("--claude", "--pi"):
+            with self.subTest(flag=flag):
+                r = self.oj(flag, "reload")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"note: {flag} ignored: one container serves every agent of this project", r.stderr)
+                self.assertEqual(len(self.containers()), 1)
+
+    def test_reload_says_what_ends_with_the_container(self):
+        self.add_exec_rules({"match": "pgrep -x claude", "stdout": "41\n87\n"})
+        r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"docker stop {self.pi}", self.calls())
-        self.assertNotIn(f"docker stop {self.oc}", self.calls())
-        self.assertIn(self.oc, [c["name"] for c in self.containers()])
+        self.assertIn("ending 2 running Claude Code session(s)", r.stderr)
+        self.assertIn("the opencode service restarts", r.stderr)
+
+    def test_reload_without_pgrep_does_not_fail(self):
+        self.add_exec_rules({"match": "pgrep -x claude", "rc": 127, "stderr": "pgrep: not found\n"})
+        r = self.oj("reload")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Claude Code session", r.stderr)
 
     def test_a_failed_stop_restarts_nothing(self):
         self.add_fail_rules({"match": "^docker stop ", "stderr": "stop refused\n", "rc": 1})
@@ -549,7 +550,7 @@ class TestC41ImageChecks(Scen):
         r = self.oj("--claude", "serve")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("has no Claude Code: rebuild with `openjail build --claude`", r.stderr)
-        self.assertTrue(any('index .Config.Labels "openjail.claude"' in c for c in self.calls()))
+        self.assertTrue(any("{{json .Config.Labels}}" in c for c in self.calls()))
         self.assertEqual(self.runs(), [])
 
     def test_pi_needs_its_label(self):

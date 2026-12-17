@@ -24,67 +24,66 @@ def stops(calls):
 
 
 class HomesOnDisk(BCase):
-    """REVIEW section 1, HIGH non-dry home creation per tool: serve with each tool and inspect the state folder."""
+    """Non-dry home creation: serve with each tool and inspect the state folder (one home, one /tmp)."""
 
-    def test_three_serves_create_one_home_per_tool_and_a_shared_tmp(self):
-        self.oj("serve")
-        self.oj("--claude", "serve")
-        r = self.oj("--pi", "serve")
-        self.assertEqual(r.returncode, 0, r.stderr)
+    def test_three_serves_create_one_home_and_a_tmp(self):
+        for args in ((), ("--claude",), ("--pi",)):
+            r = self.oj(*args, "serve")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.containers()), 1)  # the first one serves every agent
         bases = list((self.home / ".local/share/openjail").iterdir())
         self.assertEqual(len(bases), 1, bases)
         base = bases[0]
-        self.assertEqual(sorted(p.name for p in base.iterdir()), ["claude-home", "home", "path", "pi-home", "tmp"])
-        for d in ("home", "claude-home", "pi-home", "tmp"):
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["home", "path", "tmp"])
+        for d in ("home", "tmp"):
             self.assertTrue((base / d).is_dir(), d)
         self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o700)
         self.assertEqual((base / "path").read_text(), f"{self.jail}\n")
 
 
 class StaleLabelIsOpencode(BCase):
-    """REVIEW section 1, HIGH running_tools default: a container without openjail.tool counts as opencode."""
+    """A container without a tools label (made before agents were labelled) is the project's container."""
 
-    def test_reload_of_an_unlabelled_container_restarts_an_opencode_container(self):
+    def test_reload_of_an_unlabelled_container_restarts_it_as_one_container(self):
         name = self.serve()
-        self.edit_state(lambda st: [c["labels"].pop("openjail.tool", None) for c in st["containers"]])
+        self.edit_state(lambda st: [c["labels"].pop("openjail.tools", None) for c in st["containers"]])
         self.clear_log()
         r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stops(self.calls()), [name])
         new = self.containers()[-1]
-        self.assertEqual(new["labels"]["openjail.tool"], "opencode")
+        self.assertEqual(new["labels"]["openjail.tools"], "opencode,claude,pi")
         self.assertTrue(new["name"].startswith("openjail-"), new["name"])
         self.assertFalse(new["name"].startswith(("openjail-claude-", "openjail-pi-")), new["name"])
 
 
-class ReloadOrderAllTools(BCase):
-    """REVIEW section 1, HIGH reload with three tools: stop and run per tool, in TOOL_NAMES order."""
+class ReloadStopsTheOneContainer(BCase):
+    """Reload with every agent used: one stop and one run, whatever started the container."""
 
-    def test_reload_restarts_opencode_then_claude_then_pi(self):
-        self.serve()
+    def test_reload_restarts_the_one_container_once(self):
+        name = self.serve()
         self.oj("--claude", "serve")
         self.oj("--pi", "serve")
-        tool_of = {c["name"]: c["labels"]["openjail.tool"] for c in self.containers()}
-        self.assertEqual(sorted(tool_of.values()), ["claude", "opencode", "pi"])
+        self.assertEqual(len(self.containers()), 1)
         self.clear_log()
         r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([tool_of[n] for n in stops(self.calls())], ["opencode", "claude", "pi"])
+        self.assertEqual(stops(self.calls()), [name])
+        self.assertEqual(len([c for c in self.calls() if c.startswith("docker run ")]), 1)
 
 
 class InfoJsonFingerprintPerTool(BCase):
-    """REVIEW section 1, MED project_running current_config: only the active tool's container gets a boolean."""
+    """project_running current_config: one verdict per container, whatever the active tool."""
 
-    def test_current_config_is_null_for_other_tools(self):
+    def test_current_config_is_the_same_for_every_tool(self):
         self.oj("serve")
-        self.oj("--pi", "serve")
         self.edit_state(lambda st: [c["labels"].__setitem__("openjail.fp", "stale") for c in st["containers"]])
-        r = self.oj("info", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        rows = {c["tool"]: c for c in json.loads(r.stdout)["running"]}
-        self.assertEqual(sorted(rows), ["opencode", "pi"])
-        self.assertIsNone(rows["pi"]["current_config"])
-        self.assertIs(rows["opencode"]["current_config"], False)
+        for args in ((), ("--pi",), ("--claude",)):
+            r = self.oj(*args, "info", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rows = json.loads(r.stdout)["running"]
+            self.assertEqual([(c["tools"], c["legacy"], c["current_config"]) for c in rows],
+                             [(["opencode", "claude", "pi"], False, False)])
 
 
 class ChamberBase(BCase):
@@ -134,9 +133,9 @@ class ChamberLogsPiTailsBothLogs(ChamberBase):
         self.assertEqual(self.tail_files(tails[0]), (OC_LOG,))
 
 
-class ChamberFollowsTheOnlyOtherTool(ChamberBase):
-    """REVIEW section 1, MED chamber follow semantics: with only a pi container running, `chamber status` without a
-    flag reaches the pi container (follow_running + pick(follow=True))."""
+class ChamberStatusOnThePiStartedContainer(ChamberBase):
+    """With the one container started by Pi, `chamber status` without a flag reaches it (pick finds the project's
+    one container)."""
 
     def test_status_without_flag_goes_to_the_running_pi_container(self):
         name = self.serve("--pi")

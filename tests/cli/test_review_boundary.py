@@ -310,7 +310,6 @@ class TestOpencodeHome(HomeCase):
 
 class TestPiHome(HomeCase):
     tool_args = ("--pi",)
-    home_name = "pi-home"
     labels = dict(GapCase.labels, **{"openjail.pi.packages": "@gotgenes/pi-permission-system"})
 
     def prime(self):
@@ -346,7 +345,6 @@ class TestPiHome(HomeCase):
 
 class TestClaudeHome(HomeCase):
     tool_args = ("--claude",)
-    home_name = "claude-home"
 
     def test_claude_symlink(self):
         self.assert_refused(self.plant(".claude"))

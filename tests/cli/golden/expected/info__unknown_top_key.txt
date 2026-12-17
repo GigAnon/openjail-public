@@ -5,9 +5,7 @@ workspace  <WORK>/jail/workspace -> /workspace
 engine     docker (not usable: openjail doctor)   (OPENJAIL_ENGINE); podman installed too
 
 state      <HOME>/.local/share/openjail/<HASH>   (not created yet: first start)
-  home         -> /home/openjail  opencode, not created yet
-  claude-home  -> /home/openjail  claude, not created yet
-  pi-home      -> /home/openjail  pi, not created yet
+  home         -> /home/openjail  not created yet
   tmp          -> /tmp            not created yet
   opencode log: <HOME>/.local/share/openjail/<HASH>/home/.local/share/opencode/log/opencode.log (none yet)
 

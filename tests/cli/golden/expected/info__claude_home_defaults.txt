@@ -8,7 +8,10 @@ rc=0
     "toml": "<WORK>/jail/config/openjail.toml",
     "tool": "claude",
     "workspace": "<WORK>/jail/workspace",
-    "workdir": "/workspace"
+    "workdir": "/workspace",
+    "tools": [
+      "claude"
+    ]
   },
   "engine": {
     "name": "docker",
@@ -27,21 +30,7 @@ rc=0
         "host": "<HOME>/.local/share/openjail/<HASH>/home",
         "container": "/home/openjail",
         "exists": false,
-        "used_by": "opencode"
-      },
-      {
-        "name": "claude-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/claude-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "claude"
-      },
-      {
-        "name": "pi-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/pi-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "pi"
+        "used_by": "all"
       },
       {
         "name": "tmp",
@@ -76,6 +65,36 @@ rc=0
       {
         "host": "<HOME>/.claude/commands",
         "container": "/home/openjail/.claude/commands"
+      }
+    ],
+    "configs": [
+      {
+        "tool": "claude",
+        "root": "<HOME>/.claude",
+        "source": "claude_config_dir / ~/.claude",
+        "entries": [
+          {
+            "host": "<HOME>/.claude/settings.json",
+            "container": "/home/openjail/.claude/settings.json"
+          },
+          {
+            "host": "<HOME>/.claude/CLAUDE.md",
+            "container": "/home/openjail/.claude/CLAUDE.md"
+          },
+          {
+            "host": "<HOME>/.claude/agents",
+            "container": "/home/openjail/.claude/agents"
+          },
+          {
+            "host": "<HOME>/.claude/skills",
+            "container": "/home/openjail/.claude/skills"
+          },
+          {
+            "host": "<HOME>/.claude/commands",
+            "container": "/home/openjail/.claude/commands"
+          }
+        ],
+        "error": null
       }
     ],
     "identity": [

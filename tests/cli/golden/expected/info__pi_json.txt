@@ -8,7 +8,10 @@ rc=0
     "toml": "<WORK>/jail/config/openjail.toml",
     "tool": "pi",
     "workspace": "<WORK>/jail/workspace",
-    "workdir": "/workspace"
+    "workdir": "/workspace",
+    "tools": [
+      "pi"
+    ]
   },
   "engine": {
     "name": "docker",
@@ -27,21 +30,7 @@ rc=0
         "host": "<HOME>/.local/share/openjail/<HASH>/home",
         "container": "/home/openjail",
         "exists": false,
-        "used_by": "opencode"
-      },
-      {
-        "name": "claude-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/claude-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "claude"
-      },
-      {
-        "name": "pi-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/pi-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "pi"
+        "used_by": "all"
       },
       {
         "name": "tmp",
@@ -57,6 +46,15 @@ rc=0
     "config_source": "default ~/.pi/agent",
     "config_error": null,
     "config_entries": [],
+    "configs": [
+      {
+        "tool": "pi",
+        "root": null,
+        "source": "default ~/.pi/agent",
+        "entries": [],
+        "error": null
+      }
+    ],
     "identity": [
       "<HOME>/.cache/openjail/passwd-<uid>-<gid>",
       "<HOME>/.cache/openjail/group-<uid>-<gid>"
