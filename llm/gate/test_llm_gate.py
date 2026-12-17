@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the openjail-llm gate: leases (ported from the previous gate), data-plane policy, and the
+"""Tests for the openjail-llm gate: leases, data-plane policy, and the
 llama-server lifecycle against a real child process (fake_llama_server.py).
 
     python3 -m unittest -v test_llm_gate      (from this directory; needs aiohttp)
@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -136,11 +137,22 @@ file = "/abs/beta.gguf"
 
 
 # ============================================================================
-# Leases (ported from the previous gate's tests, same contract)
+# Leases
 # ============================================================================
 
 class LeaseTests(GateCase):
     gate_toml = 'default_state = "running"\ndefault_ttl = 3600\n'
+
+    async def test_requests_from_a_web_page_are_refused(self):
+        h = {"Origin": "https://example.com"}
+        for client, method, path in ((self.control, "POST", "/gate/unload"), (self.control, "POST", "/gate/pause"),
+                                     (self.control, "GET", "/gate/status"), (self.data, "POST", "/v1/chat/completions"),
+                                     (self.data, "OPTIONS", "/v1/chat/completions"), (self.data, "GET", "/v1/models")):
+            r = await client.request(method, path, headers=h)
+            self.assertEqual(r.status, 403, (method, path))
+            self.assertEqual((await r.json())["error"], "origin_not_allowed")
+        self.assertEqual((await self.control.get("/gate/status")).status, 200)  # no Origin: served
+        self.assertFalse((await (await self.control.get("/gate/status")).json()).get("paused"))
 
     async def test_running_status_has_no_lease_fields(self):
         body = await self.status()
@@ -479,14 +491,18 @@ class LoadTests(GateCase):
 
 
 class FailureTests(GateCase):
-    fake_env = {"FAKE_LLAMA_EXIT": "7"}
+    fake_env = {"FAKE_LLAMA_EXIT": "7", "FAKE_LLAMA_EXIT_MESSAGE": "0.10.000 E srv  load_model: failed to load model"}
 
     async def test_exit_during_load_then_backoff(self):
         s, body = await self.chat()
         self.assertEqual((s, body["error"]), (502, "backend_exited"))
         self.assertIn("code 7", body["message"])
-        s, body = await self.chat()
+        r = await self.data.post("/v1/chat/completions", json={"model": "x", "messages": []})
+        s, body = r.status, await r.json()
         self.assertEqual((s, body["error"]), (503, "backend_failed"))
+        self.assertTrue(1 <= int(r.headers["Retry-After"]) <= 30, r.headers["Retry-After"])
+        self.assertEqual(body["retry_after"], int(r.headers["Retry-After"]))
+        self.assertEqual(body["backend"]["last_error_kind"], "other")
         self.assertEqual(len(self.pids()), 1, "no new start inside the backoff")
         s, body = await self.ctl("POST", "/gate/load", {"model": "alpha"})
         self.assertEqual(s, 502)
@@ -499,11 +515,98 @@ class ErrorTailTests(GateCase):
 
     async def test_llama_server_error_lines_are_quoted(self):
         s, body = await self.chat()
-        self.assertEqual(s, 502)
+        self.assertEqual((s, body["error"]), (503, "insufficient_vram"))
         self.assertIn("cudaMalloc failed: out of memory", body["message"])
         self.assertIn("GGML_ASSERT", body["message"])
         self.assertNotIn("initializing", body["message"])
         self.assertIn("out of memory", (await self.status())["backend"]["last_error"])
+
+
+class VramCase(GateCase):
+    """GPU memory as the gate reads it, set by the test: one 24 GiB GPU, `other` MiB held by something else, and
+    15000 MiB more while the fake llama-server lives."""
+    MODEL = 15000
+
+    async def asyncSetUp(self):
+        self.other = 1000
+        self._readings = mock.patch.object(llm_gate, "gpu_readings", lambda: [{
+            "pci": "0000:03:00.0", "vram_total_mib": 24000,
+            "vram_used_mib": self.other + (self.MODEL if any(pid_alive(p) for p in self.pids()) else 0)}])
+        self._readings.start()
+        self.addCleanup(self._readings.stop)
+        await super().asyncSetUp()
+
+    async def post(self):
+        r = await self.data.post("/v1/chat/completions", json={"model": "x", "messages": []})
+        return r, await r.json()
+
+
+class VramCheckTests(VramCase):
+    async def test_a_model_that_no_longer_fits_is_not_started_and_loads_once_memory_is_free(self):
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual((await self.status())["backend"]["vram_need_mib"], {"0000:03:00.0": self.MODEL})
+        await self.ctl("POST", "/gate/unload")
+        self.other = 20000  # something else took the GPU meanwhile: 4000 MiB free
+        for _ in range(3):
+            r, body = await self.post()
+            self.assertEqual((r.status, body["error"]), (503, "insufficient_vram"))
+            self.assertEqual(r.headers["Retry-After"], "5")
+            self.assertIn("needs about 14.6 GiB on GPU 0000:03:00.0", body["message"])
+            self.assertIn("3.9 GiB are free", body["message"])
+        self.assertEqual(len(self.pids()), 1, "nothing was started")
+        st = await self.status()
+        self.assertEqual(st["backend"]["phase"], "stopped", "not a failure: nothing to back off from")
+        self.assertEqual([e["event"] for e in st["history"]].count("vram_wait"), 1)
+        self.other = 1000  # freed
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(len(self.pids()), 2)
+
+    async def test_an_explicit_load_goes_ahead_regardless(self):
+        self.assertEqual((await self.chat())[0], 200)
+        await self.ctl("POST", "/gate/unload")
+        self.other = 20000
+        s, _ = await self.ctl("POST", "/gate/load", {"model": "alpha"})
+        self.assertEqual(s, 200)
+        self.assertEqual(len(self.pids()), 2)
+
+    async def test_a_model_never_loaded_is_tried(self):
+        self.other = 23000
+        self.assertEqual((await self.chat())[0], 200, "no footprint known yet: nothing to compare with")
+
+
+class VramCheckOffTests(VramCase):
+    gate_toml = 'default_state = "running"\nvram_check = false\n'
+
+    async def test_vram_check_false_starts_the_model_anyway(self):
+        self.assertEqual((await self.chat())[0], 200)
+        await self.ctl("POST", "/gate/unload")
+        self.other = 20000
+        self.assertEqual((await self.chat())[0], 200)
+        self.assertEqual(len(self.pids()), 2)
+
+
+class VramFailureTests(VramCase):
+    fake_env = {"FAKE_LLAMA_EXIT": "6"}
+
+    async def test_out_of_memory_at_load_is_named_and_retried_as_soon_as_memory_is_freed(self):
+        self.other = 20000
+        r, body = await self.post()
+        self.assertEqual((r.status, body["error"]), (503, "insufficient_vram"))
+        self.assertIn("out of memory", body["message"])
+        self.assertIn("free now: 3.9 GiB on GPU 0000:03:00.0", body["message"])
+        self.assertEqual(r.headers["Retry-After"], "5")
+        self.assertEqual(body["backend"]["last_error_kind"], "insufficient_vram")
+        r, body = await self.post()  # inside the 30 s backoff, memory unchanged: no new start
+        self.assertEqual((r.status, body["error"]), (503, "insufficient_vram"))
+        self.assertEqual(len(self.pids()), 1)
+        self.other = 19500  # 500 MiB freed: not enough to be worth a start
+        self.assertEqual((await self.post())[0].status, 503)
+        self.assertEqual(len(self.pids()), 1)
+        del os.environ["FAKE_LLAMA_EXIT"]  # the next llama-server loads
+        self.other = 2000  # the other process left
+        self.assertEqual((await self.chat())[0], 200, "retried before the backoff ran out")
+        self.assertEqual(len(self.pids()), 2)
+        self.assertIsNone((await self.status())["backend"]["last_error_kind"])
 
 
 class GpuExpectedTests(GateCase):

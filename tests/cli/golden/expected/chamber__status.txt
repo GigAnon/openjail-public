@@ -1,0 +1,3 @@
+rc=0
+docker exec <container> sh -c pgrep -f '[/]opt/openchamber/resources/app.asar/node_modules/@openchamber/web/bin/cli.js serve' >/dev/null
+OpenChamber running: http://127.0.0.1:3000/  password: not-a-real-password

@@ -1,0 +1,9 @@
+rc=0
+Shell completion uses argcomplete (Tab completes commands, options, values, container and model names).
+argcomplete: <ARGCOMPLETE>
+openjail is not on your PATH: completion needs it there (e.g. ln -s /path/to/openjail ~/.local/bin/)
+
+Then, once (new shells pick it up):
+  bash: echo 'eval "$(register-python-argcomplete openjail)"' >> ~/.bashrc
+  zsh:  echo 'eval "$(register-python-argcomplete --shell zsh openjail)"' >> ~/.zshrc   (after compinit)
+  or for every argcomplete-enabled program: activate-global-python-argcomplete --user

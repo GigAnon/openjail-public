@@ -1,0 +1,2 @@
+rc=0
+docker exec -i -w /workspace <container> true

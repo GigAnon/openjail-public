@@ -1,0 +1,2 @@
+rc=0
+would delete files older than 7 days under <HOME>/.local/share/openjail/<HASH>/tmp

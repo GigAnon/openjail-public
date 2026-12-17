@@ -1,0 +1,2 @@
+rc=1
+<WORK>/jail/config/openjail.toml: Invalid value (at end of document)

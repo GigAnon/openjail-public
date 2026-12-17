@@ -1,0 +1,14 @@
+rc=1
+openjail doctor: python <pyver>, data dir <HOME>/.local/share/openjail
+
+FAIL  docker daemon: daemon not reachable
+      -> start the Docker service
+dry run: skipping the exec probes (data dir, workspace), the container probes and the model providers
+
+project: <WORK>/jail (jail dir)
+WARN  config root: none found (default ~/.pi/agent)
+      -> Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/
+WARN  git identity: still the template's placeholder
+      -> set GIT_AUTHOR_*/GIT_COMMITTER_* in openjail.toml (or git config on the host before openjail init)
+
+1 problem(s), 2 warning(s)

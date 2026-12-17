@@ -1,0 +1,72 @@
+rc=0
+usage: openjail [-h] [-C DIR] [--config-dir CONFIG_DIR] [--gpu GPU] [-e K[=V]]
+                [--image IMAGE] [--claude] [--pi] [--dry-run] [--version]
+                {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
+
+openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a
+hardened, per-project container.
+
+positional arguments:
+  {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion}
+    build               fetch opencode, build the image
+    init                create config/ and workspace/ in a directory
+    trust               approve a jail dir openjail refuses to use: a clone,
+                        or one inside another project's workspace
+    opencode            run opencode here; options after it go to opencode
+    claude              run Claude Code here (implies --claude); options after
+                        it go to claude
+    pi                  run Pi here (implies --pi); options after it go to pi
+    serve               start this project's container and opencode service
+    join                opencode TUI attached to the running container's
+                        service
+    run                 serve + join
+    exec                run a command in the project's running container;
+                        everything after exec is the command
+    bash                shell in a running container
+    reload              stop this project's container and serve again with the
+                        current config
+    reload-opencode     opencode reload in the container (config, agents,
+                        skills edits); keeps the container
+    plugin              plugin add SPEC...: install into the container's
+                        cache, print the config entry
+    chamber             OpenChamber web UI inside the jail, from the host's
+                        AppImage (openchamber = in openjail.toml)
+    web                 browser UI: print a one-time login link on the
+                        container's IP (needs no port publishing)
+    logs                opencode service log (last lines; -f to follow)
+    gc                  clean this project's /tmp and old project image tags;
+                        --all: every project's, on both engines
+    export              write the image(s) to a gzipped archive for an air-
+                        gapped host
+    import              load an archive made by export
+    stop                stop this project's containers (--pi/--claude: that
+                        agent's; NAME: that one)
+    doctor              check host, Docker, project config and model
+                        providers; print fixes
+    info                where this project's state, config and image are; what
+                        a start would use (read-only)
+    audit               check this project's container against ANSSI's Docker
+                        recommendations (ANSSI-FT-082)
+    list                list openjail containers
+    uninstall           list everything openjail put on this host, with sizes;
+                        remove it after confirmation
+    llm                 the host's inference container (llama-server + gate):
+                        llm init|build|up|down|...
+    completion          how to turn on Tab completion (argcomplete)
+
+options:
+  -h, --help            show this help message and exit
+  -C, --project DIR     project directory (default: current directory)
+  --config-dir CONFIG_DIR
+                        host dir with opencode config (default:
+                        $OPENJAIL_CONFIG_DIR, toml, ~/.config/opencode)
+  --gpu GPU             amd (overrides the toml)
+  -e, --env K[=V]
+  --image IMAGE
+  --claude              run Claude Code instead of opencode (image built with
+                        `openjail build --claude`)
+  --pi                  run Pi instead of opencode (image built with `openjail
+                        build --pi`)
+  --dry-run             print docker commands instead of running them
+  --version             print the openjail version (the commit of the checkout
+                        or of the exported bundle) and exit

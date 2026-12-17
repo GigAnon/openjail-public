@@ -1,0 +1,2 @@
+rc=1
+`plugin` is opencode-only (not available with --claude)

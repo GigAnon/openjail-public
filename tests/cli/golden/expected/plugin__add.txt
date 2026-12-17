@@ -1,0 +1,4 @@
+rc=0
+docker exec <container> rm -rf /tmp/openjail-stage
+docker exec -e XDG_CONFIG_HOME=/tmp/openjail-stage <container> opencode plugin add a@1.0.0
+docker exec -e XDG_CONFIG_HOME=/tmp/openjail-stage <container> opencode plugin add b

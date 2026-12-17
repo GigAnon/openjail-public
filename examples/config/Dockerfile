@@ -8,9 +8,10 @@ FROM ${BASE}
 # The build runs as root. At runtime the container runs as your host uid with a read-only root filesystem.
 USER root
 
-# 1. System packages.
+# 1. System packages, e.g. a library's headers (the base image already has a C/C++ toolchain: build-essential,
+#    pkg-config, python3-dev).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && apt-get install -y --no-install-recommends libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Python environment. Install under /opt: /home/openjail and /tmp are per-project volumes that mask whatever

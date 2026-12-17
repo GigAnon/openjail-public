@@ -1,0 +1,5 @@
+rc=0
+note: <WORK>/jail/workspace is inside the workspace of <WORK>/jail: agents running there can edit this jail dir's config/
+jail dir: <WORK>/jail/workspace
+  config/openjail.toml  (never mounted)
+  workspace/            (mounted at /workspace)

@@ -50,6 +50,8 @@ RUN set -e; mkdir -p /opt/openjail/pi; [ -f /ctx/node.tar.gz ] || exit 0; \
 
 FROM debian:13-slim
 
+# build-essential/pkg-config/python3-dev: a C/C++ toolchain, for pip packages without wheels, node-gyp, cargo's
+# linker, cgo, make.
 # xvfb/xauth: a virtual X display (xvfb-run). The lib* list: what an Electron app needs (Electron 44's ldd, plus
 # electron-builder's default .deb dependencies), e.g. draw.io desktop run with `xvfb-run -a <app> --no-sandbox
 # --disable-gpu`; fonts-liberation so rendered text has glyphs.
@@ -58,6 +60,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash ca-certificates curl git less procps ripgrep fd-find jq unzip zip tmux ncurses-term \
         python3 python3-pip python3-venv python-is-python3 file nano \
+        build-essential pkg-config python3-dev \
         xvfb xauth \
         libglib2.0-0t64 libgtk-3-0t64 libnss3 libnspr4 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 \
         libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 \

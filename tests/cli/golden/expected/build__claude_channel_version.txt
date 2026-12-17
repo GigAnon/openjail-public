@@ -1,0 +1,7 @@
+rc=0
+opencode 2.2.7 (openjail's pinned version; --version latest for the newest)
+dry run: would download https://opencode.ai/files/bin/2.2.7/opencode-linux-x64.tar.gz and take the 'opencode' file from it (SHA-256 checked); nothing downloaded
+docker build --build-arg CLAUDE=1 --build-arg CLAUDE_CHANNEL=latest --label openjail.claude=1 --build-arg CLAUDE_VERSION=1.2.3 -t openjail/opencode:2.2.7 -t openjail/opencode:latest --label org.opencontainers.image.version=2.2.7 --label openjail.tmux=1 <TMP>
+docker run --rm --pull never openjail/opencode:2.2.7 claude --version
+Claude Code version unknown
+docker run --rm --pull never openjail/opencode:2.2.7 opencode --version

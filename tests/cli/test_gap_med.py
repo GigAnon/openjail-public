@@ -1,0 +1,169 @@
+"""Gap tests for the MED lines of tests/cli/REVIEW.md (fake engine, one engine on PATH; see test_scen_b.BCase).
+
+Each class names the REVIEW item it closes. Assertions are exact values, not substrings, where the output is fixed.
+"""
+import json
+import subprocess
+import re
+import socket
+import stat
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_fake_smoke import REPO  # noqa: E402
+from test_scen_b import BCase, OC_LOG  # noqa: E402
+
+OC_PI_LOG = "/home/openjail/.local/state/openchamber-pi.log"  # the same path openjail tails (OC_PI_LOG)
+
+
+def stops(calls):
+    """The container names of `docker stop NAME` calls, in call order."""
+    return [c.split()[2] for c in calls if c.startswith("docker stop ")]
+
+
+class HomesOnDisk(BCase):
+    """REVIEW section 1, HIGH non-dry home creation per tool: serve with each tool and inspect the state folder."""
+
+    def test_three_serves_create_one_home_per_tool_and_a_shared_tmp(self):
+        self.oj("serve")
+        self.oj("--claude", "serve")
+        r = self.oj("--pi", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bases = list((self.home / ".local/share/openjail").iterdir())
+        self.assertEqual(len(bases), 1, bases)
+        base = bases[0]
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["claude-home", "home", "path", "pi-home", "tmp"])
+        for d in ("home", "claude-home", "pi-home", "tmp"):
+            self.assertTrue((base / d).is_dir(), d)
+        self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o700)
+        self.assertEqual((base / "path").read_text(), f"{self.jail}\n")
+
+
+class StaleLabelIsOpencode(BCase):
+    """REVIEW section 1, HIGH running_tools default: a container without openjail.tool counts as opencode."""
+
+    def test_reload_of_an_unlabelled_container_restarts_an_opencode_container(self):
+        name = self.serve()
+        self.edit_state(lambda st: [c["labels"].pop("openjail.tool", None) for c in st["containers"]])
+        self.clear_log()
+        r = self.oj("reload")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stops(self.calls()), [name])
+        new = self.containers()[-1]
+        self.assertEqual(new["labels"]["openjail.tool"], "opencode")
+        self.assertTrue(new["name"].startswith("openjail-"), new["name"])
+        self.assertFalse(new["name"].startswith(("openjail-claude-", "openjail-pi-")), new["name"])
+
+
+class ReloadOrderAllTools(BCase):
+    """REVIEW section 1, HIGH reload with three tools: stop and run per tool, in TOOL_NAMES order."""
+
+    def test_reload_restarts_opencode_then_claude_then_pi(self):
+        self.serve()
+        self.oj("--claude", "serve")
+        self.oj("--pi", "serve")
+        tool_of = {c["name"]: c["labels"]["openjail.tool"] for c in self.containers()}
+        self.assertEqual(sorted(tool_of.values()), ["claude", "opencode", "pi"])
+        self.clear_log()
+        r = self.oj("reload")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([tool_of[n] for n in stops(self.calls())], ["opencode", "claude", "pi"])
+
+
+class InfoJsonFingerprintPerTool(BCase):
+    """REVIEW section 1, MED project_running current_config: only the active tool's container gets a boolean."""
+
+    def test_current_config_is_null_for_other_tools(self):
+        self.oj("serve")
+        self.oj("--pi", "serve")
+        self.edit_state(lambda st: [c["labels"].__setitem__("openjail.fp", "stale") for c in st["containers"]])
+        r = self.oj("info", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {c["tool"]: c for c in json.loads(r.stdout)["running"]}
+        self.assertEqual(sorted(rows), ["opencode", "pi"])
+        self.assertIsNone(rows["pi"]["current_config"])
+        self.assertIs(rows["opencode"]["current_config"], False)
+
+
+class ChamberBase(BCase):
+    """A project with an OpenChamber configured (the AppImage stand-in of test_scen_b.TestC45Chamber)."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.jail / "config"
+        app = cfg / "OpenChamber.AppImage"
+        app.write_text("#!/bin/sh\nPATH=/usr/bin:/bin\n[ \"$1\" = --appimage-extract ] || exit 2\n"
+                       "mkdir -p squashfs-root/resources && : > squashfs-root/openchamber "
+                       "&& : > squashfs-root/resources/app.asar\n")
+        app.chmod(0o755)
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        toml = cfg / "openjail.toml"
+        toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
+                        + toml.read_text())
+
+
+class ChamberLogsPiTailsBothLogs(ChamberBase):
+    """REVIEW section 1, MED chamber logs for pi: tails OC_LOG and OC_PI_LOG; opencode tails OC_LOG only."""
+
+    @staticmethod
+    def tail_files(call):
+        m = re.search(r" tail -n \d+ (.*)$", call)
+        return tuple(m.group(1).split()) if m else None
+
+    def test_pi_logs_tails_both_files(self):
+        name = self.serve("--pi")
+        self.clear_log()
+        r = self.oj("--pi", "chamber", "logs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tails = [c for c in self.calls() if " tail " in c]
+        self.assertEqual(len(tails), 1)
+        self.assertTrue(tails[0].startswith(f"docker exec {name} tail"))
+        self.assertEqual(self.tail_files(tails[0]), (OC_LOG, OC_PI_LOG))
+
+    def test_opencode_logs_tails_the_opencode_log_only(self):
+        self.serve()
+        self.clear_log()
+        r = self.oj("chamber", "logs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tails = [c for c in self.calls() if " tail " in c]
+        self.assertEqual(len(tails), 1)
+        self.assertEqual(self.tail_files(tails[0]), (OC_LOG,))
+
+
+class ChamberFollowsTheOnlyOtherTool(ChamberBase):
+    """REVIEW section 1, MED chamber follow semantics: with only a pi container running, `chamber status` without a
+    flag reaches the pi container (follow_running + pick(follow=True))."""
+
+    def test_status_without_flag_goes_to_the_running_pi_container(self):
+        name = self.serve("--pi")
+        self.add_exec("pgrep -f", rc=1)
+        self.clear_log()
+        r = self.oj("chamber", "status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "OpenChamber not running (openjail chamber)\n")
+        execs = [c for c in self.calls() if c.startswith("docker exec ")]
+        self.assertTrue(execs, self.calls())
+        self.assertTrue(all(c.split()[2] == name for c in execs), execs)
+
+
+class DashCNamedLikeAHarnessWord(BCase):
+    """REVIEW section 1 (argv-split quirk, MED): the argv split cuts at the first harness word, so `-C pi serve`
+    (a project directory called pi) loses its command."""
+
+    def test_project_dir_named_pi_is_accepted_by_dash_c(self):
+        base = self.home.parent
+        pdir = base / "pi"
+        r0 = subprocess.run([sys.executable, str(REPO / "openjail"), "init", str(pdir)], capture_output=True, text=True,
+                            env=self.env)
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        r = subprocess.run([sys.executable, str(REPO / "openjail"), "-C", "pi", "serve"], capture_output=True,
+                           text=True, env=self.env, cwd=base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

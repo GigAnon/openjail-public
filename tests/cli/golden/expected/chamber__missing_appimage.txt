@@ -1,0 +1,2 @@
+rc=1
+openchamber = 'missing.AppImage' in openjail.toml: no such file (<WORK>/jail/config/missing.AppImage)

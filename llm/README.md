@@ -76,6 +76,31 @@ container (Xorg modules, Vulkan/EGL, video, OptiX, firmware...) and a CDI spec n
 must be regenerated (as root) after each driver update; `nvidia-host` mounts the compute subset and looks it up at
 each `up`. `nvidia` and `nvidia-cdi` are refused up front when the host is not set up for them.
 
+## When a model does not load
+
+A request that needs a model waits for its load and gets the answer; when the load fails it gets an error to act on,
+and the gate tries again by itself at a later request. Every such answer has a `Retry-After` header (and
+`retry_after` in the body), in seconds.
+
+| Answer | When | What the gate does next |
+|---|---|---|
+| 502 `backend_exited`, `backend_start_failed` | llama-server failed to start or to load the model (its last error lines are in `message`) | the next requests get 503 `backend_failed` for `failure_backoff` seconds (`[gate]`, default 30), then the first one starts a new load |
+| 503 `insufficient_vram` | the load ran out of GPU memory, or the model was not started because its last load took more memory than is free now (something else holds the GPU) | a request starts a new load as soon as it fits: at once when the model was not started; after a failed load, once at least 1 GiB was freed on a GPU or the backoff is over |
+| 503 `backend_failed` | inside the backoff after another failure | as above |
+
+`POST /gate/load` (or `openjail llm load`) tries at once, whatever the backoff or the memory check says. The memory
+check uses what the model's own last load took on each GPU, as measured by the gate (nothing is known before a
+model's first load since the gate started: it is then simply tried); `vram_check = false` in `[gate]` turns it off.
+A client that shares the GPU with the server (an image generator that pauses the gate, uses the GPU and resumes)
+should free its memory before it resumes, and treat 503 with `Retry-After` as "ask again": the gate does not load
+by itself, only when a request comes.
+
+## Web pages
+
+The gate has no authentication, and a browser on the host can reach its ports. It refuses every request that carries
+an `Origin` header (what a browser adds to a cross-site request), with 403 `origin_not_allowed`: a web page cannot
+pause it, unload a model or run inference. Its own clients (openjail, the agents, curl) send none.
+
 ## Firewall
 
 Host clients reach the container through its published ports, and jails reach it through the docker0 address
@@ -191,6 +216,18 @@ at the model's full 262K context with a q8_0 KV cache and vision. What that rest
   speculative decoding and no projector: MTP gains do not show there, compare like with like.
   `--batched 1,2,4` runs `llama-batched-bench` instead (same model setup, same GPU sampling): prefill and aggregate
   generation with 1, 2 and 4 concurrent sequences, the multi-session behaviour `llama-bench` cannot show.
+- **`openjail llm bench --chat [MODEL] [--task code] [--fill 0,50%] [--max-tokens 1500]`**: a number a user of a
+  coding agent can relate to, not a precise benchmark. It asks the running server (nothing is paused or unloaded) for
+  one long answer, with the model as configured: its template, its sampling and speculative decoding (`mtp`), which
+  `llama-bench` leaves out. `--task code` (default) asks for a Python module with its tests, from a context filled
+  with Python-looking code; `--task lorem` asks for paragraphs of lorem ipsum, from prose (`code,lorem` for both).
+  Each is asked once from an empty context, then from fuller ones: `--fill` takes prompt sizes in tokens or as a
+  share of the context one slot has (default `0,50%`). The filler does not repeat itself and is sized with the
+  model's own tokenizer through a short first request, which also loads the model. The table gives, per task and
+  fill level, the prompt size the server counted, the prefill speed (the prompt cache is off: the whole prompt is
+  processed), the generation speed, the share of drafted tokens accepted and the wall time; `-r N` repeats each
+  level. Lorem ipsum is easy to predict, so its drafts are accepted more often than on real work; code is closer to
+  what an agent writes. Requests from other clients during the run share the server and lower the numbers.
 
 ## Not done yet
 
