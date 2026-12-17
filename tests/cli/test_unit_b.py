@@ -481,7 +481,7 @@ class TestC60PortsAndChamber(UnitCase):
         (jail / "config" / "OC.AppImage").write_text("")
         got = mod.chamber_cfg()
         self.assertEqual(got, {"appimage": jail / "config" / "OC.AppImage", "bind": "127.0.0.1", "port": 3100,
-                               "password": "pw"})
+                               "pi_port": None, "password": "pw"})
 
     def test_chamber_cfg_refusals(self):
         jail = self.set_jail('openchamber = "missing.AppImage"\nweb_password = "pw"\n')
@@ -499,6 +499,11 @@ class TestC60PortsAndChamber(UnitCase):
             mod.chamber_cfg()
         self.assertIn("a port number", str(cm.exception))
         self.assertEqual(mod.chamber_cfg(check=False)["port"], "abc")  # check=False: no refusal
+        self.set_jail('openchamber = "OC"\nweb_password = "pw"\nopenchamber_pi_port = true\n')
+        (mod.PRJ.jail / "config" / "OC").write_text("")
+        with self.assertRaises(SystemExit) as cm:
+            mod.chamber_cfg()
+        self.assertIn("openchamber_pi_port", str(cm.exception))
 
     def test_chamber_key_is_missing_or_changes_with_the_file(self):
         f = self.base / "app"

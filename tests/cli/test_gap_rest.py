@@ -109,6 +109,7 @@ from test_scen_b import BCase, OC_LOG  # noqa: E402
 
 OJ = Path(os.environ.get("OPENJAIL_UNDER_TEST") or REPO / "openjail")
 OC_PI_LOG = "/home/openjail/.local/state/openchamber-pi.log"  # openjail's OC_PI_LOG
+OC_PI_UI_LOG = "/home/openjail/.local/state/openchamber-pi-ui.log"  # Pi's OpenChamber UI log
 OC_PI_PGREP = "'[/]opt/openjail/pi/openchamber-pi/dist/cli.js serve'"
 LOG_PATH = "/home/openjail/.local/share/opencode/log/opencode.log"
 PROFILE = {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [
@@ -213,7 +214,7 @@ class RCase(BCase):
         app.chmod(0o755)
         toml = cfg / "openjail.toml"
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n'
-                        f"openchamber_port = {free_port()}\n" + toml.read_text())
+                        f"openchamber_port = {free_port()}\nopenchamber_pi_port = {free_port()}\n" + toml.read_text())
 
 
 # ------------------------------------------------------------------------------------------------- info, several tools
@@ -376,7 +377,7 @@ class ChamberOnTheOneContainer(RCase):
     def test_chamber_logs_with_pi_tails_both_logs(self):
         r = self.oj("--pi", "chamber", "logs")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.execs(), [["exec", self.pi, "tail", "-n", "100", OC_LOG, OC_PI_LOG]])
+        self.assertEqual(self.execs(), [["exec", self.pi, "tail", "-n", "100", OC_PI_UI_LOG, OC_PI_LOG]])
 
     def test_chamber_stop_with_pi_ends_the_connector_then_the_chamber(self):
         self.add_exec("pkill -f", stdout="stopped\n")
@@ -384,7 +385,7 @@ class ChamberOnTheOneContainer(RCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.execs(), [
             ["exec", self.pi, "sh", "-c", f"pkill -f {OC_PI_PGREP}"],
-            ["exec", self.pi, "sh", "-c", "pkill -f '[/]opt/openchamber/resources/app.asar/node_modules/@openchamber/web/bin/cli.js serve' && echo stopped || echo 'not running'"]])
+            ["exec", self.pi, "sh", "-c", "pkill -f '[/]opt/openchamber/resources/app.asar/node_modules/@openchamber/web/bin/cli.js serve --foreground --port 3001 --host' && echo stopped || echo 'not running'"]])
 
 
 # ------------------------------------------------------------------------------------------------- stop warnings

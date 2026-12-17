@@ -562,6 +562,8 @@ TEMPLATE = """# openjail project config. This directory is never mounted into th
 #                                     # this host AppImage (needs web_password); published on openchamber_bind
 # openchamber_bind = "127.0.0.1"      # e.g. the host's VPN address, for the phone app ("home network" pairing)
 # openchamber_port = 3000             # host port; one per jail
+# openchamber_pi_port = 3001          # host port of Pi's OpenChamber: required with both opencode and Pi in the image
+#                                     # (two instances, side by side), different from openchamber_port
 # openchamber_autostart = true        # start it with the container (serve, run, reload)
 # ports = ["5173", "127.0.0.1:8080:80"]   # published from the container, at its creation (reload); 127.0.0.1 unless
 #                                     # an address is given ("ADDR:HOST_PORT:PORT"; [v6] for IPv6)
@@ -605,7 +607,8 @@ def template():
 # Keys of openjail.toml that the code reads (the PRJ.cfg.get(...) calls): keep in step with them. [limits] is checked by
 # limit_args (an unknown key there is an error), [env] takes any variable name.
 TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_config_dir", "pi_tmux_prefix",
-             "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_autostart", "ports",
+             "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_pi_port", "openchamber_autostart",
+             "ports",
              "env", "limits", "mounts"}
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
@@ -1764,9 +1767,11 @@ def cmd_opencode(a):
     exec_opencode(a, start_server(a), a.rest)
 
 
-def start_server(a):
+def start_server(a, autostart=True):
     """This project's container, started if it is not running: one for every agent the image holds. With opencode in
-    the image its service starts too; OpenChamber starts for the agent the command runs (not Claude Code)."""
+    the image its service starts too; OpenChamber (openchamber_autostart) starts for the agent the command runs, not
+    Claude Code: with a new container, or in a running one where that instance is stopped (autostart=False: not
+    here, the command starts it itself)."""
     stop_legacy()
     migrate_homes(data_dir() / PRJ.hash)  # once per project: the per-agent homes of an older openjail become one
     running = project_containers(a)
@@ -1774,6 +1779,8 @@ def start_server(a):
         print(f"already running: {running[0]}")
         check_fingerprint(a, running[0])
         check_harness_running(a, running[0])
+        if autostart:
+            chamber_autostart(a, running[0], created=False)
         return running[0]
     for msg in git_identity_problems(PRJ.cfg.get("env", {})):
         print(f"warning: openjail.toml [env]: {msg}", file=sys.stderr)
@@ -1785,8 +1792,8 @@ def start_server(a):
     if "opencode" in image_tools(a):
         docker("exec", name, "sh", "-c", SEED + "true")
         docker("exec", name, "opencode", "service", "start", check=True)
-    if a.tool != "claude" and PRJ.cfg.get("openchamber_autostart") and chamber_cfg(check=False) and not DRY:
-        chamber_start(a, name, chamber_cfg())  # serve, run, reload: with the new container
+    if autostart:
+        chamber_autostart(a, name, created=True)  # serve, run, reload: with the new container
     if a.tool != "opencode":
         print(name)
     return name
@@ -2043,7 +2050,17 @@ OC_DIR = "/opt/openchamber"
 OC_PORT = 3000  # inside the container
 OC_CLI = f"{OC_DIR}/resources/app.asar/node_modules/@openchamber/web/bin/cli.js"
 OC_LOG = f"{HOME}/.local/state/openchamber.log"
-OC_PGREP = f"'[/]{OC_CLI[1:]} serve'"  # [/]: the pattern does not match the pgrep/pkill command line itself
+
+
+def chamber_pgrep(port):
+    """pgrep/pkill pattern of the OpenChamber instance listening on this container port (both instances run the same
+    cli.js serve; the port tells them apart). [/]: the pattern does not match the pgrep/pkill command line itself."""
+    return f"'[/]{OC_CLI[1:]} serve --foreground --port {port} --host'"
+
+
+OC_PI_UI_PORT = 3001  # Pi's instance inside the container, next to opencode's on OC_PORT
+OC_PI_UI_LOG = f"{HOME}/.local/state/openchamber-pi-ui.log"  # the connector keeps OC_PI_LOG
+OC_PI_DATA = f"{HOME}/.config/openchamber-pi"  # its OPENCHAMBER_DATA_DIR (opencode's instance uses the default)
 OC_PI = "/opt/openjail/pi/openchamber-pi/dist/cli.js"
 OC_PI_STUB = "/opt/openjail/pi/bin/opencode-stub"  # OpenChamber's startup check on a Pi jail: --version only  # the connector, in a --pi image
 OC_PI_PORT = 4096  # where it answers as the opencode service, on the container's loopback
@@ -2053,7 +2070,8 @@ OC_SINK = "http://127.0.0.1:9"  # closed port: update checks fail at once, witho
 
 
 def chamber_cfg(check=True):
-    """None, or the AppImage, bind address, host port and password from openjail.toml."""
+    """None, or the AppImage, bind address, host ports (opencode's, and Pi's when set) and password from
+    openjail.toml."""
     v = PRJ.cfg.get("openchamber")
     if not v:
         return None
@@ -2062,6 +2080,7 @@ def chamber_cfg(check=True):
         app = PRJ.jail / "config" / app
     pw = PRJ.cfg.get("web_password")
     port = PRJ.cfg.get("openchamber_port", 3000)
+    pi_port = PRJ.cfg.get("openchamber_pi_port")
     if check:
         if not app.is_file():
             sys.exit(f"openchamber = {v!r} in openjail.toml: no such file ({app})")
@@ -2070,12 +2089,15 @@ def chamber_cfg(check=True):
                      "both log in with it")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             sys.exit(f"openchamber_port = {port!r}: a port number")
+        if pi_port is not None and (isinstance(pi_port, bool) or not isinstance(pi_port, int) or not 0 < pi_port < 65536):
+            sys.exit(f"openchamber_pi_port = {pi_port!r}: a port number")
         bind = PRJ.cfg.get("openchamber_bind", "127.0.0.1")
         try:
             ipaddress.ip_address(bind if isinstance(bind, str) else None)
         except ValueError:
             sys.exit(f"openchamber_bind = {bind!r}: an IPv4 or IPv6 address, e.g. \"127.0.0.1\" or \"::1\"")
-    return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "password": pw}
+    return {"appimage": app, "bind": str(PRJ.cfg.get("openchamber_bind", "127.0.0.1")), "port": port, "pi_port": pi_port,
+            "password": pw}
 
 
 def chamber_key(app):
@@ -2162,23 +2184,66 @@ def port_args():
     return r
 
 
+def chamber_tools(a):
+    """The agents of the image that OpenChamber can be attached to (opencode, Pi), in that order."""
+    have = image_tools(a)
+    return [t for t in ("opencode", "pi") if t in have]
+
+
+def chamber_host_port(a, oc, tool):
+    """The host port of one agent's OpenChamber, or None when it is not set (Pi's, with both agents in the image)."""
+    if tool == "opencode":
+        return oc["port"]
+    if oc["pi_port"] is not None:
+        return oc["pi_port"]
+    return None if "opencode" in chamber_tools(a) else oc["port"]  # a Pi-only image keeps openchamber_port
+
+
+def chamber_inst(a, oc, tool, need_host=True):
+    """One OpenChamber instance of the container: its host port, container port, data directory (None: OpenChamber's
+    default), log and process pattern. With opencode and Pi in the image they run side by side, so Pi's needs
+    openchamber_pi_port (need_host: exit when it is missing or equal to openchamber_port)."""
+    if tool == "opencode":
+        return {"tool": tool, "host": oc["port"], "port": OC_PORT, "data": None, "log": OC_LOG,
+                "pgrep": chamber_pgrep(OC_PORT), "key": "openchamber_port"}
+    both = "opencode" in chamber_tools(a)
+    host = chamber_host_port(a, oc, tool)
+    if need_host and both:
+        if host is None:
+            sys.exit("openchamber_pi_port missing in openjail.toml: this image holds opencode and Pi, and each has "
+                     "its own OpenChamber (side by side, one port each): set it to a free host port different from "
+                     f"openchamber_port ({oc['port']})")
+        if host == oc["port"]:
+            sys.exit(f"openchamber_pi_port = {host} is openchamber_port: the two OpenChamber instances (opencode, Pi) "
+                     "need different host ports")
+    port = OC_PI_UI_PORT if both else OC_PORT  # a Pi-only image publishes the container port it always had
+    return {"tool": tool, "host": host, "port": port, "data": OC_PI_DATA, "log": OC_PI_UI_LOG,
+            "pgrep": chamber_pgrep(port), "key": "openchamber_pi_port" if oc["pi_port"] is not None else "openchamber_port"}
+
+
 def chamber_run_args(a):
-    """The mount and the published port, for a new container."""
+    """The mount and the published ports (one per instance the image can have), for a new container."""
     oc = chamber_cfg()
-    if not oc or not {"opencode", "pi"} & set(image_tools(a)):  # the container serves opencode and Pi, whoever starts it
+    tools = chamber_tools(a)  # the container serves opencode and Pi, whoever starts it
+    if not oc or not tools:
         return []
-    port_check(oc["bind"], oc["port"], "OpenChamber port", "set openchamber_port (or openchamber_bind)")
+    insts = [chamber_inst(a, oc, t) for t in tools]
+    for i in insts:
+        port_check(oc["bind"], i["host"], "OpenChamber port", f"set {i['key']} (or openchamber_bind)")
     src = chamber_extract(oc["appimage"]) if not DRY else Path("<extracted AppImage>")
-    if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
-        print(f"note: OpenChamber will listen on {oc['bind']}:{oc['port']} (beyond this host), behind its UI password",
-              file=sys.stderr)
     bind = f"[{oc['bind']}]" if ":" in oc["bind"] else oc["bind"]
-    return ["-v", f"{src}:{OC_DIR}:ro", "-p", f"{bind}:{oc['port']}:{OC_PORT}"]
+    out = ["-v", f"{src}:{OC_DIR}:ro"]
+    for i in insts:
+        if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
+            print(f"note: OpenChamber will listen on {oc['bind']}:{i['host']} (beyond this host), behind its UI password",
+                  file=sys.stderr)
+        out += ["-p", f"{bind}:{i['host']}:{i['port']}"]
+    return out
 
 
 CHAMBER_SEED = r"""
 import json, os, time
-p = os.path.expanduser("~/.config/openchamber/settings.json")
+p = os.path.join(os.environ.get("OPENCHAMBER_DATA_DIR") or os.path.expanduser("~/.config/openchamber"), "settings.json")
 try:
     s = json.load(open(p))
 except (OSError, ValueError):
@@ -2200,16 +2265,8 @@ def chamber_sh(name, script, env=(), secret=(), **kw):
     return docker("exec", *flags, name, "sh", "-c", script, client_env=cenv, **kw)
 
 
-def chamber_running(name):
-    return chamber_sh(name, f"pgrep -f {OC_PGREP} >/dev/null", capture_output=True).returncode == 0
-
-
-def chamber_instance(name):
-    """Which agent the running OpenChamber of the container is attached to: "pi" (its connector runs), "opencode",
-    or None (not running). There is one instance per container."""
-    if not chamber_running(name):
-        return None
-    return "pi" if chamber_sh(name, f"pgrep -f {OC_PI_PGREP} >/dev/null", capture_output=True).returncode == 0 else "opencode"
+def chamber_running(name, inst):
+    return chamber_sh(name, f"pgrep -f {inst['pgrep']} >/dev/null", capture_output=True).returncode == 0
 
 
 def chamber_service_port(name):
@@ -2218,56 +2275,86 @@ def chamber_service_port(name):
     return (re.search(r":(\d{4,5})\b", text) or [None, "49374"])[1]
 
 
-def chamber_url(oc):
-    """The address to open (and to pair a phone with): for a wildcard bind, this host's main address."""
+def chamber_url(oc, port=None):
+    """The address to open (and to pair a phone with): for a wildcard bind, this host's main address. port: an
+    instance's host port (default: openchamber_port)."""
     host = oc["bind"]
     if host in ("0.0.0.0", "::", ""):
         host = primary_ip() or "127.0.0.1"
     host = f"[{host}]" if ":" in host else host
-    return f"http://{host}:{oc['port']}/"
+    return f"http://{host}:{oc['port'] if port is None else port}/"
+
+
+def chamber_cmd(inst, tools):
+    """The command that starts this instance, as to type it."""
+    return "openjail " + ("--pi " if inst["tool"] == "pi" and "opencode" in tools else "") + "chamber"
 
 
 def cmd_chamber(a):
-    """OpenChamber for this project's jail: start (default), stop, status, logs."""
+    """OpenChamber for this project's jail, one instance per agent (opencode's; Pi's with --pi, or the only one on a
+    Pi-only image): start (default), stop, status, logs. status without --pi shows both when the image holds both."""
     if a.tool == "claude":
         sys.exit("OpenChamber drives opencode (or Pi, through the connector), not Claude Code")
     oc = chamber_cfg()
     if not oc:
         sys.exit('no openchamber in openjail.toml: openchamber = "/path/to/OpenChamber.AppImage" (and web_password), '
                  "then openjail reload")
+    tools = chamber_tools(a)
+    if not tools:
+        sys.exit(f"{a.image} holds neither opencode nor Pi: OpenChamber has nothing to attach to")
+    if a.tool not in tools and not a.tool_flag:  # a Pi-only image: Pi's instance, with or without --pi
+        a.tool = tools[0]
+    check_harness(a, tools)
+    inst = chamber_inst(a, oc, a.tool, need_host=a.action in ("start", "status"))
     if a.action in ("stop", "status", "logs"):
         name = pick(a, None)
         if a.action == "stop":
             if a.tool == "pi":  # the connector too: its Pi sessions end with it
                 chamber_sh(name, f"pkill -f {OC_PI_PGREP}")
-            return chamber_sh(name, f"pkill -f {OC_PGREP} && echo stopped || echo 'not running'")
+            return chamber_sh(name, f"pkill -f {inst['pgrep']} && echo stopped || echo 'not running'")
         if a.action == "logs":
             return docker("exec", *(["-t"] if a.follow and sys.stdout.isatty() else []), name, "tail", "-n",
-                          str(a.lines), *(["-f"] if a.follow else []), OC_LOG, *([OC_PI_LOG] if a.tool == "pi" else []))
-        up = chamber_running(name)
-        return print(f"OpenChamber {'running: ' + chamber_url(oc) + '  password: ' + oc['password'] if up else 'not running (openjail chamber)'}")
-    name = start_server(a)
+                          str(a.lines), *(["-f"] if a.follow else []), inst["log"], *([OC_PI_LOG] if a.tool == "pi" else []))
+        shown = tools if len(tools) == 2 and not a.tool_flag else [a.tool]
+        for t in shown:
+            i = chamber_inst(a, oc, t)
+            up = chamber_running(name, i)
+            what = "OpenChamber" + (f" ({TOOL_NAMES[t]})" if len(shown) > 1 else "")
+            print(f"{what} {'running: ' + chamber_url(oc, i['host']) + '  password: ' + oc['password'] if up else 'not running (' + chamber_cmd(i, tools) + ')'}")
+        return
+    name = start_server(a, autostart=False)
     if DRY:
-        return print(f"would start OpenChamber in {name}: {chamber_url(oc)}")
+        return print(f"would start OpenChamber in {name}: {chamber_url(oc, inst['host'])}")
     chamber_start(a, name, oc)
 
 
 def chamber_start(a, name, oc):
+    inst = chamber_inst(a, oc, a.tool)
     if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
         sys.exit(f"{name} was started without OpenChamber (openchamber set or changed since): openjail reload")
-    running = chamber_instance(name)
-    if running and running != a.tool:
-        flag = "--pi " if running == "pi" else ""
-        sys.exit(f"OpenChamber already runs in {name} for {TOOL_NAMES[running]} (one instance per container): "
-                 f"stop it with `openjail {flag}chamber stop`")
-    if running:
-        return print(f"OpenChamber running: {chamber_url(oc)}  password: {oc['password']}")
+    if chamber_running(name, inst):
+        return print(f"OpenChamber running: {chamber_url(oc, inst['host'])}  password: {oc['password']}")
     if a.tool == "pi":
         pw, port = oc["password"], connector_start(name)
     else:
         pw, port = oc["password"], chamber_service_port(name)
         opencode_password(name, pw, port)
-    chamber_launch(a, name, oc, pw, port)
+    chamber_launch(a, name, oc, inst, pw, port)
+
+
+def chamber_autostart(a, name, created):
+    """openchamber_autostart: start the OpenChamber instance of the agent the command runs (not Claude Code), with
+    the new container and, in a running one, when that instance is stopped (a running one is left alone; a container
+    made without OpenChamber says so and goes on)."""
+    if a.tool == "claude" or not PRJ.cfg.get("openchamber_autostart") or not chamber_cfg(check=False) or DRY:
+        return
+    oc = chamber_cfg()
+    if not created:
+        if chamber_sh(name, f"test -x {OC_DIR}/openchamber", capture_output=True).returncode:
+            return print(f"openchamber_autostart: {name} was started without OpenChamber: openjail reload", file=sys.stderr)
+        if chamber_running(name, chamber_inst(a, oc, a.tool)):
+            return
+    chamber_start(a, name, oc)
 
 
 def connector_start(name):
@@ -2307,8 +2394,9 @@ def opencode_password(name, pw, port):
             sys.exit("the opencode service does not accept web_password: openjail logs")
 
 
-def chamber_launch(a, name, oc, pw, port):
-    chamber_sh(name, "exec python3 -c \"$S\"", [("S", CHAMBER_SEED), ("OJ_NAME", PRJ.name)], check=True)
+def chamber_launch(a, name, oc, inst, pw, port):
+    data = [("OPENCHAMBER_DATA_DIR", inst["data"])] if inst["data"] else []  # a Pi instance: its own settings
+    chamber_sh(name, "exec python3 -c \"$S\"", [("S", CHAMBER_SEED), ("OJ_NAME", PRJ.name), *data], check=True)
     env = [("ELECTRON_RUN_AS_NODE", "1"), ("OPENCHAMBER_DIST_DIR", f"{OC_DIR}/resources/web-dist"),
            ("OPENCODE_HOST", f"http://127.0.0.1:{port}"), ("OPENCODE_SKIP_START", "true"),
            ("OPENCODE_SERVER_PASSWORD", pw), ("OPENCHAMBER_UI_PASSWORD", pw),
@@ -2317,23 +2405,24 @@ def chamber_launch(a, name, oc, pw, port):
            ("npm_config_registry", OC_SINK), ("OPENCHAMBER_UPDATE_API_URL", OC_SINK),
            ("OPENCHAMBER_RELAY_HOST", "off"), ("OPENCHAMBER_RELAY_URL", "ws://127.0.0.1:9")]
     if not (oc["bind"].startswith("127.") or oc["bind"] == "::1"):
-        env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc).rstrip("/")))  # what a phone reaches, not the container IP
+        env.append(("OPENCHAMBER_LAN_URL", chamber_url(oc, inst["host"]).rstrip("/")))  # what a phone reaches, not the container IP
     if a.tool == "pi":  # OpenChamber wants an opencode binary even when it only connects (Pi-only images have none):
         env += [("OPENCODE_BINARY", OC_PI_STUB), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]  # the connector's version
+    env += data
     flags, cenv = exec_env(env, {"OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD"})
     docker("exec", "-d", *flags, name, "sh", "-c",
            f"mkdir -p {HOME}/.local/state; exec {OC_DIR}/openchamber {OC_CLI} serve --foreground "
-           f"--port {OC_PORT} --host 0.0.0.0 >>{OC_LOG} 2>&1", client_env=cenv, check=True, stdout=subprocess.DEVNULL)
+           f"--port {inst['port']} --host 0.0.0.0 >>{inst['log']} 2>&1", client_env=cenv, check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
-        if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{OC_PORT}/health", capture_output=True).returncode == 0:
-            print(f"OpenChamber: {chamber_url(oc)}  password: {oc['password']}")
+        if chamber_sh(name, f"curl -sf -o /dev/null http://127.0.0.1:{inst['port']}/health", capture_output=True).returncode == 0:
+            print(f"OpenChamber: {chamber_url(oc, inst['host'])}  password: {oc['password']}")
             return print(f"  phone app: pair from OpenChamber's settings (this host's address: {oc['bind']})"
                          if not oc["bind"].startswith("127.") else
                          "  (on this host only: openchamber_bind = \"<VPN address>\" for a phone, then openjail reload)")
-        if not chamber_running(name):
+        if not chamber_running(name, inst):
             break
         time.sleep(0.5)
-    docker("exec", name, "tail", "-n", "20", OC_LOG)
+    docker("exec", name, "tail", "-n", "20", inst["log"])
     sys.exit("OpenChamber did not come up (log above; openjail chamber logs)")
 
 
@@ -2481,6 +2570,22 @@ def doctor_project(d, a, docker_ok):
                 for spec in pi_uninstallable(st if isinstance(st, dict) else {}):
                     d.say("WARN", "pi package", f"{spec} in {f}: Pi would download it; nothing is installed in the jail, "
                           "so it is skipped", PI_UNINSTALLABLE_FIX)
+    oc = chamber_cfg(check=False)
+    if oc and len(chamber_tools(a)) == 2:  # opencode's and Pi's OpenChamber run side by side: a port each
+        ports = (oc["port"], oc["pi_port"])
+        bad = [f"{k} = {v!r}: a port number" for k, v in zip(("openchamber_port", "openchamber_pi_port"), ports)
+               if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 < v < 65536)]
+        if oc["pi_port"] is None:
+            d.say("FAIL", "openchamber ports", "openchamber_pi_port is not set: the image holds opencode and Pi, each "
+                  "with its own OpenChamber", "set openchamber_pi_port in openjail.toml to a free host port other than "
+                  f"openchamber_port ({oc['port']}); containers are not created without it")
+        elif bad:
+            d.say("FAIL", "openchamber ports", "; ".join(bad), "fix it in openjail.toml")
+        elif oc["pi_port"] == oc["port"]:
+            d.say("FAIL", "openchamber ports", f"openchamber_port and openchamber_pi_port are both {oc['port']}",
+                  "give each OpenChamber (opencode, Pi) its own host port in openjail.toml")
+        else:
+            d.say("PASS", "openchamber ports", f"opencode {oc['port']}, Pi {oc['pi_port']} on {oc['bind']}")
     if PRJ.jail:
         for n in ("opencode.json", "opencode.jsonc", "agents", "skills", "plugins"):
             if (PRJ.jail / "config" / n).exists():
@@ -3452,8 +3557,11 @@ def cmd_info(a):
     info["ports"] = [f"{b}:{h} -> {p}" for b, h, p in parse_ports(PRJ.cfg.get("ports"))]
     oc = chamber_cfg(check=False)
     if oc:
+        insts = {t: chamber_host_port(a, oc, t) for t in chamber_tools(a)}  # None: openchamber_pi_port missing
         info["openchamber"] = {"appimage": str(oc["appimage"]), "exists": oc["appimage"].is_file(),
-                               "url": chamber_url(oc), "password_set": bool(oc["password"])}
+                               "url": chamber_url(oc, next(iter(insts.values()), None)), "password_set": bool(oc["password"]),
+                               "instances": {t: {"port": p, "url": chamber_url(oc, p) if p is not None else None}
+                                             for t, p in insts.items()}}
     if a.json:
         return print(json.dumps(info, indent=2))
     info_text(info, a)
@@ -3560,6 +3668,10 @@ def info_text(i, a):
     if oc:
         print(f"openchamber {oc['appimage']}" + ("" if oc["exists"] else " (MISSING)") + f" -> {oc['url']}"
               + ("" if oc["password_set"] else "   (needs web_password)") + "   `openjail chamber`")
+        if len(oc["instances"]) > 1:  # opencode's and Pi's, side by side
+            for t, x in oc["instances"].items():
+                print(f"           {TOOL_NAMES[t]}: " + (x["url"] or "no port: set openchamber_pi_port")
+                      + ("" if t == "opencode" else "   `openjail --pi chamber`"))
     print()
     if not i["running"]:
         print("running    nothing for this project")

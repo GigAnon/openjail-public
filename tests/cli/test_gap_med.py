@@ -16,6 +16,7 @@ from test_fake_smoke import REPO  # noqa: E402
 from test_scen_b import BCase, OC_LOG  # noqa: E402
 
 OC_PI_LOG = "/home/openjail/.local/state/openchamber-pi.log"  # the same path openjail tails (OC_PI_LOG)
+OC_PI_UI_LOG = "/home/openjail/.local/state/openchamber-pi-ui.log"  # Pi's OpenChamber UI
 
 
 def stops(calls):
@@ -100,13 +101,16 @@ class ChamberBase(BCase):
         with socket.socket() as so:
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            pi_port = so.getsockname()[1]
         toml = cfg / "openjail.toml"
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
-                        + toml.read_text())
+                        f"openchamber_pi_port = {pi_port}\n" + toml.read_text())
 
 
 class ChamberLogsPiTailsBothLogs(ChamberBase):
-    """REVIEW section 1, MED chamber logs for pi: tails OC_LOG and OC_PI_LOG; opencode tails OC_LOG only."""
+    """REVIEW section 1, MED chamber logs for pi: tails Pi's UI log and OC_PI_LOG; opencode tails OC_LOG only."""
 
     @staticmethod
     def tail_files(call):
@@ -121,7 +125,7 @@ class ChamberLogsPiTailsBothLogs(ChamberBase):
         tails = [c for c in self.calls() if " tail " in c]
         self.assertEqual(len(tails), 1)
         self.assertTrue(tails[0].startswith(f"docker exec {name} tail"))
-        self.assertEqual(self.tail_files(tails[0]), (OC_LOG, OC_PI_LOG))
+        self.assertEqual(self.tail_files(tails[0]), (OC_PI_UI_LOG, OC_PI_LOG))
 
     def test_opencode_logs_tails_the_opencode_log_only(self):
         self.serve()
@@ -143,7 +147,8 @@ class ChamberStatusOnThePiStartedContainer(ChamberBase):
         self.clear_log()
         r = self.oj("chamber", "status")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, "OpenChamber not running (openjail chamber)\n")
+        self.assertEqual(r.stdout, "OpenChamber (opencode) not running (openjail chamber)\n"
+                                   "OpenChamber (Pi) not running (openjail --pi chamber)\n")
         execs = [c for c in self.calls() if c.startswith("docker exec ")]
         self.assertTrue(execs, self.calls())
         self.assertTrue(all(c.split()[2] == name for c in execs), execs)

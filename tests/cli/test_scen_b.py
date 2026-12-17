@@ -98,9 +98,12 @@ class TestC45Chamber(BCase):
         with socket.socket() as so:  # a free port: the bind check must not depend on this host
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            self.pi_port = so.getsockname()[1]
         toml = cfg / "openjail.toml"  # top-level keys go before the [env] table of the template
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
-                        + toml.read_text())
+                        f"openchamber_pi_port = {self.pi_port}\n" + toml.read_text())
 
     def test_status_reports_not_running_when_pgrep_fails(self):
         self.serve()
@@ -113,7 +116,8 @@ class TestC45Chamber(BCase):
         self.serve()
         self.add_exec("pgrep -f", rc=0)
         r = self.oj("chamber", "status")
-        self.assertIn("OpenChamber running: ", r.stdout)
+        self.assertIn("OpenChamber (opencode) running: ", r.stdout)  # both agents in the image: one line each
+        self.assertIn("OpenChamber (Pi) running: ", r.stdout)
         self.assertIn("password: pw", r.stdout)
 
     def test_stop_for_opencode_kills_only_the_openchamber_process(self):
@@ -151,37 +155,11 @@ class TestC45Chamber(BCase):
 
     def test_start_on_a_running_chamber_says_so(self):
         self.serve()
-        self.add_exec("openchamber-pi/dist/cli.js", rc=1)  # no Pi connector: it is opencode's instance
         self.add_exec("pgrep -f", rc=0)
         self.add_exec("test -x /opt/openchamber/openchamber", rc=0)
         r = self.oj("chamber")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("OpenChamber running:", r.stdout)
-
-    def test_the_other_agents_instance_running_is_refused_in_one_line(self):
-        self.serve()
-        self.add_exec("pgrep -f", rc=0)  # OpenChamber runs, and so does Pi's connector
-        self.add_exec("test -x /opt/openchamber/openchamber", rc=0)
-        r = self.oj("chamber")
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr.strip().count("\n"), 0, r.stderr)
-        self.assertIn("already runs", r.stderr)
-        self.assertIn("for Pi", r.stderr)
-        self.assertIn("`openjail --pi chamber stop`", r.stderr)
-        r = self.oj("--pi", "chamber")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("OpenChamber running:", r.stdout)
-
-    def test_pi_chamber_refused_while_the_opencode_instance_runs(self):
-        self.serve()
-        self.add_exec("openchamber-pi/dist/cli.js", rc=1)
-        self.add_exec("pgrep -f", rc=0)
-        self.add_exec("test -x /opt/openchamber/openchamber", rc=0)
-        r = self.oj("--pi", "chamber")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("already runs", r.stderr)
-        self.assertIn("for opencode", r.stderr)
-        self.assertIn("`openjail chamber stop`", r.stderr)
 
     def test_start_in_a_container_without_openchamber_asks_for_reload(self):
         self.serve()

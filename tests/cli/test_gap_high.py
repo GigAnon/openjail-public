@@ -45,7 +45,10 @@ from test_fake_smoke import FAKE_DIR, GOOD_LABELS, IMG, REPO, SmokeCase  # noqa:
 OJ = Path(os.environ.get("OPENJAIL_UNDER_TEST") or REPO / "openjail")
 
 OC_CLI = "/opt/openchamber/resources/app.asar/node_modules/@openchamber/web/bin/cli.js"
-OC_PGREP = f"'[/]{OC_CLI[1:]} serve'"
+OC_PGREP = f"'[/]{OC_CLI[1:]} serve --foreground --port 3000 --host'"  # one pattern per instance: the port tells them apart
+OC_PI_UI_PGREP = f"'[/]{OC_CLI[1:]} serve --foreground --port 3001 --host'"
+OC_PI_DATA = "/home/openjail/.config/openchamber-pi"
+OC_PI_UI_LOG = "/home/openjail/.local/state/openchamber-pi-ui.log"
 OC_PI = "/opt/openjail/pi/openchamber-pi/dist/cli.js"
 OC_PI_PORT = 4096
 OPENCODE_PIN = "2.2.7"
@@ -166,9 +169,10 @@ class GapCase(SmokeCase):
                        "mkdir -p squashfs-root/resources && : > squashfs-root/openchamber "
                        "&& : > squashfs-root/resources/app.asar\n")
         app.chmod(0o755)
-        self.port = free_ports(1)[0]
+        self.port, self.pi_port = free_ports(2)
         extra = 'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n' + \
-            f"openchamber_port = {self.port}\n" + ("openchamber_autostart = true\n" if autostart else "")
+            f"openchamber_port = {self.port}\nopenchamber_pi_port = {self.pi_port}\n" + \
+            ("openchamber_autostart = true\n" if autostart else "")
         self.add_toml(extra)
         self.app = app
         self.cache = self.home / ".cache" / "openjail" / "openchamber" / self.chamber_key()
@@ -185,14 +189,15 @@ class GapCase(SmokeCase):
                ("npm_config_registry", "http://127.0.0.1:9"), ("OPENCHAMBER_UPDATE_API_URL", "http://127.0.0.1:9"),
                ("OPENCHAMBER_RELAY_HOST", "off"), ("OPENCHAMBER_RELAY_URL", "ws://127.0.0.1:9")]
         if pi:
-            env += [("OPENCODE_BINARY", "/opt/openjail/pi/bin/opencode-stub"), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]
+            env += [("OPENCODE_BINARY", "/opt/openjail/pi/bin/opencode-stub"), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN),
+                    ("OPENCHAMBER_DATA_DIR", OC_PI_DATA)]  # Pi's instance: port 3001, own data dir and UI log
         cmd = (f"mkdir -p /home/openjail/.local/state; exec /opt/openchamber/openchamber {OC_CLI} serve --foreground "
-               "--port 3000 --host 0.0.0.0 >>" + OC_LOG + " 2>&1")  # the pi launch logs here too (OC_LOG)
+               f"--port {3001 if pi else 3000} --host 0.0.0.0 >>" + (OC_PI_UI_LOG if pi else OC_LOG) + " 2>&1")
         secret = ("OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD")  # name only: the value is in the client's env
         return ["exec", "-d", *[x for k, v in env for x in ("-e", k if k in secret else f"{k}={v}")], name, "sh", "-c", cmd]
 
-    def chamber_url(self):
-        return f"http://127.0.0.1:{self.port}/"
+    def chamber_url(self, pi=False):
+        return f"http://127.0.0.1:{self.pi_port if pi else self.port}/"
 
 
 class TestChamberStartOpencode(GapCase):
@@ -212,7 +217,7 @@ class TestChamberStartOpencode(GapCase):
 
     def test_run_line_publishes_the_port_and_mounts_the_extracted_app_read_only(self):
         argv = self.opts
-        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000"])
+        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000", f"127.0.0.1:{self.pi_port}:3001"])
         self.assertEqual([v for v in values(argv, "-v") if v.startswith(f"{self.cache}")],
                          [f"{self.cache}:/opt/openchamber:ro"])
 
@@ -250,7 +255,8 @@ def seed_text():
 
 
 class TestChamberStartPi(GapCase):
-    """`chamber` on a Pi jail: the connector on the container's loopback, then OpenChamber on 3000 with the pi env."""
+    """`chamber` on a Pi jail: the connector on the container's loopback, then Pi's OpenChamber on 3001 (the image holds
+    opencode too) with the pi env."""
 
     def setUp(self):
         super().setUp()
@@ -283,25 +289,26 @@ class TestChamberStartPi(GapCase):
 
     def test_exec_sequence_for_pi(self):
         n = self.name
-        seed = ["exec", "-e", f"S={seed_text()}", "-e", "OJ_NAME=jail", n, "sh", "-c", 'exec python3 -c "$S"']
+        seed = ["exec", "-e", f"S={seed_text()}", "-e", "OJ_NAME=jail", "-e", f"OPENCHAMBER_DATA_DIR={OC_PI_DATA}",
+                n, "sh", "-c", 'exec python3 -c "$S"']
         self.assertEqual(self.execs(), [
             ["exec", n, "sh", "-c", "test -x /opt/openchamber/openchamber"],
-            ["exec", n, "sh", "-c", f"pgrep -f {OC_PGREP} >/dev/null"],
+            ["exec", n, "sh", "-c", f"pgrep -f {OC_PI_UI_PGREP} >/dev/null"],
             ["exec", n, "sh", "-c", f"test -f {OC_PI}"],
             ["exec", n, "sh", "-c", CONNECTOR_CMD],
             seed,
             self.expect_launch(n, OC_PI_PORT, pi=True),
-            ["exec", n, "sh", "-c", "curl -sf -o /dev/null http://127.0.0.1:3000/health"],
+            ["exec", n, "sh", "-c", "curl -sf -o /dev/null http://127.0.0.1:3001/health"],
         ])
 
     def test_pi_run_line_publishes_the_chamber_port(self):
         argv = self.opts
-        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000"])
+        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000", f"127.0.0.1:{self.pi_port}:3001"])
         self.assertIn(f"{self.cache}:/opt/openchamber:ro", values(argv, "-v"))
 
     def test_stdout_is_the_url_and_password(self):
         self.assertEqual(self.r.stdout.splitlines()[:2], [f"already running: {self.name}",
-                                                          f"OpenChamber: {self.chamber_url()}  password: pw"])
+                                                          f"OpenChamber: {self.chamber_url(pi=True)}  password: pw"])
 
 
 class TestAutostart(GapCase):
@@ -316,7 +323,7 @@ class TestAutostart(GapCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         name = self.containers()[0]["name"]
         self.assertEqual(r.stdout.splitlines(), [
-            f"OpenChamber: {self.chamber_url()}  password: pw",
+            f"OpenChamber: {self.chamber_url(pi=True)}  password: pw",
             "  (on this host only: openchamber_bind = \"<VPN address>\" for a phone, then openjail reload)",
             name])
         calls = self.calls()
