@@ -270,6 +270,52 @@ class TestOneHome(Merged):
         self.assertEqual(list(target.iterdir()), [])
 
 
+class TestHomesOfAnOlderOpenjail(Merged):
+    """The first start merges claude-home and pi-home into home (migrate_homes), after the old containers stopped."""
+
+    def old_homes(self):
+        base = self.home / ".local" / "share" / "openjail" / self.project_hash()
+        (base / "claude-home" / ".claude").mkdir(parents=True)
+        (base / "claude-home" / ".claude.json").write_text("login")
+        (base / "pi-home" / ".pi" / "agent").mkdir(parents=True)
+        (base / "pi-home" / ".pi" / "agent" / "auth.json").write_text("key")
+        (base / "pi-home" / ".config" / "openchamber").mkdir(parents=True)
+        (base / "pi-home" / ".config" / "openchamber" / "settings.json").write_text("{}")
+        return base
+
+    def test_serve_merges_them_once_and_says_so(self):
+        base = self.old_homes()
+        r = self.oj("serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("merged claude-home into home", r.stderr)
+        self.assertIn("merged pi-home into home", r.stderr)
+        self.assertEqual((base / "home" / ".claude.json").read_text(), "login")
+        self.assertEqual((base / "home" / ".pi" / "agent" / "auth.json").read_text(), "key")
+        self.assertTrue((base / "home" / ".config" / "openchamber-pi" / "settings.json").is_file())
+        self.assertTrue((base / "claude-home").is_symlink() and (base / "pi-home").is_symlink())
+        self.assertTrue((base / "merged").is_file())
+        self.assertEqual(self.oj("stop").returncode, 0)
+        r = self.oj("serve")
+        self.assertNotIn("merged", r.stderr)
+
+    def test_a_dry_run_and_info_change_nothing(self):
+        base = self.old_homes()
+        r = self.oj("--dry-run", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("would merge", r.stdout + r.stderr)
+        self.assertEqual(self.oj("info").returncode, 0)
+        self.assertTrue((base / "claude-home" / ".claude.json").is_file())
+        self.assertFalse((base / "merged").exists())
+
+    def test_claude_and_pi_commands_find_their_logins_after_it(self):
+        base = self.old_homes()
+        r = self.oj("--claude", "serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home_mount = next(x for run in self.runs() for x in run if x.endswith(":/home/openjail"))
+        self.assertEqual(home_mount, f"{base / 'home'}:/home/openjail")
+        self.assertTrue((base / "home" / ".claude.json").is_file())
+
+
 class TestMountsAndFingerprint(Merged):
     def vols(self, argv):
         return [argv[i + 1] for i, x in enumerate(argv[:-1]) if x == "-v"]

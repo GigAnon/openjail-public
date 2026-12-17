@@ -1320,7 +1320,6 @@ def state_dirs(a):
     base = data_dir() / PRJ.hash
     home, tmp = base / "home", base / "tmp"
     if not DRY:
-        # migrate_homes(base) goes here
         for d in (home, tmp):
             d.mkdir(parents=True, exist_ok=True)
         base.chmod(0o700)  # holds credentials and sessions
@@ -1769,6 +1768,7 @@ def start_server(a):
     """This project's container, started if it is not running: one for every agent the image holds. With opencode in
     the image its service starts too; OpenChamber starts for the agent the command runs (not Claude Code)."""
     stop_legacy()
+    migrate_homes(data_dir() / PRJ.hash)  # once per project: the per-agent homes of an older openjail become one
     running = project_containers(a)
     if running:
         print(f"already running: {running[0]}")
