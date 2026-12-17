@@ -1241,6 +1241,130 @@ def state_dirs(a):
     return home, tmp
 
 
+def _real_dir(p):
+    """A directory that is not a symlink (a link is a leaf for the migration, whatever it points at)."""
+    return p.is_dir() and not p.is_symlink()
+
+
+def _merge_entry(src, dst, rel, st):
+    """Move src to dst when dst lacks it; merge two real directories entry by entry; leave anything else where it
+    is. Never follows a symlink. st collects 'moved', 'left' (names still in the old home) and 'errors'."""
+    if not (dst.exists() or dst.is_symlink()):
+        try:
+            os.rename(src, dst)
+            st["moved"] += 1
+        except OSError as e:
+            st["errors"].append(f"{src}: not moved ({e.strerror or e})")
+            st["left"].append(rel)
+        return
+    if _real_dir(src) and _real_dir(dst):
+        try:
+            names = sorted(os.listdir(src))
+        except OSError as e:
+            st["errors"].append(f"{src}: cannot be read ({e.strerror or e})")
+            st["left"].append(rel)
+            return
+        for name in names:
+            _merge_entry(src / name, dst / name, f"{rel}/{name}", st)
+        try:
+            src.rmdir()  # only when everything in it moved
+        except OSError:
+            pass
+        return
+    st["left"].append(rel)
+
+
+def _merge_old_home(old, home, st):
+    """Step 1 and 2 of migrate_homes for one old home."""
+    if old.name == "pi-home":  # Pi's OpenChamber keeps its own settings and paired devices next to opencode's
+        oc = old / ".config" / "openchamber"
+        cfg = home / ".config"
+        if _real_dir(oc) and _real_dir(old / ".config") and not cfg.is_symlink():
+            try:
+                cfg.mkdir(exist_ok=True)
+            except OSError:
+                pass
+            if _real_dir(cfg):
+                _merge_entry(oc, cfg / "openchamber-pi", ".config/openchamber", st)
+    try:
+        names = sorted(os.listdir(old))
+    except OSError as e:
+        st["errors"].append(f"{old}: cannot be read ({e.strerror or e})")
+        return
+    for name in names:
+        _merge_entry(old / name, home / name, name, st)
+
+
+def migrate_homes(base):
+    """One home per project: merge the old per-tool homes (claude-home, pi-home) of the project state folder base
+    into base/home, once. What home lacks is moved (os.rename, nothing is copied or followed through a symlink); a
+    directory on both sides is merged entry by entry; a file on both sides stays in the old home, which becomes
+    <name>.merged. Symlinks <name> -> home are left so an older openjail still finds its state, then the marker
+    base/merged is written last: an interrupted run completes on the next start."""
+    base = Path(base)
+    olds = [base / n for n in ("claude-home", "pi-home")]
+    marker = base / "merged"
+    if marker.exists() or marker.is_symlink():
+        return
+    todo = [o for o in olds if _real_dir(o)]
+    # Interrupted between the renames and the marker: the links and the marker are still due.
+    pending = not todo and any(p.name.startswith(o.name + ".merged") for o in olds for p in base.glob(o.name + ".merged*"))
+    if not todo and not pending:
+        return
+    names = " and ".join(o.name for o in todo)
+    if DRY:
+        print(f"would merge {names} into home (entries home lacks are moved, the rest stays in <name>.merged) in {base}")
+        return
+    home = base / "home"
+    if home.is_symlink() or (home.exists() and not home.is_dir()):
+        sys.exit(f"{home} is a symlink or not a directory: openjail does not merge the old homes into it; "
+                 "remove it and start again")
+    home.mkdir(exist_ok=True)
+    lines, notes = [], []
+    for old in olds:
+        if not _real_dir(old):
+            continue
+        st = {"moved": 0, "left": [], "errors": []}
+        _merge_old_home(old, home, st)
+        left = f"{old.name}.merged"
+        if not any(True for _ in os.scandir(old)):
+            old.rmdir()
+            left = None
+        else:
+            target = base / left
+            i = 0
+            while target.exists() or target.is_symlink():
+                i += 1
+                target = base / f"{left}.{i}"
+            try:
+                os.rename(old, target)
+                left = target.name
+            except OSError as e:
+                st["errors"].append(f"{old}: not renamed ({e.strerror or e})")
+                left = old.name
+        if not (st["moved"] or st["left"] or st["errors"] or left):
+            continue  # an empty old home: removed, nothing to say
+        shown = ", ".join(st["left"][:8]) + (", ..." if len(st["left"]) > 8 else "")
+        line = f"merged {old.name} into home: {st['moved']} entries moved"
+        if st["left"]:
+            line += f", {len(st['left'])} left in {left} (already in home): {shown}"
+        elif left:
+            line += f", the rest is in {left}"
+        notes.append(line)
+        lines.append(line)
+        lines.extend(st["errors"])
+    for o in olds:
+        if not (o.exists() or o.is_symlink()):
+            try:
+                os.symlink("home", o)
+            except OSError as e:
+                lines.append(f"{o}: link to home not made ({e.strerror or e})")
+    for ln in lines:
+        print(ln, file=sys.stderr)
+    (base / "merged").write_text(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()) + " UTC: old homes merged into home\n"
+                                 + "".join(n + "\n" for n in notes))
+
+
 def home_path(home, rel, leaf=True):
     """home / rel, for the host to create, write or remove. The home is writable from inside the jail: exit if a
     component below home (the last one too unless leaf is False) is a symlink, so nothing is followed out of it."""
