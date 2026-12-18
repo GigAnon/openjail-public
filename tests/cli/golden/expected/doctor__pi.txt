@@ -8,6 +8,8 @@ dry run: skipping the exec probes (data dir, workspace), the container probes an
 project: <WORK>/jail (jail dir)
 WARN  config root: none found (default ~/.pi/agent)
       -> Pi then runs with its defaults: no providers of yours; put models.json in <jail>/pi/
+PASS  credential denies (Pi): pi-permission-system path_read/path_write rules in /home/openjail/.pi/agent/extensions/pi-permission-system/config.json
+      -> a guardrail against reading a credential file by accident, not a boundary: same user, a script can open it
 WARN  git identity: still the template's placeholder
       -> set GIT_AUTHOR_*/GIT_COMMITTER_* in openjail.toml (or git config on the host before openjail init)
 

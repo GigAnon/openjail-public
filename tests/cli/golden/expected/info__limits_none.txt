@@ -15,5 +15,6 @@ limits     memory: no limit, cpus 1, pids: no limit, /dev/shm 1g
 security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
 
 image      unknown: the engine is not usable
+hardening  credential deny rules (a guardrail, not a boundary): opencode yes
 
 running    nothing for this project
