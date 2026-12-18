@@ -376,7 +376,7 @@ class TestHomes(GapCase):
             self.assertEqual(self.oj(*args, "serve").returncode, 0)
             self.assertEqual(self.oj("stop").returncode, 0)
         base = self.project_base()
-        self.assertEqual(sorted(os.listdir(base)), ["home", "path", "tmp"])
+        self.assertEqual(sorted(os.listdir(base)), ["hardening", "home", "path", "tmp"])
         self.assertEqual(os.stat(base).st_mode & 0o777, 0o700)
         self.assertEqual((base / "path").read_text(), f"{self.jail.resolve()}\n")
         self.assertEqual(base.name, self.project_hash())
@@ -398,7 +398,7 @@ class TestHomes(GapCase):
     def test_the_home_gets_the_config_folder_of_every_agent_in_the_image(self):
         self.assertEqual(self.oj("--claude", "serve").returncode, 0)
         base = self.project_base()
-        self.assertEqual(sorted(p for p in os.listdir(base)), ["home", "path", "tmp"])
+        self.assertEqual(sorted(p for p in os.listdir(base)), ["hardening", "home", "path", "tmp"])
         tree = sorted(str(p.relative_to(base / "home")) for p in (base / "home").rglob("*"))
         self.assertEqual(tree, [".cache", ".claude", ".config", ".config/opencode", ".local", ".local/share",
                                 ".local/state", ".pi", ".pi/agent", ".pi/agent/settings.json"])  # opencode, Claude Code, Pi

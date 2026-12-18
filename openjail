@@ -1667,14 +1667,14 @@ def pi_baked_names(a):
     return None if labels is None else (labels.get("openjail.pi.packages") or "").split()
 
 
-def pi_permission_plan(a):
+def pi_permission_plan(a, baked=None):
     """What the home's Pi permission config is: {"config": what to write (None: nothing), "mount": the user's own
     file is mounted, "covered": it carries the credential denies, "why": the reason when it does not}. Without a
     config of the user's, the default (allow everything) plus the denies; with one, a merged copy of it (its
     comments are dropped) when it parses, else it is left alone."""
     entries = hardening_entries()
     deny = dict.fromkeys(hardening_patterns(entries), "deny")
-    baked = pi_baked_names(a)
+    baked = pi_baked_names(a) if baked is None else baked
     if baked is None:
         return {"config": None, "mount": True, "covered": False, "why": "the image cannot be inspected"}
     if PI_PERMISSION_PKG not in baked:
@@ -1823,7 +1823,7 @@ def pi_settings(a, agent, labels=None):
         defaults = PI_SUBAGENTS_DEFAULT | (PI_HUB_DEFAULT if "pi-subagents-hub" in baked else {})
         subs.write_text(json.dumps(defaults, indent=2) + "\n")  # rewritten each start
     perm = home_path(agent, PI_PERMISSION_CFG, leaf=False)  # the leaf: checked below
-    plan = pi_permission_plan(a)  # the default, or a merged copy of the user's: rewritten each start, like settings.json
+    plan = pi_permission_plan(a, baked)  # the default, or a merged copy of the user's: rewritten each start, like settings.json
     if "@gotgenes/pi-permission-system" in baked and plan["config"] is not None:
         perm.parent.mkdir(parents=True, exist_ok=True)
         if perm.is_symlink():
@@ -3787,7 +3787,7 @@ def info_text(i, a):
         f = pj.get("facts") or {}
         print(f"           project config/Dockerfile -> {pj['tag']}: "
               + (f"built {f.get('created', '?')}{hs(f.get('size'))}" if pj["built"] else "not built, or out of date: built at the next start"))
-    hd = i["hardening"]
+    hd = i.get("hardening") or {"enabled": False, "harnesses": {}}
     print("hardening  " + ("credential deny rules (a guardrail, not a boundary): "
                            + ", ".join(f"{TOOL_NAMES[t]} {'yes' if v['covered'] else 'NO: ' + v['detail']}"
                                        for t, v in hd["harnesses"].items()) if hd["enabled"] else "off"))
