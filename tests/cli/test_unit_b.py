@@ -361,12 +361,19 @@ class TestC59PiSettingsAndHome(UnitCase):
         a, agent, root = self.pi_case({"openjail.pi.packages": "@gotgenes/pi-permission-system"})
         stderr_of(mod.pi_settings, a, agent)
         perm = agent / "extensions" / "pi-permission-system" / "config.json"
-        self.assertEqual(json.loads(perm.read_text()), mod.PI_PERMISSIONS_DEFAULT)
+        got = json.loads(perm.read_text())
+        self.assertEqual({k: v for k, v in got["permission"].items() if not k.startswith("path_")},
+                         mod.PI_PERMISSIONS_DEFAULT["permission"])
+        self.assertIn("path_read", got["permission"])  # the credential denies (test_hardening.py)
         (root / "extensions" / "pi-permission-system").mkdir(parents=True)
         (root / "extensions" / "pi-permission-system" / "config.json").write_text("{}")
         perm.unlink()
         stderr_of(mod.pi_settings, a, agent)
-        self.assertFalse(perm.exists())
+        self.assertEqual(set(json.loads(perm.read_text())["permission"]), {"path_read", "path_write"})  # a merged copy
+        mod.PRJ.cfg["hardening"] = {"deny_credentials": False}
+        perm.unlink()
+        stderr_of(mod.pi_settings, a, agent)
+        self.assertFalse(perm.exists())  # the user's own is mounted instead
 
     def test_invalid_or_non_object_settings_are_refused(self):
         a, agent, _ = self.pi_case(settings="{nope")

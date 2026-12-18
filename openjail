@@ -589,6 +589,10 @@ GIT_COMMITTER_EMAIL = "{email}"
 # [[mounts]]
 # src = "~/models"
 # dst = "/models"                      # read-only unless rw = true
+# [hardening]                          # deny rules in each agent's own permissions for the credential files of every
+#                                      # agent (a guardrail against accidents, not a boundary: same user)
+# deny_credentials = true              # false: not even those
+# deny_paths = ["/home/openjail/.ssh"] # more files or folders, absolute paths in the container
 """
 
 
@@ -607,9 +611,8 @@ def template():
 # Keys of openjail.toml that the code reads (the PRJ.cfg.get(...) calls): keep in step with them. [limits] is checked by
 # limit_args (an unknown key there is an error), [env] takes any variable name.
 TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_config_dir", "pi_tmux_prefix",
-             "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_pi_port", "openchamber_autostart",
-             "ports",
-             "env", "limits", "mounts"}
+             "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_pi_port",
+             "openchamber_autostart", "ports", "env", "limits", "mounts", "hardening"}
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
@@ -636,6 +639,18 @@ def check_toml_types(cfg):
             sys.exit(f"[[mounts]] in openjail.toml: dst = {m['dst']!r} is mounted by openjail itself: pick another")
         if "rw" in m and not isinstance(m["rw"], bool):
             sys.exit(f"[[mounts]] in openjail.toml: rw = {m['rw']!r}: true or false")
+    hard = cfg.get("hardening", {})
+    if not isinstance(hard, dict):
+        sys.exit("hardening in openjail.toml: a table: [hardening] deny_credentials = true")
+    if "deny_credentials" in hard and not isinstance(hard["deny_credentials"], bool):
+        sys.exit(f"[hardening] deny_credentials in openjail.toml: {hard['deny_credentials']!r}: true or false")
+    paths = hard.get("deny_paths", [])
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        sys.exit('[hardening] deny_paths in openjail.toml: a list of absolute container paths: ["/home/openjail/.ssh"]')
+    for p in paths:
+        if not p.startswith("/") or p.strip("/") == "" or ".." in p.split("/") or any(ord(c) < 32 for c in p):
+            sys.exit(f"[hardening] deny_paths in openjail.toml: {p!r}: an absolute path inside the container "
+                     "(not / itself, no .., no control characters), e.g. \"/home/openjail/.ssh\"")
     env = cfg.get("env", {})
     if not isinstance(env, dict):
         sys.exit('env in openjail.toml: a table: [env] NAME = "value"')
@@ -658,6 +673,10 @@ def check_toml_keys(cfg, where):
         for k in m if isinstance(m, dict) else []:
             if k not in MOUNT_KEYS:
                 print(f"warning: unknown key 'mounts.{k}' in {where}", file=sys.stderr)
+    hard = cfg.get("hardening")
+    for k in hard if isinstance(hard, dict) else []:
+        if k not in HARDENING_KEYS:
+            print(f"warning: unknown key 'hardening.{k}' in {where}", file=sys.stderr)
     check_toml_types(cfg)
 
 
@@ -926,7 +945,8 @@ def tool_entries(a, tool):
         return [(root / n, f"{HOME}/.claude/{n}") for n in CLAUDE_ENTRIES if root and (root / n).exists()]
     if tool == "pi":
         root = pi_root(a)
-        return pi_entries(root) if root else []
+        merged = f"{PI_AGENT}/{PI_PERMISSION_CFG}" if root and not pi_permission_plan(a)["mount"] else None
+        return [(h, c) for h, c in pi_entries(root) if c != merged] if root else []  # a merged copy is written instead
     root = config_root(a)
     return [(e, f"{HOME}/.config/opencode/{e.name}") for e in sorted(root.iterdir())] if root else []
 
@@ -1224,6 +1244,7 @@ def fingerprint(a):
     root = pi_root(a) if "pi" in tools else None
     if root and (root / "settings.json").is_file():  # not mounted: written into the home at each start
         h.update((root / "settings.json").read_bytes())
+    h.update(hardening_digest(a).encode())
     return h.hexdigest()[:10]
 
 
@@ -1508,6 +1529,7 @@ def prepare_home(a, home):
             t.touch()
     if "pi" in tools:
         pi_settings(a, cfgs["pi"], image_info(a))
+    hardening_write(a, home.parent)
 
 
 def pi_clean_extensions(home, ext, current):
@@ -1564,6 +1586,204 @@ PI_SUBAGENT_PKGS = {"@tintinweb/pi-subagents", "pi-subagents-hub"}
 PI_HUB_DEFAULT = {"evictAfterMinutes": 72 * 60, "fleetLingerSeconds": 72 * 3600, "generatedNames": False}
 
 
+# Credential guardrail: deny rules, in each agent's own permission configuration, for the files that hold credentials.
+# Hygiene, not isolation: the agents run as the same user, and a script can still open the file. Each agent reads its
+# own credentials in its own process, not through the tools the rules govern.
+# Paths relative to the home; one ending in "/" is a folder (its contents are denied too). Sources, per agent:
+# Claude Code: docs "Explore the .claude directory" (.credentials.json, ~/.claude.json, backups/ holds earlier copies of
+# the latter); opencode 2.2.7: auth.json is the legacy file, the credentials now sit in the `credential` table of its
+# database (opencode.db, opencode-<channel>.db) and the service password in service.json (config and state folders);
+# Pi: auth.json and mcp-auth.json (its docs, "Agent directory" and MCP OAuth).
+HARDENING_CREDENTIALS = (".claude/.credentials.json", ".claude.json", ".claude/backups/",
+                         ".local/share/opencode/auth.json", ".local/share/opencode/opencode*.db*",
+                         ".config/opencode/service.json", ".local/state/opencode/service.json",
+                         ".pi/agent/auth.json", ".pi/agent/mcp-auth.json")
+HARDENING_KEYS = {"deny_credentials", "deny_paths"}
+# Where each agent reads a policy that its user's own configuration cannot lower (generated per project on the host,
+# outside the home, mounted read-only): Claude Code's managed settings, opencode's system configuration.
+CLAUDE_MANAGED = "/etc/claude-code/managed-settings.json"
+OPENCODE_SYSTEM = "/etc/opencode/opencode.json"
+PI_PERMISSION_PKG = "@gotgenes/pi-permission-system"
+PI_PERMISSION_CFG = "extensions/pi-permission-system/config.json"  # in the agent dir
+HARDENING_NOTE = "a guardrail against reading a credential file by accident, not a boundary: same user, a script can open it"
+
+
+def hardening_entries():
+    """[(absolute container path, is a folder)] denied to every agent: the credential files (unless
+    deny_credentials = false), then [hardening] deny_paths."""
+    h = PRJ.cfg.get("hardening") or {}
+    out = [(f"{HOME}/{r.rstrip('/')}", r.endswith("/")) for r in HARDENING_CREDENTIALS] if h.get("deny_credentials", True) else []
+    for p in h.get("deny_paths") or []:
+        p = re.sub("/+", "/", p)
+        out.append((p.rstrip("/") or "/", True))
+    return list(dict.fromkeys(out))
+
+
+def hardening_patterns(entries):
+    """The path patterns of entries; a folder also gets `<path>/*` (opencode and Pi match the entry itself with a bare path)."""
+    return list(dict.fromkeys(q for p, d in entries for q in (p, *([p + "/*"] if d and not p.endswith("*") else []))))
+
+
+def claude_managed_settings(entries):
+    """Claude Code's managed settings: Read and Edit denies; `//path` is an absolute path (permissions page, "How path
+    patterns match"). A Read deny also blocks Write; Edit covers NotebookEdit. Nothing else is set (no
+    allowManagedPermissionRulesOnly: the user's own rules stay)."""
+    return {"permissions": {"deny": [f"{t}(/{p})" for p, _ in entries for t in ("Read", "Edit")]}}
+
+
+def opencode_system_config(entries):
+    """opencode's system configuration: `tool.use` policies, which are evaluated after (and so override) the rules of
+    every agent and the user's and project's configuration; resource `<action>:<path>`, `*` is a wildcard."""
+    return {"policies": [{"action": "tool.use", "resource": f"{act}:{q}", "effect": "deny"}
+                         for act in ("read", "edit") for q in hardening_patterns(entries)]}
+
+
+def pi_merge_denies(cfg, deny):
+    """cfg (a parsed pi-permission-system config) with `deny` ({pattern: "deny"}) appended to its path_read and
+    path_write maps: a directional key's entries come after those of the bare `path` key, and the last matching
+    rule wins. Raises ValueError for a shape that cannot take them."""
+    if not isinstance(cfg, dict) or not isinstance(cfg.setdefault("permission", {}), dict):
+        raise ValueError("permission is not an object")
+    perm = cfg["permission"]
+    for key in ("path_read", "path_write"):
+        cur = perm.get(key)
+        if cur is None:
+            m = {}
+        elif isinstance(cur, str):
+            m = {"*": cur}
+        elif isinstance(cur, dict):
+            m = dict(cur)
+        else:
+            raise ValueError(f"permission.{key} is not a string or an object")
+        for k in deny:
+            m.pop(k, None)
+        perm[key] = {**m, **deny}
+    return cfg
+
+
+def pi_baked_names(a):
+    """The npm packages baked into the image for Pi."""
+    if DRY:
+        return pi_baked()[1]
+    labels = image_info(a)
+    return None if labels is None else (labels.get("openjail.pi.packages") or "").split()
+
+
+def pi_permission_plan(a, baked=None):
+    """What the home's Pi permission config is: {"config": what to write (None: nothing), "mount": the user's own
+    file is mounted, "covered": it carries the credential denies, "why": the reason when it does not}. Without a
+    config of the user's, the default (allow everything) plus the denies; with one, a merged copy of it (its
+    comments are dropped) when it parses, else it is left alone."""
+    entries = hardening_entries()
+    deny = dict.fromkeys(hardening_patterns(entries), "deny")
+    baked = pi_baked_names(a) if baked is None else baked
+    if baked is None:
+        return {"config": None, "mount": True, "covered": False, "why": "the image cannot be inspected"}
+    if PI_PERMISSION_PKG not in baked:
+        return {"config": None, "mount": True, "covered": False,
+                "why": f"this image has no {PI_PERMISSION_PKG} to enforce them (openjail build --pi)"}
+    root = pi_root(a)
+    own = root / PI_PERMISSION_CFG if root else None
+    if not (own and own.is_file()):
+        cfg = json.loads(json.dumps(PI_PERMISSIONS_DEFAULT))
+        return {"config": pi_merge_denies(cfg, deny) if deny else cfg, "mount": True, "covered": bool(deny),
+                "why": "" if deny else "[hardening] is off"}
+    if not deny:
+        return {"config": None, "mount": True, "covered": False, "why": "[hardening] is off"}
+    try:
+        cfg = pi_merge_denies(json.loads(strip_jsonc(own.read_text())), deny)
+    except (OSError, ValueError) as e:
+        rules = ", ".join(f'"{k}"' for k in deny)
+        return {"config": None, "mount": True, "covered": False,
+                "why": f"your {own} is in use, credential denies not added ({e}); add these rules to its path_read and "
+                       f"path_write: {rules} = deny"}
+    return {"config": cfg, "mount": False, "covered": True, "why": f"a merged copy of your {own}, comments dropped"}
+
+
+def hardening_conflict(dst):
+    """The [[mounts]] destination of the user's that is, or holds, dst."""
+    for m in PRJ.cfg.get("mounts") or []:
+        d = re.sub("/+", "/", m["dst"]).rstrip("/")
+        if dst == d or dst.startswith(d + "/"):
+            return m["dst"]
+    return None
+
+
+def hardening_files(a):
+    """{agent: (container path, content)} of the generated read-only files for the agents in the image."""
+    entries, out = hardening_entries(), {}
+    if not entries:
+        return out
+    tools = image_tools(a)
+    for tool, dst, make in (("claude", CLAUDE_MANAGED, claude_managed_settings), ("opencode", OPENCODE_SYSTEM, opencode_system_config)):
+        if tool in tools and not hardening_conflict(dst):
+            out[tool] = (dst, json.dumps(make(entries), indent=2) + "\n")
+    return out
+
+
+def hardening_host(tool):
+    """Where the generated file of an agent is kept on the host: next to the home, never in it (the agent writes there)."""
+    return data_dir() / PRJ.hash / "hardening" / {"claude": "claude-managed-settings.json", "opencode": "opencode.json"}[tool]
+
+
+def hardening_mounts(a):
+    out = []
+    for tool, (dst, _) in hardening_files(a).items():
+        out += ["-v", f"{hardening_host(tool)}:{dst}:ro"]
+    return out
+
+
+def hardening_write(a, base):
+    """Write the generated files under base (the project's state folder), as the user."""
+    files = hardening_files(a)
+    d = base / "hardening"
+    if files and d.is_symlink():
+        sys.exit(f"{d} is a symlink: remove it and start again")
+    for tool, (_, text) in files.items():
+        d.mkdir(parents=True, exist_ok=True)
+        f = hardening_host(tool)
+        if f.is_symlink() or f.is_dir():
+            sys.exit(f"{f}: expected a plain file")
+        f.write_text(text)
+        f.chmod(0o644)
+
+
+def hardening_status(a):
+    """{agent in the image: (covered, how or why not)}."""
+    entries, files, st = hardening_entries(), hardening_files(a), {}
+    for t in image_tools(a):
+        if not entries:
+            st[t] = (False, "off: [hardening] deny_credentials = false and no deny_paths")
+        elif t == "pi":
+            plan = pi_permission_plan(a)
+            st[t] = (plan["covered"], ("pi-permission-system path_read/path_write rules in "
+                                       f"{PI_AGENT}/{PI_PERMISSION_CFG}" + (f"; {plan['why']}" if plan["why"] else ""))
+                     if plan["covered"] else plan["why"])
+        elif t in files:
+            st[t] = (True, {"claude": f"Read and Edit deny rules in the managed settings, {CLAUDE_MANAGED}",
+                            "opencode": f"tool.use policies in the system configuration, {OPENCODE_SYSTEM}"}[t])
+        else:
+            dst = {"claude": CLAUDE_MANAGED, "opencode": OPENCODE_SYSTEM}[t]
+            st[t] = (False, f"your [[mounts]] {hardening_conflict(dst)} holds {dst}: openjail does not replace it")
+    return st
+
+
+def hardening_info(a):
+    """The `hardening` object of `info --json`."""
+    entries = hardening_entries()
+    h = PRJ.cfg.get("hardening") or {}
+    return {"enabled": bool(entries), "deny_credentials": bool(h.get("deny_credentials", True)),
+            "paths": [p for p, _ in entries], "note": HARDENING_NOTE,
+            "harnesses": {t: {"covered": ok, "detail": how} for t, (ok, how) in hardening_status(a).items()},
+            "files": {t: str(hardening_host(t)) for t in hardening_files(a)}}
+
+
+def hardening_digest(a):
+    """What the generated rules are, for the fingerprint."""
+    plan = pi_permission_plan(a) if "pi" in image_tools(a) else None
+    return hashlib.sha1(json.dumps([hardening_files(a), plan and plan["config"]], sort_keys=True).encode()).hexdigest()
+
+
 def pi_settings(a, agent, labels=None):
     """Pi's settings.json in the project's home, written at each start. Pi's subagents only load packages listed in
     settings (not `pi -e` ones), so the image's packages are added to `packages` unless already named there (a
@@ -1604,13 +1824,13 @@ def pi_settings(a, agent, labels=None):
             sys.exit(f"{subs}: expected a plain file")
         defaults = PI_SUBAGENTS_DEFAULT | (PI_HUB_DEFAULT if "pi-subagents-hub" in baked else {})
         subs.write_text(json.dumps(defaults, indent=2) + "\n")  # rewritten each start
-    perm = home_path(agent, "extensions/pi-permission-system/config.json", leaf=False)  # the leaf: checked below
-    mounted = root and (root / "extensions" / "pi-permission-system" / "config.json").is_file()
-    if "@gotgenes/pi-permission-system" in baked and not mounted:  # rewritten each start, like settings.json
+    perm = home_path(agent, PI_PERMISSION_CFG, leaf=False)  # the leaf: checked below
+    plan = pi_permission_plan(a, baked)  # the default, or a merged copy of the user's: rewritten each start, like settings.json
+    if "@gotgenes/pi-permission-system" in baked and plan["config"] is not None:
         perm.parent.mkdir(parents=True, exist_ok=True)
         if perm.is_symlink():
             perm.unlink()
-        perm.write_text(json.dumps(PI_PERMISSIONS_DEFAULT, indent=2) + "\n")
+        perm.write_text(json.dumps(plan["config"], indent=2) + "\n")
 
 
 def image_labels(img):
@@ -1674,6 +1894,7 @@ def run_args(a, role, detach=False):
     uid = f"{ids[0]}:{ids[1]}"
     # validate everything that can fail before touching docker
     mounts = identity_mounts(*ids) + config_mounts(a) + extra_mounts()
+    mounts += hardening_mounts(a)
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     mounts += chamber_run_args(a) + port_args()
     limits = limit_args()
@@ -2586,6 +2807,12 @@ def doctor_project(d, a, docker_ok):
                   "give each OpenChamber (opencode, Pi) its own host port in openjail.toml")
         else:
             d.say("PASS", "openchamber ports", f"opencode {oc['port']}, Pi {oc['pi_port']} on {oc['bind']}")
+    for t, (ok, how) in hardening_status(a).items():
+        what = f"credential denies ({TOOL_NAMES[t]})"
+        if ok:
+            d.say("PASS", what, how, HARDENING_NOTE)
+        else:
+            d.say("INFO" if how.startswith("off") else "WARN", what, "not added: " + how)
     if PRJ.jail:
         for n in ("opencode.json", "opencode.jsonc", "agents", "skills", "plugins"):
             if (PRJ.jail / "config" / n).exists():
@@ -3360,6 +3587,9 @@ def audit_container(au, a, name, temp, info):
         au.say("R15", "INFO", "web_password is readable by the agent (service settings in its home)")
     held = [TOOL_NAMES[t] for t in ((cfg.get("Labels") or {}).get("openjail.tools") or ",".join(image_tools(a))).split(",")
             if t in TOOL_NAMES]
+    deny = [f"{TOOL_NAMES[t]}: {'yes' if ok else 'no'}" for t, (ok, _) in hardening_status(a).items()]
+    au.say("R15", "INFO", "credential deny rules are " + HARDENING_NOTE, "; ".join(deny),
+           "set in each agent's own permissions; [hardening] in openjail.toml")
     au.say("R15", "INFO", "the credentials of every agent in the container (" + ", ".join(held) + ") share one home, "
            "readable by all of them", "by design: an agent can run another one, which needs the same home")
 
@@ -3537,6 +3767,8 @@ def cmd_info(a):
         sec = userns_args() + [x for x in seccomp_args() if x != "--security-opt"]
     info["security"] = ["--read-only", "--cap-drop ALL", "no-new-privileges", "--pull never", *sec]
 
+    info["hardening"] = hardening_info(a)
+
     img = {"base": None, "base_in_other_engine": None, "project": None}
     if ei:
         img["base"] = image_facts(a.image) or {"name": a.image, "missing": True}
@@ -3662,6 +3894,10 @@ def info_text(i, a):
         f = pj.get("facts") or {}
         print(f"           project config/Dockerfile -> {pj['tag']}: "
               + (f"built {f.get('created', '?')}{hs(f.get('size'))}" if pj["built"] else "not built, or out of date: built at the next start"))
+    hd = i.get("hardening") or {"enabled": False, "harnesses": {}}
+    print("hardening  " + ("credential deny rules (a guardrail, not a boundary): "
+                           + ", ".join(f"{TOOL_NAMES[t]} {'yes' if v['covered'] else 'NO: ' + v['detail']}"
+                                       for t, v in hd["harnesses"].items()) if hd["enabled"] else "off"))
     if i.get("ports"):
         print("ports      " + ", ".join(i["ports"]) + "   (published at container creation)")
     oc = i.get("openchamber")

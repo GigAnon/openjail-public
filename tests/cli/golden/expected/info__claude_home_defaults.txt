@@ -126,6 +126,31 @@ rc=0
     "no-new-privileges",
     "--pull never"
   ],
+  "hardening": {
+    "enabled": true,
+    "deny_credentials": true,
+    "paths": [
+      "/home/openjail/.claude/.credentials.json",
+      "/home/openjail/.claude.json",
+      "/home/openjail/.claude/backups",
+      "/home/openjail/.local/share/opencode/auth.json",
+      "/home/openjail/.local/share/opencode/opencode*.db*",
+      "/home/openjail/.config/opencode/service.json",
+      "/home/openjail/.local/state/opencode/service.json",
+      "/home/openjail/.pi/agent/auth.json",
+      "/home/openjail/.pi/agent/mcp-auth.json"
+    ],
+    "note": "a guardrail against reading a credential file by accident, not a boundary: same user, a script can open it",
+    "harnesses": {
+      "claude": {
+        "covered": true,
+        "detail": "Read and Edit deny rules in the managed settings, /etc/claude-code/managed-settings.json"
+      }
+    },
+    "files": {
+      "claude": "<HOME>/.local/share/openjail/<HASH>/hardening/claude-managed-settings.json"
+    }
+  },
   "image": {
     "base": null,
     "base_in_other_engine": null,

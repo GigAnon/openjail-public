@@ -49,10 +49,6 @@ rc=0
       {
         "host": "<WORK>/jail/pi/models.json",
         "container": "/home/openjail/.pi/agent/models.json"
-      },
-      {
-        "host": "<WORK>/jail/pi/extensions/pi-permission-system/config.json",
-        "container": "/home/openjail/.pi/agent/extensions/pi-permission-system/config.json"
       }
     ],
     "configs": [
@@ -64,10 +60,6 @@ rc=0
           {
             "host": "<WORK>/jail/pi/models.json",
             "container": "/home/openjail/.pi/agent/models.json"
-          },
-          {
-            "host": "<WORK>/jail/pi/extensions/pi-permission-system/config.json",
-            "container": "/home/openjail/.pi/agent/extensions/pi-permission-system/config.json"
           }
         ],
         "error": null
@@ -102,6 +94,29 @@ rc=0
     "no-new-privileges",
     "--pull never"
   ],
+  "hardening": {
+    "enabled": true,
+    "deny_credentials": true,
+    "paths": [
+      "/home/openjail/.claude/.credentials.json",
+      "/home/openjail/.claude.json",
+      "/home/openjail/.claude/backups",
+      "/home/openjail/.local/share/opencode/auth.json",
+      "/home/openjail/.local/share/opencode/opencode*.db*",
+      "/home/openjail/.config/opencode/service.json",
+      "/home/openjail/.local/state/opencode/service.json",
+      "/home/openjail/.pi/agent/auth.json",
+      "/home/openjail/.pi/agent/mcp-auth.json"
+    ],
+    "note": "a guardrail against reading a credential file by accident, not a boundary: same user, a script can open it",
+    "harnesses": {
+      "pi": {
+        "covered": true,
+        "detail": "pi-permission-system path_read/path_write rules in /home/openjail/.pi/agent/extensions/pi-permission-system/config.json; a merged copy of your <WORK>/jail/pi/extensions/pi-permission-system/config.json, comments dropped"
+      }
+    },
+    "files": {}
+  },
   "image": {
     "base": null,
     "base_in_other_engine": null,

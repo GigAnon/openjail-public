@@ -14,5 +14,6 @@ limits     memory 8g (no swap), cpus 2, pids 4096, /dev/shm 1g
 security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
 
 image      unknown: the engine is not usable
+hardening  credential deny rules (a guardrail, not a boundary): Claude Code yes
 
 running    nothing for this project

@@ -35,7 +35,7 @@ class HomesOnDisk(BCase):
         bases = list((self.home / ".local/share/openjail").iterdir())
         self.assertEqual(len(bases), 1, bases)
         base = bases[0]
-        self.assertEqual(sorted(p.name for p in base.iterdir()), ["home", "path", "tmp"])
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["hardening", "home", "path", "tmp"])
         for d in ("home", "tmp"):
             self.assertTrue((base / d).is_dir(), d)
         self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o700)

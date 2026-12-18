@@ -225,7 +225,7 @@ class TestOneHome(Merged):
             self.assertEqual(self.oj("stop").returncode, 0)
         base = self.home / ".local/share/openjail"
         (project,) = list(base.iterdir())
-        self.assertEqual(sorted(p.name for p in project.iterdir()), ["home", "path", "tmp"])
+        self.assertEqual(sorted(p.name for p in project.iterdir()), ["hardening", "home", "path", "tmp"])
         for run in self.runs():
             vols = [run[i + 1] for i, x in enumerate(run[:-1]) if x == "-v"]
             self.assertIn(f"{project}/home:/home/openjail", vols)
