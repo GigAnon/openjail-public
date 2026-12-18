@@ -1624,11 +1624,19 @@ def hardening_patterns(entries):
     return list(dict.fromkeys(q for p, d in entries for q in (p, *([p + "/*"] if d and not p.endswith("*") else []))))
 
 
+# What the image's own /etc/claude-code/managed-settings.json holds (the Dockerfile writes it: no remote control, no
+# self-update, no non-essential traffic). The generated file is mounted over it, so it carries the same keys.
+CLAUDE_MANAGED_BASE = {"disableRemoteControl": True,
+                       "env": {"DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1",
+                               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}}
+
+
 def claude_managed_settings(entries):
     """Claude Code's managed settings: Read and Edit denies; `//path` is an absolute path (permissions page, "How path
     patterns match"). A Read deny also blocks Write; Edit covers NotebookEdit. Nothing else is set (no
     allowManagedPermissionRulesOnly: the user's own rules stay)."""
-    return {"permissions": {"deny": [f"{t}(/{p})" for p, _ in entries for t in ("Read", "Edit")]}}
+    return {**CLAUDE_MANAGED_BASE,
+            "permissions": {"deny": [f"{t}(/{p})" for p, _ in entries for t in ("Read", "Edit")]}}
 
 
 def opencode_system_config(entries):

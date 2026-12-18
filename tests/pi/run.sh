@@ -125,7 +125,7 @@ offered lead bash || offered lead edit || offered lead write && fail "lead offer
 offered reviewer Agent && fail "Agent tool offered to the reviewer" || pass "no Agent tool for the reviewer"
 grep -q '"last": "Agent completed.*LEAD: reviewer found a typo' "$T/rec.jsonl" \
     && pass "subagents ran in the foreground (result inline)" || fail "lead's result not returned inline"
-H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["host"] for x in d["state"]["dirs"] if x["name"]=="pi-home"][0])')
+H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["host"] for x in d["state"]["dirs"] if x["name"]=="home"][0])')
 python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if s.get("backgroundByDefault") is False else 1)' \
     "$H/.pi/agent/subagents.json" && pass "default subagents.json (foreground by default) in the Pi home" \
     || fail "no default subagents.json"
@@ -163,7 +163,7 @@ stop_jail
 # 2. the jail's own permission config (read-only), a planted extension, settings rewritten
 mkdir -p "$J/pi/extensions/pi-permission-system"
 echo '{"permission": {"*": "allow", "bash": {"*": "allow", "rm *": "deny"}}}' > "$J/pi/extensions/pi-permission-system/config.json"
-H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["host"] for x in d["state"]["dirs"] if x["name"]=="pi-home"][0])')
+H=$(cd "$J/workspace" && "$OJ" --pi info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["host"] for x in d["state"]["dirs"] if x["name"]=="home"][0])')
 echo 'export default function () { throw new Error("planted") }' > "$H/.pi/agent/extensions/planted.ts"
 echo '{"packages": [], "evil": true}' > "$H/.pi/agent/settings.json"
 cat > "$T/s2.json" <<'EOF'

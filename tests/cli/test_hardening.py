@@ -24,6 +24,8 @@ CREDS = [f"{H}/.claude/.credentials.json", f"{H}/.claude.json", f"{H}/.claude/ba
 PKG = "@gotgenes/pi-permission-system"
 PI_CFG = ".pi/agent/extensions/pi-permission-system/config.json"
 CLAUDE_DST = "/etc/claude-code/managed-settings.json"
+IMAGE_MANAGED = {"disableRemoteControl": True,
+                 "env": {"DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}}
 OPENCODE_DST = "/etc/opencode/opencode.json"
 DEFAULT = {"permission": {"*": "allow", "bash": {"*": "allow"}}}
 
@@ -78,8 +80,20 @@ class TestDefaults(HardCase):
         src = self.base() / "hardening" / "claude-managed-settings.json"
         self.assertIn(f"{src}:{CLAUDE_DST}:ro", self.mounts_of(argv))
         self.assertEqual(self.generated("claude-managed-settings.json"),
-                         {"permissions": {"deny": claude_denies(CREDS)}})
+                         {**IMAGE_MANAGED, "permissions": {"deny": claude_denies(CREDS)}})
         self.assertIn("Read(//home/openjail/.claude.json)", self.generated("claude-managed-settings.json")["permissions"]["deny"])
+
+    def test_the_generated_file_keeps_what_the_image_bakes_into_managed_settings(self):
+        """It is mounted over the image's own file (no remote control, no self-update, no non-essential traffic)."""
+        import re
+        from test_fake_smoke import REPO
+        m = re.search(r"printf '(\{.*?\})\\n' \\\n\s*> /etc/claude-code/managed-settings.json", (REPO / "Dockerfile").read_text(), re.S)
+        self.assertIsNotNone(m, "the Dockerfile no longer writes managed-settings.json the way this test reads it")
+        baked = json.loads(m.group(1).replace("\\n", "\n"))
+        self.assertEqual(baked, IMAGE_MANAGED)
+        self.start()
+        got = self.generated("claude-managed-settings.json")
+        self.assertEqual({k: got[k] for k in baked}, baked)
 
     def test_opencode_policies_are_exact_and_mounted_read_only(self):
         argv = self.start()

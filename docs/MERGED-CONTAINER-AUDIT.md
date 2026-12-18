@@ -1,5 +1,11 @@
 # One container per project: audit and plan
 
+**Status (2026-12-18): implemented on the branch `merge-harness-containers`**, sections 1 to 11, against the fake engine
+only (nothing has run on a real Docker or Podman yet). Where the implementation differs from this plan: opencode's
+deny rules use its `policies` in a system config (`/etc/opencode/opencode.json`), not per-path `permission` rules;
+the generated Claude Code managed settings carry the image's own keys; `chamber stop` has no `--all`. The "Not
+verified" list below still stands, to check on a real host.
+
 Branch `merge-harness-containers`. Written against main `21392e6` (2026-12-10), refreshed against main `e79bbbe`
 (2026-12-17): function names are those of the `openjail` script at that commit, and the four decisions that were
 open are settled (section "Decisions").
