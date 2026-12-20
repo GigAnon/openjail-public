@@ -37,7 +37,13 @@ openjail passes no network option: a jail is on the engine's default network, wi
    today's open network and openjail prints a warning; a later release makes deny the default for every jail.
 2. **The LLM server** is reached as a container, by name. Its ports stay published on the host as today.
 3. **Rules by domain name** come in a later batch. This one is addresses, ranges, ports and container names.
-4. **Logs** of refused (and optionally allowed) connections are part of it.
+4. **Logs** are part of it: every new connection, refused or allowed, with a size cap.
+5. **Containers openjail does not run** are never modified. Their address is looked up by name when the jail
+   starts and the rule names that address (section "What each target means" for what happens when it changes).
+6. **Command-line rules** can add to the table's rules or replace them: whoever starts the jail on the host is
+   trusted.
+7. **Openings while the jail runs** (`net allow`): later, not in the first version.
+8. **A separate small image** for the companion (`openjail/net`), not the base image.
 
 ## Mechanism
 
@@ -70,8 +76,8 @@ internet   = false        # true: every address that is not private, link-local,
 lan        = false        # true (all private ranges), or a list: "192.168.1.0/24", "10.0.0.5:443", "10.0.0.0/8:22,443"
 host       = false        # true, or a list of ports of services on this host: [11435, "8000-8100"]
 containers = false        # true, or a list: "openjail-llm", "openjail-llm:11435", "some-db:5432"
-log        = "refused"    # "refused" (default), "all" (also every new allowed connection), "off"
-log_max_mib = 16          # the log is rotated at this size (one older file kept)
+log        = "all"        # "all" (default: every new connection, refused or allowed), "refused", "off"
+log_max_mib = 16          # size cap of the log on disk; the oldest lines go first
 ```
 
 - A value is `false`, `true` or a list: "all or part" for each target with one key each.
@@ -83,7 +89,9 @@ log_max_mib = 16          # the log is rotated at this size (one older file kept
   names; otherwise closed. Names in rules are container names only (decision 3).
 - IPv6 is closed unless `internet` is true or a rule names an IPv6 range.
 - The same on the command line, for one start: `--net internet`, `--net lan=10.0.0.5:443`, `--net containers=name`
-  (repeatable). Open question 2 says how they combine with the table.
+  (repeatable) add to the table's rules; `--net-only` with the same values replaces the table (`--net-only none`:
+  nothing leaves). The effective rules are what `info`, `net status` and the fingerprint show, so a jail started
+  with other rules than the running one says "reload".
 - No table: today's network, and a warning at start (once per container creation) that names this section.
 
 openjail derives nothing from the agents' provider configuration. `doctor` says which rule a configured provider
@@ -97,9 +105,16 @@ needs ("the provider at http://openjail-llm:11435 is not reachable: add \"openja
   - for containers openjail runs itself (the LLM server, later others): a small dedicated network joined by that
     container and by the jail's companion (a "link"), and a rule for that network. It survives a restart of either
     side and gives name resolution.
-  - for any other container: its address is looked up when the jail starts (and at `reload`), and the rule names
-    that address. If that container restarts with another address the rule is stale until `openjail reload`;
-    `doctor` and `net status` say so.
+  - for any other container: its address is looked up when the jail starts, and the rule names that address.
+    openjail does not attach or change that container. The engines give addresses in start order from the
+    network's range and do not keep them across a restart, so after that container restarts the rule can point at
+    nothing, or at another container that took the address. openjail looks the name up again each time a command
+    touches the jail (attach, `net status`, `doctor`) and rewrites the rule in the companion, without a restart;
+    between two commands the rule can be stale. A container started with a fixed address (`--ip` on a network of
+    its own) does not have the problem, and `net status` says which rules rest on a looked-up address.
+  - names are resolved by the engine only on networks created by the user (Docker's embedded resolver; Podman's
+    per-network resolver). On Docker's default bridge there is no resolution by name at all: the lookup above is an
+    `inspect`, and the jail must be given the address (an entry in the companion's `/etc/hosts`).
   - `containers = true`: every container on the jail's networks.
 - **Under rootless Podman** containers do not see each other today. Links make them reachable for the first time,
   which also gives Podman-only hosts a way to the LLM server (a known gap).
@@ -111,19 +126,20 @@ needs ("the provider at http://openjail-llm:11435 is not reachable: add \"openja
   `<data>/<hash>/net/connections.log` on the host: time, refused or allowed, protocol, destination address and port,
   the rule that matched. No payload.
 - The file is mounted into the companion only: the jail can neither read nor alter it.
-- `log = "refused"` records attempts that were dropped; `"all"` adds every new allowed connection (one line per
-  connection, not per packet).
+- `log = "all"` (the default) records every new connection, refused or allowed: one line per connection, not per
+  packet. `"refused"` keeps only the attempts that were dropped.
+- Size cap (`log_max_mib`): at half the cap the file is renamed to `connections.log.1` (replacing the previous one)
+  and a new one started, so the two together stay under the cap.
 - Not in the log: which agent of the jail made the connection (same namespace, same uid), and the domain name (the
   firewall sees addresses; a DNS forwarder in the companion could add names later, and is the natural base for
   rules by domain).
-- Rotation by size; `gc --days` leaves these files alone; `uninstall` removes them with the rest.
+- `gc --days` leaves these files alone; `uninstall` removes them with the rest.
 
 ## Commands and reporting
 
 - `openjail net status`: the effective rules with their packet counters, the refused-packet count, the links and
   whether each named container was found.
 - `openjail net log [-f] [-n N]`: the connection log.
-- Possibly `openjail net allow RULE [--for 10m]`: an opening while the jail runs, without a reload (open question 3).
 - `info` (text and `--json`): the `[network]` table as understood, or "open (no [network] table)".
 - `audit`: R3 passes with a per-jail namespace and names the openings; a new INFO line for the log (on, where); the
   `+host` line lists only the host ports the rules open.
@@ -142,14 +158,16 @@ Function names are those of `openjail` at main `6a6fe5d`.
   rules stops the start: a jail is never started open by accident.
 - `cmd_stop`, `cmd_reload`, `stop_legacy`, `project_containers`, `labelled`, `cmd_list`, `gc_all`, `cmd_uninstall`:
   know the companion (label `openjail.role=net`).
-- `fingerprint`: covers `[network]`, so a change says "reload" (rules could also be reloaded in place: open
-  question 3).
+- `fingerprint`: covers the effective rules (table and command line), so a change says "reload".
 - `openjail web` (the opencode service on the container's bridge address): the address is the companion's.
 - `gateway_ip`, `doctor_in`, the provider checks: ask the companion's namespace.
 - The LLM server (`openjail llm up`): creates and joins the link network; `bind` and published ports unchanged.
 - `check_toml_keys`/`check_toml_types`: the `[network]` table.
-- Image: `nftables` and the listener. In the base image (one image, already on every host and in every bundle) or
-  in a separate small one (open question 4).
+- Image: a new `openjail/net` (`net/Dockerfile`: the base image's Debian, `nftables`, the listener). `build` builds
+  it with the others, `export`/`import` carry it, `gc --all`, `uninstall` and `--version`/`doctor` know it. Built
+  from the same Debian base as the jail image, it shares that layer: on disk and in a bundle it costs its own
+  layer only (estimated at a few MiB for nftables and a small listener, more if the listener needs Python; to be
+  measured). The jail image gets nothing new, and the companion holds no agent, no credentials and no workspace.
 - `other_engine_guard`, the trust check, credential deny rules, OpenChamber instances: unaffected.
 
 ## Not possible with this mechanism
@@ -193,25 +211,22 @@ PASS/FAIL line per check (items 1 to 6 above). It needs a small image with `nft`
 it as the user who runs openjail, on each kind of host (rootless Podman, Docker, Docker 20.10), and keep the whole
 output: the FAIL lines carry the engine's or the kernel's error. The script has not been run anywhere yet.
 
-## Open questions (operator)
+## Still open
 
-1. **Links for containers openjail does not run**: look the address up at start (stale after that container
-   restarts), or attach that container to a link network too (survives restarts, but changes a container that is
-   not openjail's)?
-2. **Command-line rules** (`--net`): only add to the table's rules, or may they replace them (a tool that starts
-   jails on other machines and passes each one its configuration would want the second)?
-3. **Openings while the jail runs** (`net allow ... --for 10m`): in the first version, or "edit the table, reload"?
-4. **Where nftables lives**: in the base image (the companion is then the same image as the jail, nothing new to
-   export or import), or in a separate small image?
-5. **Log scope by default**: refused only, or everything?
+- **Resolver on user networks.** Under Docker, a container on a user-created network reaches the engine's resolver
+  on a loopback address (127.0.0.11), and that resolver forwards other names to the host's DNS from outside the
+  namespace. With loopback accepted, a jail with nothing open could still resolve outside names, which is a small
+  channel out. Expected fix: a rule that closes that address unless DNS is opened; the probe reports what it sees.
+- **The listener**: `tcpdump` on the nflog group is what the probe uses; the real one must write the line format
+  above and rotate, in the smallest thing that does it.
 
 ## Order of work (after the probe)
 
-1. Companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
+1. The `openjail/net` image; companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
 2. `internet`, `lan`, `host` rules; DNS; `net status`; `info`, `doctor`, `audit`.
 3. `containers`: lookup by name, then links, the LLM server first.
 4. Logs: listener, file, `net log`, rotation.
-5. Command-line rules, openings at run time (if wanted).
-6. Later batch: rules by domain; deny as the default without a table.
+5. Command-line rules (`--net`, `--net-only`).
+6. Later batch: openings at run time (`net allow`); rules by domain; deny as the default without a table.
 
 Each step with tests against the fake engine, and one real-host check from the probe's list.

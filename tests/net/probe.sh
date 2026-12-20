@@ -113,6 +113,13 @@ RULES
     if opens "$P-jail" "$T" 8000; then fail "deny all: the jail no longer reaches the target" "it still does"
     else pass "deny all: the jail no longer reaches the target ($(last "$(connect "$P-jail" "$T" 8000)"))"; fi
 
+    # the engine's own resolver sits on loopback on user networks: can the jail still resolve with everything closed?
+    res=$("$E" exec "$P-jail" sh -c 'cat /etc/resolv.conf | grep -v "^#" | tr "\n" " "' 2>&1)
+    info "resolver seen by the jail: $(last "$res")"
+    if "$E" exec "$P-jail" timeout 4 getent hosts "$P-target" >/dev/null 2>&1; then
+        warn "deny all: the jail still resolves names" "through the engine's resolver (a rule must close it when DNS is not opened)"
+    else info "deny all: the jail resolves no name"; fi
+
     # 3. the jail cannot see or change the rules
     out=$("$E" exec "$P-jail" nft list ruleset 2>&1)
     if [ $? != 0 ]; then pass "the jail cannot read the rules ($(last "$out"))"; else warn "the jail can read the rules" "it should not need to"; fi
