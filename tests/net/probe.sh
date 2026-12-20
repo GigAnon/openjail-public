@@ -56,7 +56,9 @@ cleanup() {
     "$E" network rm "$P" "$P-link" >/dev/null 2>&1
 }
 
-probe() {
+probe() { probe_checks "$1"; cleanup; trap - EXIT; }
+
+probe_checks() {
     E=$1
     echo
     echo "=== $E"
@@ -100,7 +102,7 @@ table inet openjail {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
         ct state established,related accept
-        counter comment "refused" drop
+        counter drop comment "refused"
     }
 }
 RULES
@@ -207,8 +209,6 @@ RULES
 
     info "rules at the end:"
     nft_in list ruleset | sed 's/^/      /'
-    cleanup
-    trap - EXIT
 }
 
 echo "openjail network probe: $(date -u +%Y-%m-%dT%H:%MZ), kernel $(uname -r), $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown OS}")"
