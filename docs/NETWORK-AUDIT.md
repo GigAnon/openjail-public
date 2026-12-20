@@ -202,7 +202,7 @@ Function names are those of `openjail` at main `6a6fe5d`.
 PASS/FAIL line per check (items 1 to 6 above). It needs a small image with `nft`, `tcpdump` and `python3`
 (`tests/net/Dockerfile`).
 
-    tests/net/probe.sh build                # on a host with network access
+    tests/net/probe.sh build                # on a host with network access (builds in every engine found)
     tests/net/probe.sh                      # every engine found; or: probe.sh run podman
     tests/net/probe.sh export probe.tar     # for a host without network access ...
     tests/net/probe.sh import probe.tar     # ... then there, and run

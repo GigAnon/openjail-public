@@ -6,7 +6,7 @@
 #   jail       joins the companion's namespace with openjail's flags (no capability, read-only, your uid)
 #   target     a listener on two ports, on the same engine network
 #
-# usage: tests/net/probe.sh build            build the probe image (needs network access)
+# usage: tests/net/probe.sh build [ENGINE]   build the probe image in every engine found, or in one (needs network access)
 #        tests/net/probe.sh export FILE      save it for a host without network access
 #        tests/net/probe.sh import FILE      load it there
 #        tests/net/probe.sh [run] [docker|podman ...]   run the checks (default: every engine found)
@@ -30,9 +30,10 @@ engines() { for e in docker podman; do command -v "$e" >/dev/null 2>&1 && echo "
 
 case "${1:-run}" in
 build)
-    e=${2:-$(engines | head -1)}
-    [ -n "$e" ] || { echo "no docker or podman found" >&2; exit 1; }
-    exec "$e" build -t "$IMAGE" "$here" ;;
+    list=${2:-$(engines)}
+    [ -n "$list" ] || { echo "no docker or podman found" >&2; exit 1; }
+    for e in $list; do echo "=== $e: building $IMAGE" >&2; "$e" build -t "$IMAGE" "$here" || exit 1; done
+    exit 0 ;;
 export)
     [ -n "${2:-}" ] || { echo "usage: probe.sh export FILE" >&2; exit 1; }
     e=$(engines | head -1); exec "$e" save -o "$2" "$IMAGE" ;;
