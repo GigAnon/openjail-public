@@ -295,7 +295,11 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   behave as configured. Two fixes came out of it: a companion without an engine network is not an inspect failure,
   and IPv6 neighbour discovery (ICMPv6 on the link) is accepted, since without it no IPv6 packet leaves at all.
   Also seen there: an empty table closes everything, DNS included; a published port answers from the host while
-  outbound is closed; `stop` leaves no companion. Not yet run on Docker.
+  outbound is closed; `stop` leaves no companion.
+- Rootless Podman on a host that also has Docker: `host = [PORT]` reaches a service bound to the Docker bridge
+  address, and nothing else. The jail has no engine network there, yet reaches Docker's containers by routing
+  through the host: the subnets of the host's container bridges (docker0, br-*, read from the routing table) are
+  closed with the engine's networks, ahead of `lan` and `internet`. Not yet run with Docker as the jail's engine.
 - A jail started without the table prints one warning line (decision 1), after the container started: a start
   that fails prints only its error.
 - Checked against the fake engine (`tests/cli/test_network*.py`): the order of the calls, the parser, the rules as

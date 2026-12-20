@@ -2152,6 +2152,7 @@ def net_facts(net):
         for ip, plen in (("IPAddress", "IPPrefixLen"), ("GlobalIPv6Address", "GlobalIPv6PrefixLen")):
             if n.get(ip) and n.get(plen):
                 subnets.add(ipaddress.ip_interface(f"{n[ip]}/{n[plen]}").network)
+    subnets.update(bridge_subnets())
     r = subprocess.run([engine(), "exec", net, "getent", "hosts", "host.docker.internal", "host.containers.internal"],
                        capture_output=True, text=True)
     # getent exits 2 when one of the names is unknown (each engine has only its own alias) and still prints the other
@@ -3402,6 +3403,25 @@ def gateway_ip(name=None):
     r = subprocess.run([engine(), "network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"],
                        capture_output=True, text=True)
     return r.stdout.strip() or iface_ipv4("docker0") or "172.17.0.1"
+
+
+BRIDGE_IFACE = re.compile(r"docker\d+|br-[0-9a-f]+|podman\d+|cni-.+|virbr\d+")
+
+
+def bridge_subnets():
+    """The IPv4 subnets of this host's container bridges (Docker's docker0 and br-*, a rootful Podman's, libvirt's),
+    from /proc/net/route. A jail that goes out through the host (rootless Podman) reaches the containers on them by
+    routing, so they are closed with the engine's own networks."""
+    nets = set()
+    try:
+        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+            f = line.split()
+            if len(f) >= 8 and BRIDGE_IFACE.fullmatch(f[0]) and f[1] != "00000000":
+                dest, mask = (ipaddress.ip_address(bytes.fromhex(x)[::-1]) for x in (f[1], f[7]))
+                nets.add(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
+    except (OSError, ValueError):
+        pass
+    return nets
 
 
 def local_ips6():

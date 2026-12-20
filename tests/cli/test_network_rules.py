@@ -277,7 +277,7 @@ class Facts(Base):
                 return subprocess.CompletedProcess(cmd, inspect_rc, json.dumps(inspect or self.INSPECT), "")
             out = getent if "getent" in cmd else resolv
             return subprocess.CompletedProcess(cmd, 0 if out else 2, out, "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set(local)):
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "bridge_subnets", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set(local)):
             self.mod.DRY = False
             return self.mod.net_facts("jail-net"), calls
 
@@ -307,7 +307,7 @@ class Facts(Base):
             if "getent" in cmd:
                 return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set()):
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "bridge_subnets", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set()):
             self.mod.DRY = False
             facts = self.mod.net_facts("jail-net")
         self.assertEqual(facts["host4"], ["169.254.1.2"])
@@ -321,7 +321,7 @@ class Facts(Base):
             if "getent" in cmd:
                 return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
             return subprocess.CompletedProcess(cmd, 0, "nameserver 169.254.1.1\n", "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), \
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "bridge_subnets", lambda: set()), \
                 mock.patch.object(self.mod, "local_ips", lambda: {"127.0.0.1", "192.168.1.20"}):
             self.mod.DRY = False
             facts = self.mod.net_facts("jail-net")
@@ -347,6 +347,28 @@ class Facts(Base):
                  "fe80000000000000021122fffe334455 02 40 20 80     eth0\n")
         with mock.patch.object(self.mod.Path, "read_text", lambda self, *a, **k: table):
             self.assertEqual(self.mod.local_ips6(), {"fd00::ab", "fe80::211:22ff:fe33:4455"})
+
+    def test_the_hosts_container_bridges_are_closed_with_the_engine_networks(self):
+        """A rootless Podman jail has no engine network, but reaches Docker's containers through the host's routes."""
+        route = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+                 "eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+                 "eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+                 "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                 "br-0123abcd4567\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
+        with mock.patch.object(self.mod.Path, "read_text", lambda self, *a, **k: route):
+            got = self.mod.bridge_subnets()
+        self.assertEqual({str(n) for n in got}, {"172.17.0.0/16", "172.18.0.0/16"})  # not the LAN, not the default route
+
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, "null\n" if cmd[1] == "inspect" else "", "")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set()), \
+                mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "bridge_subnets", lambda: got):
+            self.mod.DRY = False
+            facts = self.mod.net_facts("jail-net")
+        self.assertEqual(facts["subnets4"], ["172.17.0.0/16", "172.18.0.0/16"])
+        body = [l.strip() for l in self.mod.net_rules({"internet": False, "lan": True, "host": False}, facts).splitlines()]
+        closed = body.index('ip daddr { 172.17.0.0/16, 172.18.0.0/16 } counter drop comment "containers"')
+        self.assertLess(closed, next(i for i, l in enumerate(body) if 'comment "lan"' in l))
 
     def test_loopback_is_not_the_host(self):
         facts, _ = self.run_with(local=("127.0.0.1", "127.0.1.1"), inspect={"b": {}})

@@ -638,7 +638,7 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
 - An empty list means `false`. **`containers`** (other containers, by name) is not there yet: any value but `false`
   is refused, and other containers are always closed.
 - **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS (only with `internet = true`); `host`
-  ports; then this host's addresses and the engine's networks are **closed**; then `lan`; then `internet`; the rest
+  ports; then this host's addresses, the engine's networks and the host's container bridges are **closed**; then `lan`; then `internet`; the rest
   is refused and counted. So `lan` and `internet` never open this host or another container, whatever their ranges
   say: a `lan` entry that names this host or a container's address is closed, only `host` opens the host.
 - **`openjail net status`** prints what the table opens and, while the jail runs, the companion's rules with their
