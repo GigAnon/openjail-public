@@ -99,6 +99,14 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - **OpenChamber, one instance per agent** in the one container: opencode's on `openchamber_port`, Pi's on
   `openchamber_pi_port`, side by side; `openchamber_autostart` starts the one of the agent the command runs.
 
+### Network
+- **`[network]` table: outbound traffic closed.** With the table in `openjail.toml`, nothing leaves the jail
+  (internet, local network, host services, other containers, DNS); published ports still answer. A second container
+  per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the agents'
+  reach. This version opens nothing: `internet`, `lan`, `host` and `containers` are refused with any value but
+  `false`. Without the table nothing changes. README, "Network: closing outbound traffic".
+- `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
+
 ### Image
 - C/C++ toolchain: see Breaking changes.
 

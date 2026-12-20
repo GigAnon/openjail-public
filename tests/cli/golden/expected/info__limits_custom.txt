@@ -75,6 +75,10 @@ rc=0
     "pids-limit": "512",
     "shm-size": "256m"
   },
+  "network": {
+    "filtered": false,
+    "outbound": "open"
+  },
   "security": [
     "--read-only",
     "--cap-drop ALL",

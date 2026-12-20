@@ -1,8 +1,8 @@
 # Outbound network filtering per jail: audit and plan (no code yet)
 
-Branch `network-filter`, written against main `6a6fe5d` (2026-12-20). Nothing here is implemented. The mechanism rests
-on kernel features that have not been checked on the hosts openjail runs on: `tests/net/probe.sh` checks them and is
-the first step (section "Probe").
+Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: step 1 of "Order of work" is implemented
+(the `openjail/net` image, the companion, an empty `[network]` table that closes everything); the rest of this
+document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host (section "Probe").
 
 ## Goal
 
@@ -145,7 +145,8 @@ needs ("the provider at http://openjail-llm:11435 is not reachable: add \"openja
   `+host` line lists only the host ports the rules open.
 - `doctor`: a provider that the rules do not let through is reported as such, with the rule to add; a named
   container that does not exist; nftables missing from the image.
-- `list`: the companion is not listed as a jail (a role label, like `audit` and `doctor` containers).
+- `list`: the companion is listed with role `net` and no agent; the commands that pick "the project's container"
+  never pick it.
 
 ## What changes in the existing code
 
@@ -242,6 +243,29 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   channel out. Expected fix: a rule that closes that address unless DNS is opened; the probe reports what it sees.
 - **The listener**: `tcpdump` on the nflog group is what the probe uses; the real one must write the line format
   above and rotate, in the smallest thing that does it.
+
+## Implemented so far (step 1)
+
+- `net/Dockerfile` and `openjail build` (image `openjail/net:latest`, label `openjail.net=1`); `export` carries it
+  when it exists; `uninstall` removes it.
+- `[network]` in `openjail.toml`: the table closes all outbound traffic. The four target keys accept `false` only
+  and the log keys are refused: a key that asks for more than this version does is an error, never ignored.
+- `net_up`: the companion (`<jail>-net`, labels `openjail.role=net` and `openjail.jail`) starts with the host alias
+  and the published ports, the rules are loaded with `nft -f -`, then the jail starts with
+  `--network container:<companion>`. Rules that do not load: the companion is removed and the jail not started.
+- The rules: output chain, policy drop; the engine's resolver address closed first; loopback and replies accepted;
+  a counter on what is refused.
+- `stop`, `reload`, a failed start and the throwaway containers of `doctor` and `audit` remove the companion; one
+  left behind by a jail that ended on its own is removed at the next start.
+- `list` (role `net`), `info` (text and `--json`: `network`), shell completion, `web` (the companion's address),
+  `audit` R3.
+- Not done in this step: the warning when there is no table (it waits for the openings: until then the table cuts
+  the jail off from every model server, and a warning would push users towards it); `doctor` has no line for the
+  network; no resource limits on the companion. `audit`: R3 reads the companion's rules (PASS when the chain is
+  there with policy drop), but the checks that read the jail's own published ports and host alias see none, since
+  both are the companion's.
+- Checked against the fake engine only (`tests/cli/test_network.py`): the order and the content of what openjail
+  asks of the engine. On a real engine: the probe's rules, not yet this code.
 
 ## Order of work (after the probe)
 

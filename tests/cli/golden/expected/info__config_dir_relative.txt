@@ -12,6 +12,7 @@ config     <WORK>/jail/config/opencode-cfg (config_dir in openjail.toml), read-o
 identity   <HOME>/.cache/openjail/passwd-<uid>-<gid>, group-<uid>-<gid> (ro)
 env        none (names only)
 limits     memory 8g (no swap), cpus 2, pids 4096, /dev/shm 1g
+network    the engine's network, outbound open (no [network] table)
 security   --read-only, --cap-drop ALL, no-new-privileges, --pull never
 
 image      unknown: the engine is not usable

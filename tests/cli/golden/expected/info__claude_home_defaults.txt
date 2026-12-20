@@ -120,6 +120,10 @@ rc=0
     "pids-limit": "4096",
     "shm-size": "1g"
   },
+  "network": {
+    "filtered": false,
+    "outbound": "open"
+  },
   "security": [
     "--read-only",
     "--cap-drop ALL",

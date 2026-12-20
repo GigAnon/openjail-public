@@ -540,7 +540,16 @@ def cmd_build(a):
             if cv:
                 build(f"openjail.claude.version={cv}")
             print(f"Claude Code {cv or 'version unknown'}")
+    build_net()
     docker("run", "--rm", "--pull", "never", tags[0], *(["opencode", "--version"] if with_opencode else ["pi", "--version"]))
+
+
+def build_net():
+    """openjail/net, next to the agents' image: what a jail with a [network] table needs (see net_up). Small, and
+    built from the same Debian base, so it adds one layer to the store and to a bundle."""
+    if not (HERE / "net" / "Dockerfile").is_file():
+        return print(f"note: no net/Dockerfile next to this script: {NET_IMAGE} not built (a bundle carries the image)")
+    docker("build", "-t", f"{NET_IMAGE}:latest", str(HERE / "net"), check=True)
 
 
 def slug(p):
@@ -612,7 +621,7 @@ def template():
 # limit_args (an unknown key there is an error), [env] takes any variable name.
 TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_config_dir", "pi_tmux_prefix",
              "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_pi_port",
-             "openchamber_autostart", "ports", "env", "limits", "mounts", "hardening"}
+             "openchamber_autostart", "ports", "env", "limits", "mounts", "hardening", "network"}
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
@@ -677,6 +686,10 @@ def check_toml_keys(cfg, where):
     for k in hard if isinstance(hard, dict) else []:
         if k not in HARDENING_KEYS:
             print(f"warning: unknown key 'hardening.{k}' in {where}", file=sys.stderr)
+    net = cfg.get("network")
+    for k in net if isinstance(net, dict) else []:
+        if k not in NET_KEYS:
+            print(f"warning: unknown key 'network.{k}' in {where}", file=sys.stderr)
     check_toml_types(cfg)
 
 
@@ -1297,18 +1310,26 @@ def labelled(label, all_=False, eng=None):
 def is_legacy(name, lab):
     """A container made by an older openjail, when each agent had its own: it carries `openjail.tool` (now
     `openjail.tools`), or is a throwaway TUI (role=tui), or has an agent's name prefix and no `openjail.tools`."""
+    if is_net(lab):
+        return False
     return ("openjail.tool" in lab or lab.get("openjail.role") == "tui"
             or (name.startswith(("openjail-claude-", "openjail-pi-")) and "openjail.tools" not in lab))
 
 
-def project_split():
-    """This project's containers: (current, legacy) as [(name, labels)] (legacy: see is_legacy)."""
+def project_all():
+    """This project's containers: (current, legacy, companions) as [(name, labels)] (legacy: see is_legacy;
+    companions: the containers that hold a jail's outbound rules, see net_up)."""
     if DRY:
-        return [], []
-    cur, old = [], []
+        return [], [], []
+    cur, old, nets = [], [], []
     for n, lab, _ in labelled(f"openjail.project={PRJ.hash}"):
-        (old if is_legacy(n, lab) else cur).append((n, lab))
-    return cur, old
+        (nets if is_net(lab) else old if is_legacy(n, lab) else cur).append((n, lab))
+    return cur, old, nets
+
+
+def project_split():
+    """This project's containers: (current, legacy) as [(name, labels)]."""
+    return project_all()[:2]
 
 
 def project_containers(a):
@@ -1894,6 +1915,111 @@ def check_harness(a, tools):
                               "for Pi, or `openjail build` (opencode; add --pi for both)"}[a.tool])
 
 
+# ------------------------------------------------------------------------------------------------------ network
+# A [network] table in openjail.toml closes the jail's outbound traffic. The rules are not in the jail: a second
+# container, the companion (image openjail/net), owns the network namespace and holds an nftables ruleset there, with
+# CAP_NET_ADMIN as its only capability; the jail joins that namespace (--network container:) with no capability, so
+# it can neither read nor change the rules. Published ports and the host alias are the companion's, since the
+# engines refuse them on a container that joins another's namespace. Without the table: the engine's network.
+NET_IMAGE = "openjail/net"
+NET_TARGETS = ("internet", "lan", "host", "containers")
+NET_KEYS = {*NET_TARGETS, "log", "log_max_mib"}
+
+
+def net_cfg():
+    """The [network] table: None when there is none (the jail is on the engine's network), else what it opens.
+    This version opens nothing: the table closes all outbound traffic, and a key that asks for more is refused
+    instead of ignored."""
+    n = PRJ.cfg.get("network")
+    if n is None:
+        return None
+    if not isinstance(n, dict):
+        sys.exit("network in openjail.toml: a table, e.g. [network] on a line of its own")
+    for k in NET_TARGETS:
+        if n.get(k, False) is not False:
+            sys.exit(f"[network] {k} in openjail.toml: only `false` in this version; a [network] table closes all "
+                     "outbound traffic for now (remove the table to keep the engine's network)")
+    for k in ("log", "log_max_mib"):
+        if k in n:
+            sys.exit(f"[network] {k} in openjail.toml: the connection log is not in this version yet; remove the key")
+    return {}
+
+
+def net_name(jail):
+    return f"{jail}-net"
+
+
+def is_net(labels):
+    return labels.get("openjail.role") == "net"
+
+
+def net_rules(cfg):
+    """The companion's ruleset: outbound closed, loopback and the replies to connections made from outside (a
+    published port) allowed. 127.0.0.11 is where Docker puts its resolver on user-created networks; it forwards
+    names to the host's DNS from outside this namespace, so it is closed ahead of the loopback rule."""
+    return ('table inet openjail {\n'
+            '    chain out {\n'
+            '        type filter hook output priority 0; policy drop;\n'
+            '        ip daddr 127.0.0.11 counter drop comment "engine resolver"\n'
+            '        oifname "lo" accept\n'
+            '        ct state established,related accept\n'
+            '        counter drop comment "refused"\n'
+            '    }\n'
+            '}\n')
+
+
+def check_net_image():
+    if subprocess.run([engine(), "image", "inspect", f"{NET_IMAGE}:latest"], capture_output=True).returncode:
+        sys.exit(f"{NET_IMAGE}:latest not found in {engine()}: a [network] table needs it (the container that holds "
+                 "the jail's outbound rules); openjail build, or openjail import with a bundle that has it")
+
+
+def split_publish(args):
+    """(-p pairs, the rest) of a list of engine options."""
+    pub, rest, i = [], [], 0
+    while i < len(args):
+        if args[i] == "-p":
+            pub += args[i:i + 2]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    return pub, rest
+
+
+def net_up(jail, cfg, args):
+    """Start the jail's companion with `args` (the host alias, the published ports) and load the rules; the jail's
+    network option. The jail is started only after the rules loaded: it never runs with an open network by accident."""
+    net = net_name(jail)
+    r = docker("run", "-d", "--rm", "--init", "--pull", "never", "--name", net,
+               "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}", "--label", "openjail.role=net",
+               "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.jail={jail}",
+               "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges:true",
+               *args, f"{NET_IMAGE}:latest", "sleep", "infinity", capture_output=not DRY, text=True)
+    if r.returncode:
+        sys.exit(f"{engine()} could not start {net}, the container that holds the jail's outbound rules: "
+                 + ((r.stderr or "").strip().splitlines() or ["no output"])[-1])
+    rules = net_rules(cfg)
+    r = docker("exec", "-i", net, "nft", "-f", "-", input=rules, capture_output=not DRY, text=True)
+    if DRY:
+        print("".join(f"#   {l}\n" for l in rules.splitlines()), end="")
+    if r.returncode:
+        err = " ".join((r.stderr or "").split())[:300] or "no output"
+        net_down(jail)
+        sys.exit(f"the outbound rules did not load in {net} ({err}); the jail was not started. "
+                 "tests/net/probe.sh in the openjail repository checks what this host supports")
+    return ["--network", f"container:{net}"]
+
+
+def net_down(jail):
+    """Remove a jail's companion, if it has one (the config may have changed since it started: always tried)."""
+    if DRY:
+        if isinstance(PRJ.cfg.get("network"), dict):
+            print(engine(), "rm", "-f", net_name(jail))
+        return
+    subprocess.run([engine(), "rm", "-f", net_name(jail)], capture_output=True)
+
+
 def run_args(a, role, detach=False):
     # One container per project for every agent the image holds, and one home: a tool installed from one agent is
     # there for the others. /tmp is shared.
@@ -1905,30 +2031,41 @@ def run_args(a, role, detach=False):
     mounts += hardening_mounts(a)
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     mounts += chamber_run_args(a) + port_args()
+    net = net_cfg()
+    publish = []
+    if net is not None:
+        publish, mounts = split_publish(mounts)
     limits = limit_args()
     security = userns_args() + seccomp_args()
     if not DRY:
         other_engine_guard(a)
         check_image(a.image)
+        if net is not None:
+            check_net_image()
     a.image = image_for(a)
     tools = image_tools(a)  # the image the container starts from (the project's own, when it has a Dockerfile)
     if not DRY:
         check_harness(a, tools)
     home, tmp = state_dirs(a)
     prepare_home(a, home)  # only safe while no container of this project runs (callers check)
+    env = [*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env]
+    env_flags = path_env(a.image, env) + env_args(env)
+    fp = fingerprint(a)
+    # last, once nothing above can refuse: with a [network] table this starts the companion (callers remove it with
+    # net_down when the jail does not start, and when it stops)
+    network = host_alias_args() if net is None else net_up(name, net, host_alias_args() + publish)
     # --pull never: a missing image is an error, never a download of whatever a registry has under that name
     r = ["run", "--rm", "--init", "--pull", "never", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tools={','.join(tools)}",
-         "--label", f"openjail.fp={fingerprint(a)}",
+         "--label", f"openjail.fp={fp}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true", *security, *limits,
-         *host_alias_args(),
+         *network,
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home}:{HOME}", "-v", f"{tmp}:/tmp"]
     r += mounts
-    env = [*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env]
-    r += path_env(a.image, env) + env_args(env)
+    r += env_flags
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
@@ -2003,7 +2140,8 @@ def start_server(a, autostart=True):
     here, the command starts it itself)."""
     stop_legacy()
     migrate_homes(data_dir() / PRJ.hash)  # once per project: the per-agent homes of an older openjail become one
-    running = project_containers(a)
+    cur, _, nets = project_all()
+    running = [n for n, _ in cur]
     if running:
         print(f"already running: {running[0]}")
         check_fingerprint(a, running[0])
@@ -2011,11 +2149,14 @@ def start_server(a, autostart=True):
         if autostart:
             chamber_autostart(a, running[0], created=False)
         return running[0]
+    for n, _ in nets:  # left by a jail that ended without `openjail stop`
+        subprocess.run([engine(), "rm", "-f", n], capture_output=True)
     for msg in git_identity_problems(PRJ.cfg.get("env", {})):
         print(f"warning: openjail.toml [env]: {msg}", file=sys.stderr)
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
     if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
+        net_down(name)
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
     if "opencode" in image_tools(a):
@@ -2143,20 +2284,26 @@ def cmd_stop(a):
     if a.name:
         name = pick(a, a.name)
         warn_pi_windows(name)
-        return docker("stop", name, check=True)
-    names = [n for n, _, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else ["<container>"]
-    if not names:
+        docker("stop", name, check=True)
+        return net_down(name)
+    found = [(n, lab) for n, lab, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else [("<container>", {})]
+    if not found:
         sys.exit("nothing running for this project")
-    for n in names:
+    for n in [n for n, lab in found if not is_net(lab)]:
         warn_pi_windows(n)
         docker("stop", n, check=True)
+    for n in [n for n, lab in found if is_net(lab)]:  # after their jails
+        docker("rm", "-f", n, capture_output=not DRY)
+    if DRY:
+        net_down("<container>")
 
 
 def cmd_reload(a):
     """Restart the project's container with the current config: Pi windows, Claude Code sessions and the opencode
     service end with the old one (said before). Not running: start it."""
     note_agent_flag(a)
-    for name in project_containers(a):
+    cur, _, nets = project_all()
+    for name, _ in cur:
         tools = [t for t in container_labels(name).get("openjail.tools", "").split(",") if t in TOOL_NAMES]
         if tools and not a.tool_flag and a.tool not in tools:  # a Pi-only image: `reload` restarts what is there
             a.tool = tools[0]
@@ -2165,6 +2312,8 @@ def cmd_reload(a):
         warn_container_ends(name, "opencode" in tools)
         if docker("stop", name).returncode:
             sys.exit(f"{engine()} stop {name} failed (error above)")
+    for n, _ in nets:
+        subprocess.run([engine(), "rm", "-f", n], capture_output=True)
     start_server(a)
 
 
@@ -2241,6 +2390,8 @@ def cmd_web(a):
         return r.stdout + r.stderr
     status = oc("service", "status")
     ip = docker("inspect", "-f", IPFMT, name, capture_output=True, text=True).stdout.strip()
+    if not ip:  # a jail with a [network] table has no address of its own: its companion's
+        ip = docker("inspect", "-f", IPFMT, net_name(name), capture_output=True, text=True).stdout.strip()
     port = (re.search(r"0\.0\.0\.0:(\d+)", status) or re.search(r":(\d{4,5})\b", status) or [None, "49374"])[1]
     todo = [("hostname", "0.0.0.0")] if "0.0.0.0" not in status else []
     if pw and (todo or not web_accepts(ip, port, pw)):
@@ -3185,6 +3336,7 @@ def probe_container(a, role):
     name = args[args.index("--name") + 1]
     r = docker(*args, a.image, "sleep", "300", capture_output=True, text=True)
     if r.returncode:
+        net_down(name)
         err = [l for l in r.stderr.strip().splitlines() if l.strip() and "docker run --help" not in l]
         raise ProbeError("cannot start one: " + (err or ["?"])[-1])
     try:
@@ -3192,6 +3344,8 @@ def probe_container(a, role):
         yield name, True
     finally:
         subprocess.run([engine(), "rm", "-f", name], capture_output=True)
+        if "--network" in args:
+            net_down(name)
 
 
 def doctor_container(d, a):
@@ -3436,9 +3590,18 @@ def audit_container(au, a, name, temp, info):
     # 2.2 namespaces and network
     if netmode == "host":
         au.say("R3", "FAIL", "host network")
+    elif netmode.startswith("container:"):  # a [network] table: the namespace is its companion's (net_up)
+        comp = net_name(name)
+        rules = subprocess.run([engine(), "exec", comp, "nft", "list", "table", "inet", "openjail"], capture_output=True, text=True)
+        if rules.returncode == 0 and "policy drop" in rules.stdout:
+            au.say("R3", "PASS", f"own network namespace, held by {comp}: outbound closed by its rules ([network] table)")
+        else:
+            au.say("R3", "FAIL", f"network namespace of {comp}, but its outbound rules could not be read",
+                   " ".join((rules.stderr or "").split())[:200], "openjail reload")
     elif netmode in ("default", "bridge") or "bridge" in nets:
         au.say("R3", "FAIL", "on Podman's default network (podman)" if podman() else "on Docker's default bridge (docker0)", "",
-               "openjail has no per-project network yet; the daemon-side fix (--bridge=none) needs the host's admin")
+               "a [network] table in openjail.toml gives the jail its own network namespace with outbound traffic closed "
+               "(it opens nothing yet, model servers included)")
     elif netmode == "none":
         au.say("R3", "PASS", "no network")
     else:
@@ -3699,6 +3862,8 @@ def project_running(a, eng=None):
     older openjail, one per agent, is `legacy` and has no verdict: it is stopped at the next start)."""
     out = []
     for n, lab, st in labelled(f"openjail.project={PRJ.hash}", eng=eng):
+        if is_net(lab):  # a jail's companion: not a jail
+            continue
         r = subprocess.run([eng or engine(), "inspect", "-f", "{{.State.StartedAt}}", n], capture_output=True, text=True)
         legacy = is_legacy(n, lab)
         tools = [lab.get("openjail.tool") or "opencode"] if legacy else (lab.get("openjail.tools") or "").split(",")
@@ -3770,6 +3935,10 @@ def cmd_info(a):
         info["limits"] = {k.lstrip("-"): v for k, v in zip(lim[::2], lim[1::2])}
     except SystemExit as e:
         info["limits"] = {"error": str(e)}
+    try:
+        info["network"] = {"filtered": net_cfg() is not None, "outbound": "closed" if net_cfg() is not None else "open"}
+    except SystemExit as e:
+        info["network"] = {"error": str(e)}
     sec = []
     if ei:
         sec = userns_args() + [x for x in seccomp_args() if x != "--security-opt"]
@@ -3867,6 +4036,10 @@ def info_text(i, a):
                   f"pids {lim['pids-limit']}" if "pids-limit" in lim else "pids: no limit",
                   f"/dev/shm {lim['shm-size']}" if "shm-size" in lim else "/dev/shm: engine default (64m)"]
         print("limits     " + ", ".join(parts) + ("   (defaults from this host)" if not PRJ.cfg.get("limits") else ""))
+    net = i.get("network") or {"filtered": False}
+    print("network    " + (net["error"] if "error" in net else
+                           "outbound closed ([network] table): nothing leaves the jail; published ports still answer"
+                           if net["filtered"] else "the engine's network, outbound open (no [network] table)"))
     print(f"security   {', '.join(i['security'])}")
 
     im = i["image"]
@@ -4235,6 +4408,9 @@ def image_summary(tags):
     r = subprocess.run([engine(), "image", "inspect", "-f", "{{json .Config.Labels}}", tag],
                        capture_output=True, text=True)
     labels = json.loads(r.stdout or "null") or {}
+    if labels.get("openjail.net") == "1":
+        return (f"- {', '.join(f'`{t}`' for t in tags)} (network image): holds the outbound rules of a jail whose "
+                "openjail.toml has a [network] table")
     if labels.get("openjail.llm") == "1":
         b = labels.get("openjail.llm.backend", "?")
         gpus = {"rocm": f"AMD {labels.get('openjail.llm.gpu_targets', '?')}"
@@ -4311,6 +4487,9 @@ def cmd_export(a):
         if r is not None and (r.returncode or r.stdout.strip() != "1"):
             sys.exit(f"--llm {img}: not an openjail LLM image (`openjail llm build`; `docker image ls openjail/llm`)")
         base.append(img)
+    r = engine_run("image", "inspect", "-f", "{{.Id}}", f"{NET_IMAGE}:latest")
+    if r is not None and r.returncode == 0:  # what a project with a [network] table needs on the other host
+        base.append(f"{NET_IMAGE}:latest")
     by_id = {}
     for t in base:  # tags of the same image share one line
         r = engine_run("image", "inspect", "-f", "{{.Id}}", t)
@@ -4519,7 +4698,7 @@ def cmd_uninstall(a):
         for ref, iid, size in rows(lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):
             # Podman lists local images as localhost/<name> and loaded ones as docker.io/<name>; remove by the listed ref
             short = ref.removeprefix("localhost/").removeprefix("docker.io/")
-            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
+            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|{re.escape(NET_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
                 images.setdefault(iid, [size, []])[1].append(ref)
         for ref, iid, size in rows(lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
                                          "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):  # LLM images under other names
@@ -4617,7 +4796,7 @@ def cmd_list(a):
     rows = [("NAMES", "ENGINE", "TOOLS", "ROLE", "PATH", "STATUS")]
     for e in filter(None, (engine(), other_engine())):
         # an older openjail's container has one agent (`openjail.tool`; none: opencode); the LLM server has its own label
-        rows += [(n, e, lab["openjail.tools"] if "openjail.tools" in lab else lab.get("openjail.tool") if lab.get("openjail.role") == "llm"
+        rows += [(n, e, "-" if is_net(lab) else lab["openjail.tools"] if "openjail.tools" in lab else lab.get("openjail.tool") if lab.get("openjail.role") == "llm"
                   else f"{lab.get('openjail.tool') or 'opencode'} (old)",
                   lab.get("openjail.role", ""), lab.get("openjail.path", ""), st)
                  for n, lab, st in labelled("openjail=1", a.all, eng=None if e == engine() else e)]
@@ -6267,7 +6446,7 @@ def build_parser():
 
 def complete_containers(prefix, **_):
     try:
-        return [n for n, _, _ in labelled("openjail=1") if n.startswith(prefix)]
+        return [n for n, lab, _ in labelled("openjail=1") if n.startswith(prefix) and not is_net(lab)]
     except Exception:
         return []
 

@@ -13,7 +13,8 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
   image inspect [-f T] REF...
   image ls|images [-a] [-q] [-f F]... [--format T] [REF...]
   image rm|rmi [-f] REF...
-  run [options] IMAGE [CMD...]   -d adds a running container; foreground records an exited one (removed with --rm);
+  run [options] IMAGE [CMD...]   --network container:NAME needs that container running (inspect then reports the
+                                 mode and no network of its own); -d adds a running container; foreground records an exited one (removed with --rm);
                                  the command is NOT executed. Options: see RUN_BOOL / RUN_VAL below.
   start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted
   rm [-f] NAME...
@@ -323,6 +324,10 @@ def container_ip(c):
     return f"172.17.0.{ST['containers'].index(c) + 2}"
 
 
+def joined_netns(c):
+    return str((c.get("host_config") or {}).get("NetworkMode", "")).startswith("container:")
+
+
 def container_object(c):
     ref = find_image(c["image"])
     return {
@@ -330,7 +335,8 @@ def container_object(c):
         "Image": image_id(ref, ST["images"][ref]) if ref else c["image"],
         "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"], "User": c.get("user", "")},
         "State": {"Status": container_state(c), "Running": c["running"], "ExitCode": 0, "StartedAt": c["created"]},
-        "NetworkSettings": {"Ports": c["ports"], "Networks": {"bridge": {"IPAddress": container_ip(c)}}},
+        # a container that joined another's network namespace (run --network container:NAME) has no network of its own
+        "NetworkSettings": {"Ports": c["ports"], "Networks": {} if joined_netns(c) else {"bridge": {"IPAddress": container_ip(c)}}},
         "Mounts": c["mounts"],
         "HostConfig": c.get("host_config", {}),  # state key "host_config": the parts of HostConfig openjail reads
     }
@@ -575,6 +581,12 @@ def cmd_run(args):
          "ports": ports, "env": env, "mounts": mounts, "created": now()}
     if f.get("--rm"):
         c["rm"] = True
+    net = f.get("--network") or ""
+    if net.startswith("container:"):
+        other = find_container(net.split(":", 1)[1])
+        if other is None or not other["running"]:
+            raise Rc(125, err(f"No such container: {net.split(':', 1)[1]}").msg)
+        c["host_config"] = {"NetworkMode": f"container:{other['id']}"}
     if not (f.get("--rm") and not detach):  # foreground --rm: the command is not run, so nothing is kept
         ST["containers"].append(c)
     return c["id"] + "\n" if detach else ""

@@ -597,6 +597,33 @@ deny_paths = ["/home/openjail/.ssh"]         # your own additions: absolute path
 - opencode: shell commands such as `cat` are not covered, and `deny_paths` inside `/workspace` are not matched.
 - `openjail doctor` and `info --json` say which agents got the rules, and why one did not.
 
+## Network: closing outbound traffic
+
+By default a jail is on the engine's network: its agents can reach the internet, the local network and the services
+of this host that listen beyond 127.0.0.1. A `[network]` table in `openjail.toml` closes all of it:
+
+```toml
+[network]
+```
+
+- **What it does.** Nothing leaves the jail: no internet, no local network, no host service, no other container, no
+  DNS. Connections made *to* the jail still work: `ports`, OpenChamber, `openjail web`.
+- **This version opens nothing.** The table is all or nothing for now. `internet`, `lan`, `host` and `containers`
+  are reserved for the openings that come next and are refused with any value but `false`, so a jail that needs a
+  model server (local or remote) cannot use the table yet.
+- **How.** A second container per jail, the companion (`<jail>-net`, image `openjail/net`), owns the network
+  namespace and holds an nftables ruleset there, with `CAP_NET_ADMIN` as its only capability. The jail joins that
+  namespace with no capability at all, so the agents can neither read nor change the rules. The companion holds no
+  workspace, no home and no credentials; it runs `sleep`.
+- **Order.** The companion starts, the rules load, then the jail starts. If the rules do not load, the jail is not
+  started.
+- **Image.** `openjail build` also builds `openjail/net` (a few MiB on top of the same Debian base); `export` puts it
+  in the bundle when it exists. Without it a project with the table refuses to start.
+- **Commands.** `stop` and `reload` end both containers, `list` shows the companion with role `net`, `info` says
+  whether outbound is open or closed. Adding or removing the table takes `openjail reload`.
+- **Checked on** rootful Docker 29 and rootless Podman 5.4 (Debian 13) with `tests/net/probe.sh`, which tells you
+  what a host supports. Not checked: Debian 12's Podman 4.3, Docker 20.10.
+
 ## Limits
 
 - No user-level config file for privileged per-project settings.
