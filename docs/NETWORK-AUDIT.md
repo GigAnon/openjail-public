@@ -302,6 +302,11 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   closed with the engine's networks, ahead of `lan` and `internet`.
 - Rootful Docker 29 as the jail's engine: the host is the bridge gateway, `host = [PORT]` opens that port only, the
   bridge's subnet is closed as "containers", no DNS and no internet without `internet`.
+  Also seen there: `internet` with DNS, a `lan` entry with a port, `lan = true` opening the local network while
+  this host's own LAN address and the bridge gateway stay closed, an empty table closing everything, a published
+  port answering in each case, `stop` leaving no companion.
+- Not run on any real engine: Debian 12's Podman 4.3, Docker 20.10, IPv6 traffic against the host closure, another
+  container of the same bridge as a target.
 - A jail started without the table prints one warning line (decision 1), after the container started: a start
   that fails prints only its error.
 - Checked against the fake engine (`tests/cli/test_network*.py`): the order of the calls, the parser, the rules as
