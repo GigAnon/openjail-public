@@ -8,6 +8,7 @@ docker exec -i openjail-jail-<hex>-net nft -f -
 #           ip daddr <IP> counter drop comment "engine resolver"
 #           oifname "lo" accept
 #           ct state established,related accept
+#           icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"
 #           ip daddr <IP>/8 tcp dport { 22, 443 } counter accept comment "lan"
 #           ip6 daddr fd00::1 tcp dport { 443 } counter accept comment "lan"
 #           ip daddr != { 0.0.0.0/8, <IP>/8, <IP>/10, <IP>/8, <IP>/16, <IP>/12, <IP>/16, <IP>/4, <IP>/4 } counter accept comment "internet"

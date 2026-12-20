@@ -27,12 +27,16 @@ host=$(getent hosts host.docker.internal host.containers.internal 2>/dev/null | 
 echo "this host, as seen from here: ${host:-unknown (no alias resolves)}"
 echo
 
-name=$(timeout 6 getent hosts example.com 2>/dev/null | awk '{print $1; exit}')
-if [ -n "$name" ]; then printf '%-8s %s\n' open "DNS: example.com resolves ($name)"
+v4=$(timeout 6 getent ahostsv4 example.com 2>/dev/null | awk '{print $1; exit}')
+v6=$(timeout 6 getent ahostsv6 example.com 2>/dev/null | awk '$1 !~ /^::ffff:/ {print $1; exit}')
+if [ -n "$v4$v6" ]; then printf '%-8s %s\n' open "DNS: example.com resolves (${v4:-no IPv4} ${v6:-no IPv6})"
 else printf '%-8s %s\n' closed "DNS: example.com does not resolve"; fi
 try "internet by address: 1.1.1.1:443" 1.1.1.1 443
-if [ -n "$name" ]; then try "internet by name: example.com:443" example.com 443
-else printf '%-8s %s\n' closed "internet by name: example.com:443 (no DNS)"; fi
+# by name, one line per family: a host without an IPv6 route to the internet shows "closed" for IPv6 with any rules
+if [ -n "$v4" ]; then try "internet by name, IPv4: example.com:443 ($v4)" "$v4" 443
+else printf '%-8s %s\n' closed "internet by name, IPv4: example.com:443 (no address)"; fi
+if [ -n "$v6" ]; then try "internet by name, IPv6: example.com:443 ($v6)" "$v6" 443
+else printf '%-8s %s\n' closed "internet by name, IPv6: example.com:443 (no address)"; fi
 
 for t in "$@"; do
     addr=${t%:*}; port=${t##*:}

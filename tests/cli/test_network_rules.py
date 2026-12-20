@@ -17,6 +17,9 @@ FACTS = {"host4": ["10.89.0.1", "192.168.1.20"], "host6": ["fd00::20"], "subnets
 EMPTY = {"host4": [], "host6": [], "subnets4": [], "subnets6": [], "dns": []}
 
 
+ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"'
+
+
 class Base(OpenjailUnit):
     def cfg(self, **table):
         self.mod.PRJ = types.SimpleNamespace(cfg={"network": table})
@@ -131,7 +134,7 @@ class Rules(Base):
         self.assertEqual(self.rules(), [
             'ip daddr 127.0.0.11 counter drop comment "engine resolver"',
             'oifname "lo" accept',
-            "ct state established,related accept",
+            "ct state established,related accept", ND,
             'ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"',
             'ip6 daddr { fd00::20 } counter drop comment "host"',
             'ip daddr { 10.89.0.0/24 } counter drop comment "containers"',
@@ -148,7 +151,7 @@ class Rules(Base):
         r = self.rules(facts=None)
         self.assertEqual(r[0], "# host addresses, the engine's subnets and the resolvers are read from the companion at start")
         self.assertEqual(r[1:], ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                                 "ct state established,related accept", 'counter drop comment "refused"'])
+                                 "ct state established,related accept", ND, 'counter drop comment "refused"'])
 
     def test_empty_facts_leave_no_empty_set(self):
         for table in ({}, {"internet": True, "lan": True, "host": True}, {"host": [22]}):
@@ -158,12 +161,12 @@ class Rules(Base):
                 self.assertNotIn("{  }", text)
         r = self.rules(facts=EMPTY)
         self.assertEqual(r, ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                             "ct state established,related accept", 'counter drop comment "refused"'])
+                             "ct state established,related accept", ND, 'counter drop comment "refused"'])
 
     def test_everything_open_in_order(self):
         r = self.rules(internet=True, lan=True, host=True)
         kinds = [x.rsplit('comment "', 1)[1][:-1] if "comment" in x else x for x in r]
-        self.assertEqual(kinds, ["engine resolver", 'oifname "lo" accept', "ct state established,related accept",
+        self.assertEqual(kinds, ["engine resolver", 'oifname "lo" accept', "ct state established,related accept", "ipv6 neighbours",
                                  "dns", "dns", "host", "host", "host", "host", "containers", "containers", "lan", "lan",
                                  "internet", "internet", "refused"])
         self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"', r)
@@ -203,12 +206,12 @@ class Rules(Base):
 
     def test_host_true(self):
         r = self.rules(host=True)
-        self.assertEqual(r[3:5], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"',
+        self.assertEqual(r[4:6], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"',
                                   'ip6 daddr { fd00::20 } counter accept comment "host"'])
 
     def test_host_ports_by_protocol(self):
         r = self.rules(host=[11435, "8000-8100", "53/udp", "22,443"])
-        self.assertEqual(r[3:7], [
+        self.assertEqual(r[4:8], [
             'ip daddr { 10.89.0.1, 192.168.1.20 } tcp dport { 11435, 8000-8100, 22, 443 } counter accept comment "host"',
             'ip daddr { 10.89.0.1, 192.168.1.20 } udp dport { 53 } counter accept comment "host"',
             'ip6 daddr { fd00::20 } tcp dport { 11435, 8000-8100, 22, 443 } counter accept comment "host"',
@@ -217,7 +220,7 @@ class Rules(Base):
     def test_host_ports_only_for_the_families_that_exist(self):
         r = self.rules(facts=dict(FACTS, host6=[]), host=[11435])
         self.assertEqual([x for x in r if "accept comment" in x],
-                         ['ip daddr { 10.89.0.1, 192.168.1.20 } tcp dport { 11435 } counter accept comment "host"'])
+                         [ND, 'ip daddr { 10.89.0.1, 192.168.1.20 } tcp dport { 11435 } counter accept comment "host"'])
 
     def test_lan_true(self):
         r = self.rules(lan=True)
@@ -250,7 +253,7 @@ class Rules(Base):
 
     def test_nothing_opened_means_no_accept_but_loopback_and_replies(self):
         r = self.rules()
-        self.assertEqual([x for x in r if "accept" in x], ['oifname "lo" accept', "ct state established,related accept"])
+        self.assertEqual([x for x in r if "accept" in x], ['oifname "lo" accept', "ct state established,related accept", ND])
 
     def test_every_set_has_an_element(self):
         for table in ({"internet": True, "lan": True, "host": True}, {"lan": ["10.0.0.5"], "host": [1]}):

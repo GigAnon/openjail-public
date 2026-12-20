@@ -19,6 +19,9 @@ from test_gap_high import GapCase, free_ports, values  # noqa: E402
 NET = "openjail/net:latest"
 
 
+ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"'
+
+
 class NetCase(GapCase):
     def setUp(self):
         super().setUp()
@@ -113,7 +116,7 @@ class DenyAll(NetCase):
         body = [l.strip() for l in rules]
         self.assertIn("type filter hook output priority 0; policy drop;", body)
         accepts = [l for l in body if "accept" in l]
-        self.assertEqual(accepts, ['oifname "lo" accept', "ct state established,related accept"])
+        self.assertEqual(accepts, ['oifname "lo" accept', "ct state established,related accept", ND])
         # the engine's resolver address is closed before loopback is accepted
         self.assertLess(body.index('ip daddr 127.0.0.11 counter drop comment "engine resolver"'), body.index('oifname "lo" accept'))
 

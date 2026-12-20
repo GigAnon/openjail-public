@@ -2091,7 +2091,10 @@ def net_rules(cfg, facts):
         rules.append("# host addresses, the engine's subnets and the resolvers are read from the companion at start")
     if not (cfg["internet"] and "127.0.0.11" in dns):
         rules.append('ip daddr 127.0.0.11 counter drop comment "engine resolver"')
-    rules += ['oifname "lo" accept', "ct state established,related accept"]
+    rules += ['oifname "lo" accept', "ct state established,related accept",
+              # IPv6 finds its next hop with ICMPv6 on the link (IPv4's ARP is not filtered here): without these no
+              # IPv6 packet leaves at all, replies to a published port included
+              'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"']
     if cfg["internet"]:
         for ns in dns:
             fam = "ip6" if ":" in ns else "ip"
