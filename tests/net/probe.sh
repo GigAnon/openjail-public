@@ -152,7 +152,7 @@ RULES
         info "kernel modules on the host: $(lsmod 2>/dev/null | awk '$1 ~ /^(nfnetlink_log|nft_log|nf_log_syslog)$/ {printf "%s ", $1}')"
     else
         pass "log: a rule can hand refused packets to a listener (nflog group)"
-        "$E" exec -d "$P-companion" sh -c 'timeout 8 tcpdump -Z root -n -l -i nflog:5 -c 1 > /tmp/log.out 2> /tmp/log.err'
+        "$E" exec -d "$P-companion" sh -c 'timeout 8 tcpdump -Z root -n -l -i nflog:5 -c 1 > /tmp/log.out 2> /tmp/log.err' >/dev/null
         sleep 2
         opens "$P-jail" "$T" 8001
         sleep 3
@@ -162,7 +162,7 @@ RULES
     fi
 
     # 7. a published port still works with outbound closed (replies to inbound connections are allowed)
-    "$E" exec -d "$P-jail" python3 -m http.server 8765 --directory /tmp
+    "$E" exec -d "$P-jail" python3 -m http.server 8765 --directory /tmp >/dev/null
     sleep 2
     if timeout 4 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18765' 2>/dev/null; then pass "a port published on the companion reaches a service in the jail"
     else fail "a port published on the companion reaches a service in the jail"; fi

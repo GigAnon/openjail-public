@@ -178,6 +178,25 @@ Function names are those of `openjail` at main `6a6fe5d`.
 - Image builds (`openjail build`, a project `Dockerfile`): they use the engine's build network.
 - Limits on volume or rate.
 
+## Probe results
+
+2026-12-20, a dev host: Debian 13, kernel 6.12, Docker 29.10 (rootful) and Podman 5.4 (rootless, netavark, pasta).
+Every check passed on both engines: items 1 to 6 of the list below hold there. What the run also showed:
+
+- **Docker's resolver.** The jail sees `nameserver 127.0.0.11` and still resolves names with everything closed
+  (loopback is accepted). Docker redirects that address to its resolver with a NAT rule in the container's own
+  namespace, ahead of the filter chain, so the rule that closes it must match the address (`ip daddr 127.0.0.11`),
+  not port 53, and sit before the loopback rule.
+- **Podman's resolver** is the network's gateway address (10.89.0.1 in the run), not loopback: the deny rule closes
+  it, and a linked container is then not resolved by name either.
+- **Names of allowed containers**, therefore: opening the engine's resolver would do it on both engines but also
+  resolves every other name. Planned instead: openjail writes the allowed containers' names and addresses into the
+  companion's `/etc/hosts` (shared with the jail) and rewrites them with the rules. Not tried yet.
+- Under Docker the companion's namespace also holds the engine's own NAT table for that resolver. openjail's rules
+  live in their own table (`inet openjail`) and never flush the ruleset.
+
+Not run yet: Podman-only hosts, Debian 12 (Podman 4.3, slirp4netns), Docker 20.10, hosts without network access.
+
 ## Not verified (the probe checks the first six)
 
 1. An nftables output chain with policy drop loads in a container that has only `CAP_NET_ADMIN`, under Docker and
