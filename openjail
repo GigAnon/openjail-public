@@ -2132,7 +2132,7 @@ def net_facts(net):
     None under --dry-run (nothing is read). The companion is the project's, so the jail sees the same."""
     if DRY:
         return None
-    r = subprocess.run([engine(), "inspect", net, "-f", "{{json .NetworkSettings.Networks}}"], capture_output=True, text=True)
+    r = subprocess.run([engine(), "inspect", "-f", "{{json .NetworkSettings.Networks}}", net], capture_output=True, text=True)
     try:
         nets = json.loads(r.stdout) if r.returncode == 0 else None
     except ValueError:
@@ -2148,8 +2148,8 @@ def net_facts(net):
                 subnets.add(ipaddress.ip_interface(f"{n[ip]}/{n[plen]}").network)
     r = subprocess.run([engine(), "exec", net, "getent", "hosts", "host.docker.internal", "host.containers.internal"],
                        capture_output=True, text=True)
-    if r.returncode == 0:
-        host.update(l.split()[0] for l in r.stdout.splitlines() if l.split())
+    # getent exits 2 when one of the names is unknown (each engine has only its own alias) and still prints the other
+    host.update(l.split()[0] for l in (r.stdout or "").splitlines() if l.split())
     host.update(ip for ip in local_ips() if not ip.startswith("127."))
     addrs = set()
     for h in host:
@@ -2196,7 +2196,8 @@ def split_publish(args):
 
 def net_up(jail, cfg, args):
     """Start the jail's companion with `args` (the host alias, the published ports), read the facts the rules need
-    from it (net_facts), load the rules; the jail's network option. The jail is started only after the rules loaded: it never runs with an open network by accident."""
+    from it (net_facts), load the rules; the jail's network option. The jail is started only after the rules loaded:
+    it never runs with an open network by accident."""
     net = net_name(jail)
     r = docker("run", "-d", "--rm", "--init", "--pull", "never", "--name", net,
                "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}", "--label", "openjail.role=net",
@@ -2398,6 +2399,10 @@ def start_server(a, autostart=True):
         net_down(name)
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
+    if PRJ.cfg.get("network") is None:  # for now a warning; a later version closes outbound traffic by default
+        print(f"warning: {name}: no [network] table in openjail.toml, so its outbound traffic is open (internet, local "
+              "network, this host's services); a [network] table closes it, with openings (README, Network)",
+              file=sys.stderr)
     if "opencode" in image_tools(a):
         docker("exec", name, "sh", "-c", SEED + "true")
         docker("exec", name, "opencode", "service", "start", check=True)

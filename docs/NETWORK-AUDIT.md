@@ -290,12 +290,14 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   prints the engine command.
 - `info` (text and `--json`: `outbound` is `open`, `closed` or `filtered`, with the three keys), audit R3 and the
   `claude` refusal (`set internet = true`) say what the table opens. `openjail init` carries a commented example.
+- A jail started without the table prints one warning line (decision 1), after the container started: a start
+  that fails prints only its error.
 - Checked against the fake engine (`tests/cli/test_network*.py`): the order of the calls, the parser, the rules as
   text. The generated rules were also loaded in a throwaway network namespace with `nft -f` (syntax only; no traffic
   was sent). Not run on a real engine.
 - Not done: `containers` (step 3); the log (step 4); command-line rules (step 5); `doctor` has no line for the
   network; under `--dry-run` the rules for the host, the engine's subnets and DNS are not shown (they need the
-  companion); the warning when there is no table; no resource limits on the companion. Open questions for a real
+  companion); no resource limits on the companion. Open questions for a real
   host: what `getent` returns inside the companion under each engine, whether the resolver of a rootless Podman
   jail is its gateway (as the probe saw) in every setup. A local network on public address ranges is opened by `internet = true`
   (or by a `lan` list entry that names it), not by `lan = true`.

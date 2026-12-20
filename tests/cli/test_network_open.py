@@ -24,7 +24,7 @@ class Facts(NetCase):
         steps = argvs[:argvs.index(next(a for a in argvs[1:] if a[0] == "run")) + 1]  # up to the jail's run
         comp = values(steps[0], "--name")[0]
         self.assertEqual([s[0] for s in steps], ["run", "inspect", "exec", "exec", "exec", "run"])
-        self.assertEqual(steps[1][:2], ["inspect", comp])
+        self.assertEqual(steps[1], ["inspect", "-f", "{{json .NetworkSettings.Networks}}", comp])
         self.assertEqual(steps[2][2:], ["getent", "hosts", "host.docker.internal", "host.containers.internal"])
         self.assertEqual(steps[3][2:], ["cat", "/etc/resolv.conf"])
         self.assertEqual(steps[4], ["exec", "-i", comp, "nft", "-f", "-"])
@@ -42,7 +42,7 @@ class Facts(NetCase):
     def test_a_companion_that_cannot_be_inspected_stops_the_start(self):
         self.table("internet = true")
         self.edit_state(lambda st: st.setdefault("fail", []).append(
-            {"match": r"inspect \S+-net -f", "stderr": "Error: no such container\n", "rc": 1}))
+            {"match": r"inspect -f .*NetworkSettings\.Networks.* \S+-net", "stderr": "Error: no such container\n", "rc": 1}))
         r = self.oj("serve")
         self.assertEqual(r.returncode, 1)
         self.assertIn("could not read the networks of", r.stderr)

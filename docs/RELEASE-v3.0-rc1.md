@@ -107,7 +107,8 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the
   agents' reach. `openjail net status` shows what is open and the rules with their counters. `openjail claude` needs
   `internet = true`. `containers` and the connection log are not in this version (refused). Without the table
-  nothing changes. Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
+  nothing changes, except one warning line at each start saying that outbound traffic is open (a later version
+  closes it by default). Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
   engine end to end. README, "Network: closing outbound traffic".
 - `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
 

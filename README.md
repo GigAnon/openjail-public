@@ -657,8 +657,9 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   in the bundle when it exists. Without it a project with the table refuses to start.
 - **Commands.** `stop` and `reload` end both containers, `list` shows the companion with role `net`. Adding,
   removing or changing the table takes `openjail reload`.
-- **Not there yet:** `containers`, the connection log, openings while the jail runs, rules by domain name, a warning
-  for jails without a table.
+- **Without the table** a start prints one warning line saying the jail's outbound traffic is open. A later version
+  will close it by default.
+- **Not there yet:** `containers`, the connection log, openings while the jail runs, rules by domain name.
 - **What was checked.** The rule syntax and the mechanism (companion, jail joining its namespace, rules the jail
   cannot read or change, a rule added while it runs) on rootful Docker 29 and rootless Podman 5.4 (Debian 13) with
   `tests/net/probe.sh`. This code, the openings and the facts it reads were checked against a fake engine only, not

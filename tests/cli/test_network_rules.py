@@ -281,7 +281,7 @@ class Facts(Base):
     def test_what_is_read_and_how(self):
         facts, calls = self.run_with(getent="172.17.0.1 host.docker.internal\n172.17.0.1 host.containers.internal\n",
                                      resolv="search lan\nnameserver 127.0.0.11\nnameserver fd00:1::1\noptions ndots:0\n")
-        self.assertEqual(calls, [["inspect", "jail-net", "-f", "{{json .NetworkSettings.Networks}}"],
+        self.assertEqual(calls, [["inspect", "-f", "{{json .NetworkSettings.Networks}}", "jail-net"],
                                  ["exec", "jail-net", "getent", "hosts", "host.docker.internal", "host.containers.internal"],
                                  ["exec", "jail-net", "cat", "/etc/resolv.conf"]])
         self.assertEqual(facts, {"host4": ["172.17.0.1", "192.168.1.20"], "host6": ["fd00:1::1"],
@@ -292,6 +292,22 @@ class Facts(Base):
         facts, _ = self.run_with()
         self.assertEqual(facts["host4"], ["172.17.0.1", "192.168.1.20"])
         self.assertEqual(facts["dns"], [])
+
+    def test_an_alias_printed_by_a_getent_that_exits_2_is_kept(self):
+        """Each engine knows only its own alias: getent prints the one it has and exits 2 for the other."""
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd[1:])
+            if cmd[1] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"pasta": {}}), "")
+            if "getent" in cmd:
+                return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set()):
+            self.mod.DRY = False
+            facts = self.mod.net_facts("jail-net")
+        self.assertEqual(facts["host4"], ["169.254.1.2"])
 
     def test_loopback_is_not_the_host(self):
         facts, _ = self.run_with(local=("127.0.0.1", "127.0.1.1"), inspect={"b": {}})
