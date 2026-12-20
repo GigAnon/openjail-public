@@ -1,5 +1,12 @@
 # openjail test-coverage inventory (main @ 21392e6, `openjail` = 4,889 lines)
 
+**A snapshot, kept for the record.** This is the checklist the CLI suite was first written against, on 2026-12-11.
+Line numbers and several facts below are of that commit. Since then: one container and one home per project for
+every agent (no `openjail-claude-`/`openjail-pi-` prefixes, no `claude-home`/`pi-home`, label `openjail.tools`, no
+`follow_running`/`running_tools`, no throwaway TUI container), the agent on the parsed arguments (`a.tool`) instead
+of the `TOOL` global, and new commands (`trust`, `gc --all`, `llm gc`, `--version`). The tests are the reference for
+today's behaviour; `test_merged_container.py`, `test_chamber_instances.py` and `test_hardening.py` cover what changed.
+
 Conventions. `L123` = line in `/home/claude/openjail/openjail`. `PC` = `project_containers()` (L990) = engine `ps -q --filter label=openjail.project=<hash>` then `inspect <ids>` (`labelled`, L969), filtered on label `openjail.tool` == TOOL (missing label = opencode). `RA` = `run_args()` (L1198). `DRY` = module flag set by `--dry-run`; `docker()` (L155) prints `<engine> <args>` and returns rc 0 with stdout=None; every direct `subprocess.run([engine(), ...])` ignores DRY.
 
 Verified by running the script (docker absent, `OPENJAIL_ENGINE=docker`, scratch dirs): dry-run outputs below are real.

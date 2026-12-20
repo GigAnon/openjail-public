@@ -45,7 +45,10 @@ from test_fake_smoke import FAKE_DIR, GOOD_LABELS, IMG, REPO, SmokeCase  # noqa:
 OJ = Path(os.environ.get("OPENJAIL_UNDER_TEST") or REPO / "openjail")
 
 OC_CLI = "/opt/openchamber/resources/app.asar/node_modules/@openchamber/web/bin/cli.js"
-OC_PGREP = f"'[/]{OC_CLI[1:]} serve'"
+OC_PGREP = f"'[/]{OC_CLI[1:]} serve --foreground --port 3000 --host'"  # one pattern per instance: the port tells them apart
+OC_PI_UI_PGREP = f"'[/]{OC_CLI[1:]} serve --foreground --port 3001 --host'"
+OC_PI_DATA = "/home/openjail/.config/openchamber-pi"
+OC_PI_UI_LOG = "/home/openjail/.local/state/openchamber-pi-ui.log"
 OC_PI = "/opt/openjail/pi/openchamber-pi/dist/cli.js"
 OC_PI_PORT = 4096
 OPENCODE_PIN = "2.2.7"
@@ -123,18 +126,21 @@ class GapCase(SmokeCase):
         """The docker exec calls only (the engine's ps and inspect of the project are not part of a chamber sequence)."""
         return [a for a in self.argvs() if a[:1] == ["exec"]]
 
-    def run_argv(self, tool):
-        """The docker run argv (without `docker`) of the last container started for this tool."""
+    def run_argv(self, tool=None):
+        """The docker run argv (without `docker`) of the last container started (tool: it must offer that agent)."""
         for c in reversed(self.calls()):
             if c.startswith("docker run "):
                 a = argv_of(c)
-                if f"openjail.tool={tool}" in a:
-                    return a
-        raise AssertionError(f"no run for {tool}")
+                if tool:
+                    tools = next(x for x in values(a, "--label") if x.startswith("openjail.tools="))
+                    assert tool in tools.split("=", 1)[1].split(","), tools
+                return a
+        raise AssertionError("no run")
 
-    def name_of(self, tool):
-        return next(c["name"] for c in self.containers()
-                    if (c["labels"].get("openjail.tool") or "opencode") == tool)
+    def name_of(self, tool=None):
+        """The project's one container (one for every agent)."""
+        (c,) = self.containers()
+        return c["name"]
 
     def set_label(self, name, key, value):
         def edit(st):
@@ -163,9 +169,10 @@ class GapCase(SmokeCase):
                        "mkdir -p squashfs-root/resources && : > squashfs-root/openchamber "
                        "&& : > squashfs-root/resources/app.asar\n")
         app.chmod(0o755)
-        self.port = free_ports(1)[0]
+        self.port, self.pi_port = free_ports(2)
         extra = 'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n' + \
-            f"openchamber_port = {self.port}\n" + ("openchamber_autostart = true\n" if autostart else "")
+            f"openchamber_port = {self.port}\nopenchamber_pi_port = {self.pi_port}\n" + \
+            ("openchamber_autostart = true\n" if autostart else "")
         self.add_toml(extra)
         self.app = app
         self.cache = self.home / ".cache" / "openjail" / "openchamber" / self.chamber_key()
@@ -182,14 +189,15 @@ class GapCase(SmokeCase):
                ("npm_config_registry", "http://127.0.0.1:9"), ("OPENCHAMBER_UPDATE_API_URL", "http://127.0.0.1:9"),
                ("OPENCHAMBER_RELAY_HOST", "off"), ("OPENCHAMBER_RELAY_URL", "ws://127.0.0.1:9")]
         if pi:
-            env += [("OPENCODE_BINARY", "/opt/openjail/pi/bin/opencode-stub"), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN)]
+            env += [("OPENCODE_BINARY", "/opt/openjail/pi/bin/opencode-stub"), ("OPENJAIL_OPENCODE_COMPAT", OPENCODE_PIN),
+                    ("OPENCHAMBER_DATA_DIR", OC_PI_DATA)]  # Pi's instance: port 3001, own data dir and UI log
         cmd = (f"mkdir -p /home/openjail/.local/state; exec /opt/openchamber/openchamber {OC_CLI} serve --foreground "
-               "--port 3000 --host 0.0.0.0 >>" + OC_LOG + " 2>&1")  # the pi launch logs here too (OC_LOG)
+               f"--port {3001 if pi else 3000} --host 0.0.0.0 >>" + (OC_PI_UI_LOG if pi else OC_LOG) + " 2>&1")
         secret = ("OPENCODE_SERVER_PASSWORD", "OPENCHAMBER_UI_PASSWORD")  # name only: the value is in the client's env
         return ["exec", "-d", *[x for k, v in env for x in ("-e", k if k in secret else f"{k}={v}")], name, "sh", "-c", cmd]
 
-    def chamber_url(self):
-        return f"http://127.0.0.1:{self.port}/"
+    def chamber_url(self, pi=False):
+        return f"http://127.0.0.1:{self.pi_port if pi else self.port}/"
 
 
 class TestChamberStartOpencode(GapCase):
@@ -209,7 +217,7 @@ class TestChamberStartOpencode(GapCase):
 
     def test_run_line_publishes_the_port_and_mounts_the_extracted_app_read_only(self):
         argv = self.opts
-        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000"])
+        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000", f"127.0.0.1:{self.pi_port}:3001"])
         self.assertEqual([v for v in values(argv, "-v") if v.startswith(f"{self.cache}")],
                          [f"{self.cache}:/opt/openchamber:ro"])
 
@@ -247,7 +255,8 @@ def seed_text():
 
 
 class TestChamberStartPi(GapCase):
-    """`chamber` on a Pi jail: the connector on the container's loopback, then OpenChamber on 3000 with the pi env."""
+    """`chamber` on a Pi jail: the connector on the container's loopback, then Pi's OpenChamber on 3001 (the image holds
+    opencode too) with the pi env."""
 
     def setUp(self):
         super().setUp()
@@ -280,25 +289,26 @@ class TestChamberStartPi(GapCase):
 
     def test_exec_sequence_for_pi(self):
         n = self.name
-        seed = ["exec", "-e", f"S={seed_text()}", "-e", "OJ_NAME=jail", n, "sh", "-c", 'exec python3 -c "$S"']
+        seed = ["exec", "-e", f"S={seed_text()}", "-e", "OJ_NAME=jail", "-e", f"OPENCHAMBER_DATA_DIR={OC_PI_DATA}",
+                n, "sh", "-c", 'exec python3 -c "$S"']
         self.assertEqual(self.execs(), [
             ["exec", n, "sh", "-c", "test -x /opt/openchamber/openchamber"],
-            ["exec", n, "sh", "-c", f"pgrep -f {OC_PGREP} >/dev/null"],
+            ["exec", n, "sh", "-c", f"pgrep -f {OC_PI_UI_PGREP} >/dev/null"],
             ["exec", n, "sh", "-c", f"test -f {OC_PI}"],
             ["exec", n, "sh", "-c", CONNECTOR_CMD],
             seed,
             self.expect_launch(n, OC_PI_PORT, pi=True),
-            ["exec", n, "sh", "-c", "curl -sf -o /dev/null http://127.0.0.1:3000/health"],
+            ["exec", n, "sh", "-c", "curl -sf -o /dev/null http://127.0.0.1:3001/health"],
         ])
 
     def test_pi_run_line_publishes_the_chamber_port(self):
         argv = self.opts
-        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000"])
+        self.assertEqual(values(argv, "-p"), [f"127.0.0.1:{self.port}:3000", f"127.0.0.1:{self.pi_port}:3001"])
         self.assertIn(f"{self.cache}:/opt/openchamber:ro", values(argv, "-v"))
 
     def test_stdout_is_the_url_and_password(self):
         self.assertEqual(self.r.stdout.splitlines()[:2], [f"already running: {self.name}",
-                                                          f"OpenChamber: {self.chamber_url()}  password: pw"])
+                                                          f"OpenChamber: {self.chamber_url(pi=True)}  password: pw"])
 
 
 class TestAutostart(GapCase):
@@ -313,7 +323,7 @@ class TestAutostart(GapCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         name = self.containers()[0]["name"]
         self.assertEqual(r.stdout.splitlines(), [
-            f"OpenChamber: {self.chamber_url()}  password: pw",
+            f"OpenChamber: {self.chamber_url(pi=True)}  password: pw",
             "  (on this host only: openchamber_bind = \"<VPN address>\" for a phone, then openjail reload)",
             name])
         calls = self.calls()
@@ -329,7 +339,7 @@ class TestAutostart(GapCase):
         self.clear_log()
         r = self.oj("--pi", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([c for c in self.calls() if c.startswith("docker exec ")], [])
+        self.assertFalse(any("test -x" in c for c in self.calls()), self.calls())  # no OpenChamber start
         self.assertEqual(r.stdout.splitlines(), [self.containers()[0]["name"]])
 
     def test_opencode_serve_starts_the_chamber_after_the_service(self):
@@ -353,25 +363,27 @@ class TestAutostart(GapCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(any("test -x" in c for c in self.calls()), self.calls())
 
-    def test_claude_never_gets_the_chamber(self):
+    def test_claude_never_starts_the_chamber(self):
         self.chamber_setup(autostart=True)
         self.clear_log()
         r = self.oj("--claude", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = self.run_argv("claude")
-        self.assertNotIn("-p", argv)
-        self.assertFalse(any("/opt/openchamber" in x for x in argv), argv)
-        self.assertFalse(any(c.startswith("docker exec") for c in self.calls()), self.calls())
+        # the container is the project's, whoever creates it: it carries the app and the port for the other agents
+        self.assertIn("-p", argv)
+        self.assertTrue(any(x.endswith(":/opt/openchamber:ro") for x in argv), argv)
+        self.assertFalse(any("test -x" in c or "openchamber serve" in c for c in self.calls()), self.calls())
 
 
 class TestHomes(GapCase):
-    """Per-tool homes on disk (mode, names), one tmp shared, and the -v mounts each tool's run line gets."""
+    """The one home on disk (mode, names), /tmp, and the -v mounts the run line gets whatever the agent."""
 
-    def test_three_tools_share_one_project_directory(self):
+    def test_three_tools_share_one_project_directory_and_one_home(self):
         for args in ((), ("--claude",), ("--pi",)):
             self.assertEqual(self.oj(*args, "serve").returncode, 0)
+            self.assertEqual(self.oj("stop").returncode, 0)
         base = self.project_base()
-        self.assertEqual(sorted(os.listdir(base)), ["claude-home", "home", "path", "pi-home", "tmp"])
+        self.assertEqual(sorted(os.listdir(base)), ["hardening", "home", "path", "tmp"])
         self.assertEqual(os.stat(base).st_mode & 0o777, 0o700)
         self.assertEqual((base / "path").read_text(), f"{self.jail.resolve()}\n")
         self.assertEqual(base.name, self.project_hash())
@@ -380,83 +392,79 @@ class TestHomes(GapCase):
         r = self.oj("info", "--json")
         return json.loads(r.stdout)["project"]["hash"]
 
-    def test_each_tool_mounts_its_own_home_and_the_shared_tmp(self):
-        for args, tool, home in ((("serve",), "opencode", "home"), (("--claude", "serve"), "claude", "claude-home"),
-                                  (("--pi", "serve"), "pi", "pi-home")):
+    def test_every_tool_mounts_the_same_home_and_tmp(self):
+        for args, tool in ((("serve",), "opencode"), (("--claude", "serve"), "claude"), (("--pi", "serve"), "pi")):
             self.assertEqual(self.oj(*args).returncode, 0)
             base = self.project_base()
             argv = self.run_argv(tool)
             vols = [argv[i + 1] for i, x in enumerate(argv[:-1]) if x == "-v"]
-            self.assertIn(f"{base}/{home}:/home/openjail", vols)
+            self.assertIn(f"{base}/home:/home/openjail", vols)
             self.assertIn(f"{base}/tmp:/tmp", vols)
+            self.assertEqual(self.oj("stop").returncode, 0)
 
-    def test_each_tool_creates_only_its_own_home_and_config_folder(self):
+    def test_the_home_gets_the_config_folder_of_every_agent_in_the_image(self):
         self.assertEqual(self.oj("--claude", "serve").returncode, 0)
         base = self.project_base()
-        self.assertEqual(sorted(p for p in os.listdir(base)), ["claude-home", "path", "tmp"])
-        tree = sorted(str(p.relative_to(base / "claude-home")) for p in (base / "claude-home").rglob("*"))
-        self.assertEqual(tree, [".cache", ".claude", ".local", ".local/share", ".local/state"])
+        self.assertEqual(sorted(p for p in os.listdir(base)), ["hardening", "home", "path", "tmp"])
+        tree = sorted(str(p.relative_to(base / "home")) for p in (base / "home").rglob("*"))
+        self.assertEqual(tree, [".cache", ".claude", ".config", ".config/opencode", ".local", ".local/share",
+                                ".local/state", ".pi", ".pi/agent", ".pi/agent/settings.json"])  # opencode, Claude Code, Pi
         self.assertTrue(all((base / d).is_dir() for d in ("tmp",)))
 
-    def test_pi_home_gets_the_pi_agent_folder(self):
+    def test_an_image_without_the_other_agents_gets_only_its_own_config_folder(self):
+        self.edit_state(lambda st: st["images"][IMG].update(labels={"openjail.opencode": "0", "openjail.pi": "1"}))
         self.assertEqual(self.oj("--pi", "serve").returncode, 0)
         base = self.project_base()
-        self.assertTrue((base / "pi-home" / ".pi" / "agent").is_dir())
-        self.assertFalse((base / "home").exists())
-        self.assertFalse((base / "claude-home").exists())
+        self.assertTrue((base / "home" / ".pi" / "agent").is_dir())
+        self.assertFalse((base / "home" / ".claude").exists())
+        self.assertFalse((base / "home" / ".config" / "opencode").exists())
+        for old in ("pi-home", "claude-home"):
+            self.assertFalse((base / old).exists())
 
 
 class TestReloadUnlabelled(GapCase):
     def test_unlabelled_container_is_the_opencode_one_and_is_restarted(self):
         self.assertEqual(self.oj("serve").returncode, 0)
         name = self.containers()[0]["name"]
-        self.set_label(name, "openjail.tool", None)
+        self.set_label(name, "openjail.tools", None)
         self.clear_log()
         r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
         stop = calls.index(f"docker stop {name}")
-        run = next(i for i, c in enumerate(calls) if c.startswith("docker run ") and "openjail.tool=opencode" in c)
+        run = next(i for i, c in enumerate(calls) if c.startswith("docker run ") and "openjail.tools=opencode" in c)
         self.assertLess(stop, run)
         self.assertEqual(len(self.containers()), 1)
-        self.assertEqual(self.containers()[0]["labels"]["openjail.tool"], "opencode")
+        self.assertEqual(self.containers()[0]["labels"]["openjail.tools"], "opencode,claude,pi")
 
 
-class TestReloadThree(GapCase):
+class TestReloadOne(GapCase):
     def setUp(self):
         super().setUp()
-        self.assertEqual(self.oj("serve").returncode, 0)
-        self.assertEqual(self.oj("--claude", "serve").returncode, 0)
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
-        self.names = {t: self.name_of(t) for t in ("opencode", "claude", "pi")}
+        for flag in ((), ("--claude",), ("--pi",)):  # the second and third find the first one's container
+            self.assertEqual(self.oj(*flag, "serve").returncode, 0)
+        self.name = self.name_of()
 
-    def test_reload_restarts_opencode_claude_pi_in_that_order(self):
+    def test_reload_restarts_the_one_container_for_every_agent(self):
         self.clear_log()
         r = self.oj("reload")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
-        marks = []
-        for tool in ("opencode", "claude", "pi"):
-            stop = calls.index(f"docker stop {self.names[tool]}")
-            run = next(i for i, c in enumerate(calls) if i > stop and c.startswith("docker run ")
-                       and f"openjail.tool={tool}" in c)
-            marks += [stop, run]
-        self.assertEqual(marks, sorted(marks))
-        for tool in ("opencode", "claude", "pi"):
-            self.assertEqual(self.run_argv(tool)[-3:], [IMG, "sleep", "infinity"])
-        self.assertEqual(sorted(c["labels"]["openjail.tool"] for c in self.containers()), ["claude", "opencode", "pi"])
+        stop = calls.index(f"docker stop {self.name}")
+        run = next(i for i, c in enumerate(calls) if i > stop and c.startswith("docker run "))
+        self.assertLess(stop, run)
+        self.assertEqual(len([c for c in calls if c.startswith("docker run ")]), 1)
+        self.assertEqual(self.run_argv("pi")[-3:], [IMG, "sleep", "infinity"])
+        self.assertEqual([c["labels"]["openjail.tools"] for c in self.containers()], ["opencode,claude,pi"])
         self.assertTrue(all(c["running"] for c in self.containers()))
 
-    def test_claude_reload_leaves_the_others_running(self):
+    def test_claude_reload_is_the_same_reload_with_a_note(self):
         r = self.oj("--claude", "reload")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"docker stop {self.names['claude']}", self.calls())
-        self.assertNotIn(f"docker stop {self.names['opencode']}", self.calls())
-        self.assertNotIn(f"docker stop {self.names['pi']}", self.calls())
-        self.assertNotIn(self.names["claude"], [c["name"] for c in self.containers()])
-        self.assertEqual(sorted(c["labels"]["openjail.tool"] for c in self.containers()), ["claude", "opencode", "pi"])
-        self.assertEqual(self.name_of("opencode"), self.names["opencode"])
-        self.assertEqual(self.name_of("pi"), self.names["pi"])
+        self.assertIn("--claude ignored", r.stderr)
+        self.assertIn(f"docker stop {self.name}", self.calls())
+        self.assertNotIn(self.name, [c["name"] for c in self.containers()])
+        self.assertEqual(len(self.containers()), 1)
 
 
 class TestToolsDoctorAudit(GapCase):
@@ -493,18 +501,24 @@ class TestToolsDoctorAudit(GapCase):
         runs = [argv_of(c) for c in self.calls() if c.startswith("docker run ")]
         self.assertEqual(len(runs), 1)
         name = runs[0][runs[0].index("--name") + 1]
-        self.assertTrue(name.startswith("openjail-pi-"), name)
-        self.assertIn("openjail.tool=pi", runs[0])
+        self.assertTrue(name.startswith("openjail-jail-"), name)
+        self.assertIn("openjail.tools=opencode,claude,pi", runs[0])
         self.assertIn(f"docker rm -f {name}", self.calls())
 
-    def test_pi_audit_does_not_probe_the_opencode_service(self):
+    def test_pi_audit_probes_the_opencode_service_only_when_the_image_holds_opencode(self):
         self.assertEqual(self.oj("--pi", "serve").returncode, 0)
         name = self.containers()[0]["name"]
         self.clear_log()
-        r = self.oj("--pi", "audit", "--json")
-        data = json.loads(r.stdout)
+        data = json.loads(self.oj("--pi", "audit", "--json").stdout)
         self.assertEqual(data["container"]["tool"], "pi")
         self.assertEqual(data["container"]["name"], name)
+        self.assertTrue(any(c.startswith(f"docker exec {name} opencode service status") for c in self.calls()))
+        self.assertEqual(self.oj("stop").returncode, 0)
+        self.edit_state(lambda st: st["images"][IMG].update(labels={"openjail.opencode": "0", "openjail.pi": "1"}))
+        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
+        name = self.containers()[0]["name"]
+        self.clear_log()
+        self.oj("--pi", "audit", "--json")
         self.assertFalse(any(c.startswith(f"docker exec {name} opencode service status") for c in self.calls()))
 
     def test_opencode_audit_does_probe_the_opencode_service(self):
@@ -516,37 +530,32 @@ class TestToolsDoctorAudit(GapCase):
         self.assertEqual(data["container"]["tool"], "opencode")
         self.assertIn(f"docker exec {name} opencode service status", self.calls())
 
-    def test_info_current_config_is_for_the_active_tool_only(self):
+    def test_info_current_config_is_the_same_whatever_the_flag(self):
         self.assertEqual(self.oj("serve").returncode, 0)
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
-        pi = self.name_of("pi")
-        self.set_label(pi, "openjail.fp", "stale")
-        by = lambda args: {c["tool"]: c["current_config"]
-                           for c in json.loads(self.oj(*args, "info", "--json").stdout)["running"]}
-        self.assertEqual(by(()), {"opencode": True, "pi": None})
-        self.assertEqual(by(("--pi",)), {"opencode": None, "pi": False})
+        by = lambda args: [c["current_config"] for c in json.loads(self.oj(*args, "info", "--json").stdout)["running"]]
+        self.assertEqual(by(()), [True])
+        self.assertEqual(by(("--pi",)), [True])
+        self.set_label(self.name_of(), "openjail.fp", "stale")
+        self.assertEqual(by(()), [False])
+        self.assertEqual(by(("--pi",)), [False])
 
-    def test_info_json_names_the_active_tool_and_its_home(self):
+    def test_info_json_names_the_active_tool_and_the_one_home(self):
         self.assertEqual(self.oj("--claude", "serve").returncode, 0)
         info = json.loads(self.oj("--claude", "info", "--json").stdout)
         self.assertEqual(info["project"]["tool"], "claude")
-        dirs = {d["name"]: d for d in info["state"]["dirs"]}
-        self.assertEqual(dirs["claude-home"]["used_by"], "claude")
-        self.assertEqual(dirs["pi-home"]["used_by"], "pi")
-        self.assertEqual(dirs["tmp"]["used_by"], "all")
+        self.assertEqual(info["project"]["tools"], ["opencode", "claude", "pi"])
+        self.assertEqual([d["name"] for d in info["state"]["dirs"]], ["home", "tmp"])
+        self.assertEqual({d["used_by"] for d in info["state"]["dirs"]}, {"all"})
+        self.assertEqual([c["tool"] for c in info["mounts"]["configs"]], ["opencode", "claude", "pi"])
+        self.assertEqual([r["tools"] for r in info["running"]], [["opencode", "claude", "pi"]])
         self.assertEqual(json.loads(self.oj("info", "--json").stdout)["project"]["tool"], "opencode")
 
-    def test_list_names_each_containers_tool_under_every_flag(self):
+    def test_list_names_the_containers_tools_under_every_flag(self):
         self.assertEqual(self.oj("serve").returncode, 0)
-        self.assertEqual(self.oj("--claude", "serve").returncode, 0)
-        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
         plain = self.oj("list")
         rows = [re.split(r"\s{2,}", l.strip()) for l in plain.stdout.splitlines()[1:]]
-        by_name = {r[0]: (r[1], r[2], r[3], r[5]) for r in rows}
-        expect = {self.name_of("opencode"): ("docker", "opencode", "server", "running"),
-                  self.name_of("claude"): ("docker", "claude", "server", "running"),
-                  self.name_of("pi"): ("docker", "pi", "server", "running")}
-        self.assertEqual(by_name, expect)
+        self.assertEqual({r[0]: (r[1], r[2], r[3], r[5]) for r in rows},
+                         {self.name_of(): ("docker", "opencode,claude,pi", "server", "running")})
         self.assertEqual(self.oj("--pi", "list").stdout, plain.stdout)
 
 

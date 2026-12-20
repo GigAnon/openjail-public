@@ -98,9 +98,12 @@ class TestC45Chamber(BCase):
         with socket.socket() as so:  # a free port: the bind check must not depend on this host
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            self.pi_port = so.getsockname()[1]
         toml = cfg / "openjail.toml"  # top-level keys go before the [env] table of the template
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
-                        + toml.read_text())
+                        f"openchamber_pi_port = {self.pi_port}\n" + toml.read_text())
 
     def test_status_reports_not_running_when_pgrep_fails(self):
         self.serve()
@@ -113,7 +116,8 @@ class TestC45Chamber(BCase):
         self.serve()
         self.add_exec("pgrep -f", rc=0)
         r = self.oj("chamber", "status")
-        self.assertIn("OpenChamber running: ", r.stdout)
+        self.assertIn("OpenChamber (opencode) running: ", r.stdout)  # both agents in the image: one line each
+        self.assertIn("OpenChamber (Pi) running: ", r.stdout)
         self.assertIn("password: pw", r.stdout)
 
     def test_stop_for_opencode_kills_only_the_openchamber_process(self):
@@ -320,19 +324,30 @@ class TestC48Info(BCase):
         name = self.serve()
         r = self.oj("info")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"running    {name} (docker, opencode, server, running since", r.stdout)
+        self.assertIn(f"running    {name} (docker, opencode+claude+pi, server, running since", r.stdout)
 
 
 class TestC49List(BCase):
-    def test_list_shows_running_containers_with_tool_and_role(self):
+    def test_list_shows_running_containers_with_tools_and_role(self):
         name = self.serve()
-        pi = self.serve("--pi")
+        r = self.oj("list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0].split()[:4], ["NAMES", "ENGINE", "TOOLS", "ROLE"])
+        rows = {l.split()[0]: l.split() for l in r.stdout.splitlines()[1:]}
+        self.assertEqual(rows[name][1:4], ["docker", "opencode,claude,pi", "server"])
+        self.assertTrue(rows[name][-1] == "running")
+
+    def test_list_shows_an_older_openjails_container_with_its_one_agent(self):
+        name = self.serve()
+        self.edit_state(lambda st: st["containers"].append({
+            **json.loads(json.dumps(st["containers"][0])), "name": "openjail-pi-jail-0a0a", "id": "b" * 64,
+            "labels": {k: v for k, v in st["containers"][0]["labels"].items() if k != "openjail.tools"}
+                      | {"openjail.tool": "pi"}}))
         r = self.oj("list")
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = {l.split()[0]: l.split() for l in r.stdout.splitlines()[1:]}
-        self.assertEqual(rows[name][1:4], ["docker", "opencode", "server"])
-        self.assertEqual(rows[pi][1:4], ["docker", "pi", "server"])
-        self.assertTrue(rows[name][-1] == "running")
+        self.assertEqual(rows["openjail-pi-jail-0a0a"][1:4], ["docker", "pi", "(old)"])
+        self.assertEqual(rows[name][2], "opencode,claude,pi")
 
     def test_list_a_shows_stopped_containers_and_list_does_not(self):
         self.serve()

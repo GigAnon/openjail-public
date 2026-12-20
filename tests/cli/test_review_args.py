@@ -109,7 +109,8 @@ class TestSecretsOffTheCommandLine(ArgsCase):
     def test_chamber_start_keeps_the_passwords_off_the_command_line(self):
         self.chamber_setup()
         self.write_toml('openchamber = "OpenChamber.AppImage"\n'
-                        f'web_password = "{PW}"\nopenchamber_port = {self.port}\n[env]\n')
+                        f'web_password = "{PW}"\nopenchamber_port = {self.port}\n'
+                        f"openchamber_pi_port = {self.pi_port}\n[env]\n")
         self.assertEqual(self.oj("serve").returncode, 0)
         self.add_exec("pgrep -f", rc=1)
         self.add_exec("opencode service status", stdout="listening on http://127.0.0.1:4555\n")
@@ -201,7 +202,8 @@ class TestChamberBind(ArgsCase):
     def toml(self, bind):
         self.chamber_setup()
         self.write_toml('openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n'
-                        f"openchamber_port = {self.port}\nopenchamber_bind = {bind}\n[env]\n")
+                        f"openchamber_port = {self.port}\nopenchamber_pi_port = {self.pi_port}\n"
+                        f"openchamber_bind = {bind}\n[env]\n")
 
     def test_ipv6_loopback_is_bracketed(self):
         self.toml('"::1"')

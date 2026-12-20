@@ -4,7 +4,8 @@ Run coding agents (opencode v2, Pi or Claude Code) in a hardened per-project con
 Docker, online or on an air-gapped host. One stdlib-only Python file; no daemon, no telemetry.
 
 - **Jail:** the project at `/workspace`, your uid, read-only rootfs, no capabilities, resource limits, per-project
-  home and `/tmp` under your own home directory.
+  home and `/tmp` under your own home directory. One container and one home per project, whatever agents the image
+  holds: what one installs in its home the others find, and one can call another.
 - **Offline:** `export` writes one bundle (script + images) for a machine with no network; nothing is ever pulled
   at run time.
 - **Local LLM:** `openjail llm` runs llama.cpp in its own container behind a small gate (pause/unload leases,
@@ -123,11 +124,11 @@ to rebuild the image, which needs the network.
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.2, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
-openjail [opts] opencode [opencode args]
+openjail [opts] opencode [opencode args]   # start the project's container if needed, run opencode in it (the container stays up: openjail stop)
 openjail serve               # detached container + opencode background service (no-op if running)
 openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
-openjail reload              # stop + serve every running container of the project (--pi/--claude: that one only): applies config changes
+openjail reload              # stop + serve the project's container: applies config changes (it says what ends: Pi windows, Claude Code sessions, the opencode service)
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
@@ -213,8 +214,17 @@ web_password = "choose-one"                     # required: opencode's service a
 openchamber = "~/Apps/OpenChamber-2.7.0-linux-x86_64.AppImage"
 openchamber_bind = "127.0.0.1"                  # default; the host's VPN address for the phone app
 openchamber_port = 3000                         # default; one per jail
-openchamber_autostart = true                    # start it with the container (serve, run, reload)
+openchamber_pi_port = 3001                      # Pi's instance: required when the image holds opencode and Pi
+openchamber_autostart = true                    # start the instance of the agent the command runs
 ```
+
+With opencode and Pi in the same image, OpenChamber runs one instance per agent in the container: opencode's on
+`openchamber_port` (`openjail chamber`), Pi's on `openchamber_pi_port` (`openjail --pi chamber`). Both can run at the
+same time; each has its own data directory, log and port. `openchamber_pi_port` has no default there and must differ
+from `openchamber_port`; on a Pi-only image Pi uses `openchamber_port`, and on an opencode-only image the key is
+ignored. `openjail chamber status` shows both; `stop` and `logs` act on the one chosen by `--pi`.
+`openchamber_autostart` starts the instance of the agent the command runs (none for Claude Code, which OpenChamber
+does not drive), with a new container or when that instance is stopped in a running one.
 
 Then `openjail reload` (the AppImage is mounted and the port published when the container is created) and
 `openjail chamber`: it prints the URL; log in with `web_password`. `openjail chamber stop|status|logs`.
@@ -238,8 +248,10 @@ Then `openjail reload` (the AppImage is mounted and the port published when the 
 `openjail build --claude` puts Claude Code (native binary from Anthropic's signed apt repo, no node) into the same
 image as opencode. `--claude` then picks it for a command: `openjail --claude run` (or `openjail claude [ARGS]`)
 starts a sleeping container and execs `claude` in it; `serve`, `join`, `exec`, `bash`, `stop`, `reload` work the same.
-Claude containers are separate from opencode ones (own name prefix and home, `<hash>/claude-home`;
-`/tmp` is shared), so both can run for one project.
+Claude Code runs in the project's one container, next to opencode and Pi if the image holds them, with the same home
+and `/tmp`: `openjail claude` in one terminal and `openjail opencode` in another share the workspace, the tools
+installed in the home and each other's commands (`opencode run "..."`, `pi -p "..."`, `claude -p "..."` from inside).
+`--claude` on `stop` and `reload` is accepted and ignored: they act on the one container.
 
 - Config: only `settings.json`, `CLAUDE.md`, `agents/`, `skills/`, `commands/`, `output-styles/` from the host's
   `~/.claude` (or `claude_config_dir` in the toml) are mounted, read-only. Credentials, history and sessions stay in
@@ -283,8 +295,8 @@ tmux. `openjail stop`/`reload` end the running Pis (they say how many); their se
 brings them back.
 
 `openjail --pi run` (or `openjail pi [ARGS]`) starts a sleeping container and runs `pi` in it; `serve`, `join`,
-`exec`, `bash`, `stop`, `reload`, `info`, `doctor` work the same. Pi containers have their own name prefix and home
-(`<hash>/pi-home`); `/tmp` is shared. Unlike Claude Code, Pi works offline: the image goes into `export` bundles.
+`exec`, `bash`, `stop`, `reload`, `info`, `doctor` work the same. Pi runs in the project's one container, with the same
+home and `/tmp` as the other agents the image holds. Unlike Claude Code, Pi works offline: the image goes into `export` bundles.
 
 - **Config:** `--config-dir`, `$OPENJAIL_PI_CONFIG_DIR`, `pi_config_dir` in the toml, else the jail's `pi/` folder,
   else the host's `~/.pi/agent`. Mounted read-only into `~/.pi/agent`: `models.json`, `mcp.json`, `keybindings.json`,
@@ -358,8 +370,8 @@ brings them back.
 ## Where things are: `openjail info`
 
 Facts about the project in the current directory, without creating, building or starting anything (the first `podman`
-command of a new user still sets up Podman's own storage): the engine and why, the state folders (home, claude-home,
-tmp) with their container paths and the opencode log, the config root and its read-only entries, `[[mounts]]`, the
+command of a new user still sets up Podman's own storage): the engine and why, the state folders (home, tmp, and what an older
+openjail left: claude-home, pi-home) with their container paths and the opencode log, the config root and its read-only entries, `[[mounts]]`, the
 identity files, env names (never values), the effective limits and security options, the image (base image with its
 opencode version, baked plugins and Claude Code version, or "no image" and how to get it; the project image from
 `config/Dockerfile`, built or due at the next start) and the project's running containers in both engines, with
@@ -470,8 +482,11 @@ Completion has its own offline test: `tests/completion.sh` (skipped without argc
 - Resource limits (`[limits]`, below): memory, swap, CPUs and processes are capped by default. `/dev/shm` is 1 GiB
   (the engines' 64 MiB breaks Chromium/Electron, Python multiprocessing, PyTorch workers, NCCL).
 - Per-project state in your home, not in Docker volumes: `~/.local/share/openjail/<hash>/` (or `$OPENJAIL_DATA_DIR`,
-  else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME: sessions, caches), `claude-home/` (Claude Code's HOME), `pi-home/` (Pi's) and
-  `tmp/` (/tmp), plus a `path` file naming the jail dir. The directory is yours (mode 700): Docker never creates
+  else `$XDG_DATA_HOME/openjail`) holds `home/` (HOME of every agent: sessions, caches, logins) and `tmp/` (/tmp), plus a `path` file naming the jail
+  dir and `hardening/` (generated permission files, see "Credential deny rules"). Projects used with an older openjail
+  had `claude-home/` and `pi-home/` too: the first start merges them into `home/` once (nothing is overwritten or
+  deleted; what `home/` already had stays in `claude-home.merged/`, `pi-home.merged/`), after stopping the old
+  per-agent containers. The directory is yours (mode 700): Docker never creates
   anything in it. Volumes live under `/var/lib/docker` and inherit its mount flags, so a `noexec` `/var` (seen on
   hardened hosts) broke opencode.
 - Config root (see Jail dir for how it is chosen): each top-level entry is bind-mounted read-only into
@@ -556,6 +571,31 @@ cannot ship openjail config (it still can ship opencode's own project config: `o
 repository below your home and was never used on this host is refused until you approve it with `openjail trust DIR`,
 and so is a jail dir inside another project's workspace: read its `config/` first (mounts, env, ports, Dockerfile).
 `openjail init` approves the jail dir it makes. Env values are visible to the agent inside the container: no secrets.
+
+## Credential deny rules
+
+The agents share one home, so openjail adds deny rules for their credential files to each agent's own permissions:
+`~/.claude/.credentials.json`, `~/.claude.json` and its backups, opencode's `auth.json`, database (`opencode*.db`) and
+service files, Pi's `auth.json` and `mcp-auth.json`.
+
+```toml
+[hardening]
+deny_credentials = true                      # default; false drops the built-in list
+deny_paths = ["/home/openjail/.ssh"]         # your own additions: absolute paths in the container, for every agent
+```
+
+- This is a guardrail against reading or printing a credential by accident (a `grep -r` over the home, a debug dump
+  into a log or a commit). It is not isolation: the agents run as the same user, and a script that opens the file
+  itself is not stopped. The jail is the boundary.
+- opencode and Claude Code get their rules from a generated read-only file (`/etc/opencode/opencode.json`,
+  `/etc/claude-code/managed-settings.json`, kept under the project's state folder on the host) that their user config
+  cannot lower. Claude Code's file also carries what the image sets there (no remote control, no self-update). It can
+  be skipped when a Team/Enterprise login delivers server-managed settings.
+- Pi's rules go into its permission extension's config (`@gotgenes/pi-permission-system`, in the image). A config of
+  yours is merged into a copy; one that cannot be merged is left alone. A project's `.pi` config or an agent's
+  frontmatter can override them.
+- opencode: shell commands such as `cat` are not covered, and `deny_paths` inside `/workspace` are not matched.
+- `openjail doctor` and `info --json` say which agents got the rules, and why one did not.
 
 ## Limits
 

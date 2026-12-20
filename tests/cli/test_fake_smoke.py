@@ -60,7 +60,7 @@ class TestServe(SmokeCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         runs = [c for c in self.calls() if c.startswith("docker run ")]
         self.assertEqual(len(runs), 1)
-        self.assertIn("--label openjail.tool=opencode", runs[0])
+        self.assertIn("--label openjail.tools=opencode,claude,pi", runs[0])  # what the image holds
         self.assertIn(f" {IMG} sleep infinity", runs[0])
         cs = self.containers()
         self.assertEqual(len(cs), 1)
@@ -100,20 +100,27 @@ class TestServe(SmokeCase):
 
 
 class TestAgents(SmokeCase):
-    def test_pi_serve_labels_the_container_pi(self):
+    def test_pi_serve_starts_the_one_container_with_the_opencode_service(self):
         r = self.oj("--pi", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         run = next(c for c in self.calls() if c.startswith("docker run "))
-        self.assertIn("--label openjail.tool=pi", run)
-        self.assertTrue(self.containers()[0]["name"].startswith("openjail-pi-"))
-        self.assertFalse(any("opencode service start" in c for c in self.calls()))
+        self.assertIn("--label openjail.tools=opencode,claude,pi", run)
+        self.assertNotIn("openjail.tool=", run)
+        self.assertTrue(self.containers()[0]["name"].startswith("openjail-jail-"))
+        self.assertTrue(any("opencode service start" in c for c in self.calls()))  # the image holds opencode
 
-    def test_claude_serve_labels_the_container_claude(self):
+    def test_pi_only_image_starts_no_opencode_service(self):
+        self.state.write_text(json.dumps({"images": {IMG: {"labels": {"openjail.opencode": "0", "openjail.pi": "1"}}}}))
+        self.assertEqual(self.oj("--pi", "serve").returncode, 0)
+        self.assertFalse(any("opencode service start" in c for c in self.calls()))
+        self.assertIn("--label openjail.tools=pi", next(c for c in self.calls() if c.startswith("docker run ")))
+
+    def test_claude_serve_starts_the_same_kind_of_container(self):
         r = self.oj("--claude", "serve")
         self.assertEqual(r.returncode, 0, r.stderr)
         run = next(c for c in self.calls() if c.startswith("docker run "))
-        self.assertIn("--label openjail.tool=claude", run)
-        self.assertTrue(self.containers()[0]["name"].startswith("openjail-claude-"))
+        self.assertIn("--label openjail.tools=opencode,claude,pi", run)
+        self.assertTrue(self.containers()[0]["name"].startswith("openjail-jail-"))
 
     def test_pi_serve_refuses_an_image_without_pi(self):
         self.state.write_text(json.dumps({"images": {IMG: {"labels": {"org.opencontainers.image.version": "1"}}}}))

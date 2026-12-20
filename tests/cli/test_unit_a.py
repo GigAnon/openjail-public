@@ -139,18 +139,18 @@ class TestC8SlugPhashAndContainerName(OpenjailUnit):
         self.assertEqual(self.mod.phash(p), self.mod.phash(Path("/some/where")))
         self.assertNotEqual(self.mod.phash(p), self.mod.phash(Path("/some/other")))
 
-    def test_container_name_per_tool(self):
+    def test_container_name_is_the_same_for_every_tool(self):
         # run_args in dry-run builds the argv without touching the engine: the name is in its --name value.
         self.mod.PRJ = self.mod.Project(self.make_jail("My Project_2") / "workspace")
         self.mod.DRY = True
-        cases = (("opencode", "openjail-"), ("claude", "openjail-claude-"), ("pi", "openjail-pi-"))
-        for tool, prefix in cases:
+        for tool in ("opencode", "claude", "pi"):
             with self.subTest(tool=tool):
                 r = self.mod.run_args(self.parse("serve", tool=tool), "server", detach=True)
                 name = r[r.index("--name") + 1]
-                self.assertRegex(name, rf"^{prefix}my-project-2-[0-9a-f]{{4}}$")
+                self.assertRegex(name, r"^openjail-my-project-2-[0-9a-f]{4}$")
                 labels = [r[i + 1] for i, x in enumerate(r[:-1]) if x == "--label"]
-                self.assertIn(f"openjail.tool={tool}", labels)
+                self.assertIn(f"openjail.tools={tool}", labels)  # dry run: the image is not inspected
+                self.assertFalse([x for x in labels if x.startswith("openjail.tool=")])
                 self.assertIn(f"openjail.project={self.mod.PRJ.hash}", labels)
 
 

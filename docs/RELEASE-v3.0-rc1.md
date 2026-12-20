@@ -6,6 +6,21 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 
 ## Breaking changes
 
+- **One container and one home per project.** opencode, Claude Code and Pi no longer get a container and a home
+  each: a project has one container (`openjail-<project>-<hex>`) and one home, with every agent the image holds in
+  it. Tools installed in the home (a uv-managed Python, Playwright's browsers) work for all of them, and one agent
+  can run another. The first start stops the per-agent containers of an older openjail (it says which, and what ends
+  with them) and merges `claude-home/` and `pi-home/` into `home/`, once, without overwriting or deleting anything.
+  What it costs: the agents' credentials share a home (see the credential deny rules below), `[limits]` bound them
+  together, and `stop`/`reload` end the sessions of all of them (`--claude`/`--pi` on these two are ignored with a
+  note).
+- **`openjail opencode` no longer makes a throwaway container**: it starts the project's container and runs opencode
+  in it, like `openjail claude`; the container stays up until `openjail stop`.
+- **`openchamber_pi_port` is required** when `openchamber` is set and the image holds opencode and Pi: each agent has
+  its own OpenChamber instance, on its own port.
+- **`openjail info --json`**: `running[].tool` is now `running[].tools` (a list); `state.dirs` has one `home`
+  (`claude-home`, `pi-home` only if an older openjail left them); new `project.tools`, `mounts.configs`,
+  `openchamber.instances`, `hardening`.
 - **`openjail build` installs opencode 2.2.7 by default**, not the newest release: from 2.3.0 on, subagents run in the
   background and later versions compact in the background, which a single local GPU server serves badly.
   `--version latest` (or `X.Y.Z`) still picks another one.
@@ -39,7 +54,7 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   and the packages, no npm.
 - **`openjail --pi build`** makes a Pi-only image, without opencode (about 1.33 GB instead of 1.71 GB, tagged
   `openjail/opencode:pi-<Pi version>`). opencode commands refuse to start on it.
-- **`openjail pi`** (or `--pi` on any command): its own container prefix and home. Pi runs in tmux inside the
+- **`openjail pi`** (or `--pi` on any command). Pi runs in tmux inside the
   container, so it keeps running when the terminal closes: `openjail pi` reattaches, `--new` opens another window,
   `--list` shows them; prefix Ctrl+Space (`pi_tmux_prefix`).
 - **Configuration** in the jail's `pi/` folder (or `--config-dir`, `$OPENJAIL_PI_CONFIG_DIR`, `pi_config_dir`, else
@@ -77,6 +92,12 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - **The project home is never followed out of**: a symlink planted there from inside the jail stops the start
   instead of having the host create files at its target.
 - **`openchamber_bind`** accepts IPv6 addresses and is checked to be an IP address.
+
+- **Credential deny rules** (`[hardening]`, on by default): each agent's own permission config denies the credential
+  files of all of them, so that one is not read or printed by accident. A guardrail inside the jail, not a boundary:
+  see the README for what each agent's rules cover and do not. `deny_paths` adds your own.
+- **OpenChamber, one instance per agent** in the one container: opencode's on `openchamber_port`, Pi's on
+  `openchamber_pi_port`, side by side; `openchamber_autostart` starts the one of the agent the command runs.
 
 ### Image
 - C/C++ toolchain: see Breaking changes.
@@ -128,8 +149,11 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - To keep a telemetry or update check you relied on, set its variable in `[env]` (for example `DO_NOT_TRACK = ""`);
   Claude Code's switch is also in its managed settings, so it stays off there.
 - `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`.
-- Scripts that ran a plain `openjail stop` or `reload` to touch only opencode: add `--pi`/`--claude` or pass the
-  container name if you run several agents in one project.
+- One container per project: nothing to prepare. The first start of each project stops its old containers and merges
+  its homes; logins are kept. If the image holds opencode and Pi and you use OpenChamber, add `openchamber_pi_port`
+  to `openjail.toml` first. A Pi OpenChamber instance left running from before needs `openjail reload`.
+- Scripts that read `openjail info --json`: see the key changes above. Scripts that passed `--pi`/`--claude` to
+  `stop` or `reload` keep working (the flag is ignored).
 
 ## Known issues
 

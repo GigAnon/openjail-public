@@ -361,12 +361,19 @@ class TestC59PiSettingsAndHome(UnitCase):
         a, agent, root = self.pi_case({"openjail.pi.packages": "@gotgenes/pi-permission-system"})
         stderr_of(mod.pi_settings, a, agent)
         perm = agent / "extensions" / "pi-permission-system" / "config.json"
-        self.assertEqual(json.loads(perm.read_text()), mod.PI_PERMISSIONS_DEFAULT)
+        got = json.loads(perm.read_text())
+        self.assertEqual({k: v for k, v in got["permission"].items() if not k.startswith("path_")},
+                         mod.PI_PERMISSIONS_DEFAULT["permission"])
+        self.assertIn("path_read", got["permission"])  # the credential denies (test_hardening.py)
         (root / "extensions" / "pi-permission-system").mkdir(parents=True)
         (root / "extensions" / "pi-permission-system" / "config.json").write_text("{}")
         perm.unlink()
         stderr_of(mod.pi_settings, a, agent)
-        self.assertFalse(perm.exists())
+        self.assertEqual(set(json.loads(perm.read_text())["permission"]), {"path_read", "path_write"})  # a merged copy
+        mod.PRJ.cfg["hardening"] = {"deny_credentials": False}
+        perm.unlink()
+        stderr_of(mod.pi_settings, a, agent)
+        self.assertFalse(perm.exists())  # the user's own is mounted instead
 
     def test_invalid_or_non_object_settings_are_refused(self):
         a, agent, _ = self.pi_case(settings="{nope")
@@ -481,7 +488,7 @@ class TestC60PortsAndChamber(UnitCase):
         (jail / "config" / "OC.AppImage").write_text("")
         got = mod.chamber_cfg()
         self.assertEqual(got, {"appimage": jail / "config" / "OC.AppImage", "bind": "127.0.0.1", "port": 3100,
-                               "password": "pw"})
+                               "pi_port": None, "password": "pw"})
 
     def test_chamber_cfg_refusals(self):
         jail = self.set_jail('openchamber = "missing.AppImage"\nweb_password = "pw"\n')
@@ -499,6 +506,11 @@ class TestC60PortsAndChamber(UnitCase):
             mod.chamber_cfg()
         self.assertIn("a port number", str(cm.exception))
         self.assertEqual(mod.chamber_cfg(check=False)["port"], "abc")  # check=False: no refusal
+        self.set_jail('openchamber = "OC"\nweb_password = "pw"\nopenchamber_pi_port = true\n')
+        (mod.PRJ.jail / "config" / "OC").write_text("")
+        with self.assertRaises(SystemExit) as cm:
+            mod.chamber_cfg()
+        self.assertIn("openchamber_pi_port", str(cm.exception))
 
     def test_chamber_key_is_missing_or_changes_with_the_file(self):
         f = self.base / "app"
@@ -562,11 +574,19 @@ class TestC61FingerprintRootsIdentityEngineArgs(UnitCase):
             mod.config_root(self.args(config_dir=str(self.base / "nope")))
         self.assertIn("config dir not found", str(cm.exception))
         with self.assertRaises(SystemExit) as cm:
-            mod.claude_root(self.args(config_dir=str(self.base / "nope")))
+            mod.claude_root(self.args(config_dir=str(self.base / "nope"), tool="claude"))
         self.assertIn("claude config dir not found", str(cm.exception))
         with self.assertRaises(SystemExit) as cm:
-            mod.pi_root(self.args(config_dir=str(self.base / "nope")))
+            mod.pi_root(self.args(config_dir=str(self.base / "nope"), tool="pi"))
         self.assertIn("pi config dir not found", str(cm.exception))
+
+    def test_config_dir_names_only_the_config_of_the_agent_the_command_runs(self):
+        self.set_jail()
+        nope = str(self.base / "nope")
+        self.assertIsNone(mod.claude_root(self.args(config_dir=nope)))  # opencode's --config-dir: not Claude Code's
+        self.assertIsNone(mod.pi_root(self.args(config_dir=nope)))
+        self.assertIsNone(mod.config_root(self.args(config_dir=nope, tool="pi")))
+        self.assertEqual(mod.pi_source(self.args(config_dir=nope)), "default ~/.pi/agent")
 
     def test_pi_root_prefers_the_jail_pi_folder(self):
         jail = self.set_jail()
@@ -772,6 +792,7 @@ class TestC64InfoTextAndAudit(UnitCase):
             "engine": {"name": "docker", "version": None, "rootless": None, "chosen_by": "test", "other": None},
             "state": {"dir": "/d", "exists": False, "dirs": []},
             "mounts": {"config_error": None, "config_root": None, "config_source": "default", "config_entries": [],
+                       "configs": [{"tool": "opencode", "root": None, "source": "default", "entries": [], "error": None}],
                        "extra": [], "identity": ["/c/passwd", "/c/group"], "gpu": None},
             "limits": {"error": "[limits] broken"}, "security": ["--read-only"], "env": [],
             "image": {"base": None, "base_in_other_engine": None, "project": None},
@@ -807,7 +828,9 @@ class TestC64InfoTextAndAudit(UnitCase):
                 "opencode": "1.0.0", "plugins": None, "claude_code": None, "pi": None, "pi_packages": []}
         i = self.info(image={"base": base, "base_in_other_engine": None, "project": None})
         i["project"]["tool"] = "pi"
-        i["mounts"].update(config_root="/cfg", config_source="the jail's pi/ folder", config_entries=[])
+        i["mounts"].update(config_root="/cfg", config_source="the jail's pi/ folder", config_entries=[],
+                           configs=[{"tool": "pi", "root": "/cfg", "source": "the jail's pi/ folder", "entries": [],
+                                     "error": None}])
         i["engine"]["version"] = "27"
         t = self.text(i, tool_name="pi")
         self.assertIn("config     /cfg (the jail's pi/ folder), read-only: nothing", t)
@@ -815,8 +838,9 @@ class TestC64InfoTextAndAudit(UnitCase):
         self.assertIn("Claude Code: no, Pi: no", t)
 
     def test_running_containers_show_their_config_currency(self):
-        i = self.info(running=[{"name": "openjail-x-1", "engine": "docker", "tool": "opencode", "role": "server",
-                                "status": "running", "started": "2026-01-01 10:00:00", "current_config": False}])
+        i = self.info(running=[{"name": "openjail-x-1", "engine": "docker", "tools": ["opencode"], "legacy": False,
+                                "role": "server", "status": "running", "started": "2026-01-01 10:00:00",
+                                "current_config": False}])
         self.assertIn("OLDER config: openjail reload", self.text(i))
 
     def test_image_summary_for_base_and_llm_images(self):

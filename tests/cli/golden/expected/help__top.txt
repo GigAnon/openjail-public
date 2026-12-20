@@ -39,8 +39,7 @@ positional arguments:
     export              write the image(s) to a gzipped archive for an air-
                         gapped host
     import              load an archive made by export
-    stop                stop this project's containers (--pi/--claude: that
-                        agent's; NAME: that one)
+    stop                stop this project's container (NAME: that one)
     doctor              check host, Docker, project config and model
                         providers; print fixes
     info                where this project's state, config and image are; what

@@ -8,7 +8,10 @@ rc=0
     "toml": "<WORK>/jail/config/openjail.toml",
     "tool": "claude",
     "workspace": "<WORK>/jail/workspace",
-    "workdir": "/workspace"
+    "workdir": "/workspace",
+    "tools": [
+      "claude"
+    ]
   },
   "engine": {
     "name": "docker",
@@ -27,21 +30,7 @@ rc=0
         "host": "<HOME>/.local/share/openjail/<HASH>/home",
         "container": "/home/openjail",
         "exists": false,
-        "used_by": "opencode"
-      },
-      {
-        "name": "claude-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/claude-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "claude"
-      },
-      {
-        "name": "pi-home",
-        "host": "<HOME>/.local/share/openjail/<HASH>/pi-home",
-        "container": "/home/openjail",
-        "exists": false,
-        "used_by": "pi"
+        "used_by": "all"
       },
       {
         "name": "tmp",
@@ -78,6 +67,36 @@ rc=0
         "container": "/home/openjail/.claude/commands"
       }
     ],
+    "configs": [
+      {
+        "tool": "claude",
+        "root": "<HOME>/.claude",
+        "source": "claude_config_dir / ~/.claude",
+        "entries": [
+          {
+            "host": "<HOME>/.claude/settings.json",
+            "container": "/home/openjail/.claude/settings.json"
+          },
+          {
+            "host": "<HOME>/.claude/CLAUDE.md",
+            "container": "/home/openjail/.claude/CLAUDE.md"
+          },
+          {
+            "host": "<HOME>/.claude/agents",
+            "container": "/home/openjail/.claude/agents"
+          },
+          {
+            "host": "<HOME>/.claude/skills",
+            "container": "/home/openjail/.claude/skills"
+          },
+          {
+            "host": "<HOME>/.claude/commands",
+            "container": "/home/openjail/.claude/commands"
+          }
+        ],
+        "error": null
+      }
+    ],
     "identity": [
       "<HOME>/.cache/openjail/passwd-<uid>-<gid>",
       "<HOME>/.cache/openjail/group-<uid>-<gid>"
@@ -107,6 +126,31 @@ rc=0
     "no-new-privileges",
     "--pull never"
   ],
+  "hardening": {
+    "enabled": true,
+    "deny_credentials": true,
+    "paths": [
+      "/home/openjail/.claude/.credentials.json",
+      "/home/openjail/.claude.json",
+      "/home/openjail/.claude/backups",
+      "/home/openjail/.local/share/opencode/auth.json",
+      "/home/openjail/.local/share/opencode/opencode*.db*",
+      "/home/openjail/.config/opencode/service.json",
+      "/home/openjail/.local/state/opencode/service.json",
+      "/home/openjail/.pi/agent/auth.json",
+      "/home/openjail/.pi/agent/mcp-auth.json"
+    ],
+    "note": "a guardrail against reading a credential file by accident, not a boundary: same user, a script can open it",
+    "harnesses": {
+      "claude": {
+        "covered": true,
+        "detail": "Read and Edit deny rules in the managed settings, /etc/claude-code/managed-settings.json"
+      }
+    },
+    "files": {
+      "claude": "<HOME>/.local/share/openjail/<HASH>/hardening/claude-managed-settings.json"
+    }
+  },
   "image": {
     "base": null,
     "base_in_other_engine": null,
