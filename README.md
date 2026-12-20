@@ -83,7 +83,9 @@ openjail llm status                     # state, loaded model, GPUs, last reques
 
 Then, in the project's opencode config, an OpenAI-compatible provider with `baseURL` =
 `http://host.docker.internal:11435/v1`; the model id is the `[models.<name>]` name. `openjail doctor` checks that
-the jail reaches it. Pause/unload, several instances per host, NVIDIA modes and benchmarks: `llm/README.md`.
+the jail reaches it. A jail with a `[network]` table reaches the server by name instead: `containers =
+["openjail-llm:11435"]` there and `http://openjail-llm:11435/v1` as the `baseURL` (`openjail llm up` prints both lines;
+under Podman the server needs one `openjail llm restart` with this version, see Network). Pause/unload, several instances per host, NVIDIA modes and benchmarks: `llm/README.md`.
 
 ## Offline image
 
@@ -447,8 +449,8 @@ Differences, rootless Podman:
 - Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
 - `host.docker.internal`: when the host also has Docker's `docker0` interface, its address (where the LLM server and
   services set up for Docker jails listen); else `--add-host ...:host-gateway` from Podman 4.7, and on older Podman
-  (Debian 12's 4.3) the host's own address. On a host without docker0 the LLM server cannot be reached from Podman
-  jails yet (open item).
+  (Debian 12's 4.3) the host's own address. On a host without docker0 the LLM server cannot be reached through the
+  host from Podman jails yet (open item); a jail with a `[network]` table reaches it by container name (`containers`).
 - `--restart unless-stopped` (the LLM server) does not survive a reboot unless `podman-restart.service` is enabled
   for your user (`systemctl --user enable podman-restart.service`).
 - Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
@@ -608,6 +610,7 @@ what you list:
 internet = true           # bool only
 lan  = true               # bool, or a list (below)
 host = [11435, "8000-8100", "53/udp"]   # bool, or a list of ports of services on this host
+containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]   # bool, or a list of containers by name
 ```
 
 An empty `[network]` closes everything: no internet, no local network, no host service, no other container, no DNS.
@@ -635,12 +638,38 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   addresses of this host's interfaces, read when the jail starts. A service listening on 127.0.0.1 only is never
   reachable. To reach the LLM server (`openjail llm up`) when it listens on the host's bridge address:
   `host = [11435]`.
-- An empty list means `false`. **`containers`** (other containers, by name) is not there yet: any value but `false`
-  is refused, and other containers are always closed.
+- An empty list means `false`.
+- **`containers = [...]`** opens other containers, by name: `"NAME"` (every port and protocol) or `"NAME:PORTS"` with
+  the same ports syntax as `host` (`"some-db:5432,5433"`, `"name:8000-8100"`, `"dns:53/udp"`). **`containers = true`**
+  opens every container on the networks openjail knows as container networks: the networks the companion is on
+  and the host's container bridges (the subnets that are otherwise closed, see Order). The host stays closed.
+  How a name is reached:
+  - the container must run in this engine when the jail starts: it is looked up with `inspect` first, and the start is
+    refused, before anything starts, when it does not exist, is stopped, or has no network with an address. A container
+    of the **other** engine (Docker's, for a Podman jail, or the reverse) cannot be reached as a container: if it
+    publishes a port on this host, use `host = [PORT]`;
+  - openjail **never modifies** that container. The companion joins a network the container is already on (Docker:
+    `docker network connect` on the companion; Podman: the companion is created on the targets' networks instead of its
+    default one, since a rootless Podman container cannot mix the two and cannot join one later). When the container is
+    on several networks, Docker takes `bridge` if it is on it, else the first by name; Podman the first by name;
+  - the name resolves through the hosts file the jail shares with its companion (no DNS, so it works with nothing
+    else open), and the rule names the address the container had at that moment;
+  - **the address is taken when the jail starts.** A container that restarts can get another one: the rule and the name
+    then point at the old address (at nothing, or at another container). openjail does not rewrite them while the
+    jail runs. It says so: `openjail net status` prints one line per named container (`reachable`, `now has address X`,
+    `gone or stopped`) and a command that finds the jail already running prints a `warning:` line on stderr. `openjail
+    reload` takes the new address. A container started with a fixed address (`--ip`, on a network of its own) never
+    has the problem.
 - **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS (only with `internet = true`); `host`
-  ports; then this host's addresses, the engine's networks and the host's container bridges are **closed**; then `lan`; then `internet`; the rest
+  ports; then this host's addresses are **closed**; the named `containers` are opened; the engine's networks and the host's container bridges are
+  **closed** (opened instead with `containers = true`); then `lan`; then `internet`; the rest
   is refused and counted. So `lan` and `internet` never open this host or another container, whatever their ranges
-  say: a `lan` entry that names this host or a container's address is closed, only `host` opens the host.
+  say: a `lan` entry that names this host or a container's address is closed, only `host` opens the host and only
+  `containers` opens a container.
+- **The LLM server by name.** `containers = ["openjail-llm:11435"]` (the port inside the server's container, which
+  `openjail llm up` prints) and the provider URL `http://openjail-llm:11435/v1`. Under Docker the server is on the
+  default bridge already; under Podman `openjail llm up` puts it on a network of its own (`openjail-llm`), so a server
+  started by an earlier version needs `openjail llm restart` once.
 - **`openjail net status`** prints what the table opens and, while the jail runs, the companion's rules with their
   packet counters (what each opening let through, how much was refused). Not running: it says so; a jail that
   started without the table: it says it is on the engine's network and that `openjail reload` applies the table.
@@ -659,19 +688,20 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   removing or changing the table takes `openjail reload`.
 - **Without the table** a start prints one warning line saying the jail's outbound traffic is open. A later version
   will close it by default.
-- **Not there yet:** `containers`, the connection log, openings while the jail runs, rules by domain name.
+- **Not there yet:** the connection log, openings while the jail runs, rules by domain name.
 - **What was checked.** The rule syntax and the mechanism (companion, jail joining its namespace, rules the jail
   cannot read or change, a rule added while it runs) on rootful Docker 29 and rootless Podman 5.4 (Debian 13) with
   `tests/net/probe.sh`. This code, the openings and the facts it reads were checked against a fake engine only, not
-  yet on a real one; the generated rules were loaded in a throwaway network namespace. Not checked: Debian 12's
-  Podman 4.3, Docker 20.10.
+  yet on a real one; the generated rules were loaded in a throwaway network namespace. **`containers` in particular
+  was checked against the fake engine only**: no real Docker or Podman has joined a companion to a target's network
+  with this code yet. Not checked: Debian 12's Podman 4.3, Docker 20.10.
 
 ## Limits
 
 - No user-level config file for privileged per-project settings.
 - `gc` does not prune old base images (`podman rmi` / `docker rmi openjail/opencode:<ver>`).
 - Rootless Podman: `openjail web` is not reachable from the host; without a `docker0` interface Podman jails cannot
-  reach the LLM server yet.
+  reach the LLM server through the host (by container name they can, with a `[network]` table).
 - Docker: the default bridge network is shared by every container on it (audit R3/R5); the `docker` group is
   root-equivalent on the host (audit `+sock`): rootless Podman avoids both.
 - Known issues: a baked plugin also listed in your own `opencode.jsonc` loads twice (keep it in one place); offline,

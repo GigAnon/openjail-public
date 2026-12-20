@@ -9,14 +9,17 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
   version [-f T]                 Client/Server version
   info [-f T]                    engine info (docker: ServerVersion, SecurityOptions, ...; podman: host.security...)
   ps [-a] [-q] [-f F]... [--format T]
-  inspect [-f T] [--type T] NAME|ID...        containers first, then images. A running container's network "bridge"
+  inspect [-f T] [--type T] NAME|ID...        containers first, then images (--type container: containers only;
+                                 --type image: images only). A running container's network "bridge"
                                  reports IPAddress, IPPrefixLen (16) and Gateway ("172.17.0.1"): what openjail's
                                  network facts read (net_facts); a stopped one has an empty IPAddress
   image inspect [-f T] REF...
   image ls|images [-a] [-q] [-f F]... [--format T] [REF...]
   image rm|rmi [-f] REF...
   run [options] IMAGE [CMD...]   --network container:NAME needs that container running (inspect then reports the
-                                 mode and no network of its own); -d adds a running container; foreground records an exited one (removed with --rm);
+                                 mode and no network of its own); --network NAME (repeatable) puts the container on
+                                 those created networks (see network create), each with an address; without a named
+                                 network it keeps the single "bridge" one; -d adds a running container; foreground records an exited one (removed with --rm);
                                  the command is NOT executed. Options: see RUN_BOOL / RUN_VAL below.
   start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted
   rm [-f] NAME...
@@ -31,11 +34,22 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
   load [-i FILE] [-q]            reads a fake archive from FILE or stdin
   build ...                      logs and succeeds (registers no image)
   port NAME [PRIVATE]
-  network inspect [-f T] NAME... (bridge, host, none)
+  network inspect [-f T] NAME... (bridge, host, none, and the created ones)
+  network create [--label K=V] [--subnet S] NAME      state "networks"; an existing name is an error
+  network exists NAME            podman only (docker has no such command: exit 2); rc 0 when it exists, else 1
+  network connect NET CONTAINER  adds the network, with the next free address of its subnet; running or not
+  network rm|remove [-f] NAME... a network a container is on is an error
+  network ls [-q] [-f F]... [--format T]       filters: label=K[=V], name=REGEX
   volume create [--label K=V] [-d D] [NAME]
   volume inspect [-f T] NAME...
   volume ls [-q] [-f F]... [--format T]
   volume rm [-f] NAME...
+
+Networks: a container's "networks" state key ({"appnet": {"IPAddress": "172.20.0.3", "IPPrefixLen": 16, "Gateway":
+"172.20.0.1"}}, any field optional) sets what inspect reports under .NetworkSettings.Networks, in place of the single
+"bridge" one; IPAddress is empty while the container is stopped. "networks" at the top of the state lists the created
+networks: {"name": {"labels": {}, "subnet": "172.20.0.0/16"}}. A container started with `--network NAME` or joined
+with `network connect` gets an address from the subnet (the first free host number from .2).
 
 Env: FAKE_ENGINE_LOG (append one line per call), FAKE_ENGINE_STATE (JSON state, see README.md),
 FAKE_ENGINE_STATE_PODMAN (when run as podman: its own state file, so the two engines can hold different containers),
@@ -44,6 +58,8 @@ FAKE_ENGINE_SECCOMP (Podman's reported seccomp profile path; default /usr/share/
 import datetime
 import fnmatch
 import hashlib
+import ipaddress
+import itertools
 import json
 import os
 import re
@@ -272,12 +288,12 @@ def check_filter(f, allowed):
 # ---- state ----------------------------------------------------------------------------------------------------------
 
 def load_state():
-    st = {"containers": [], "images": {}, "exec": [], "fail": [], "volumes": {}}
+    st = {"containers": [], "images": {}, "exec": [], "fail": [], "volumes": {}, "networks": {}}
     if PATH_STATE and os.path.exists(PATH_STATE):
         with open(PATH_STATE) as f:
             loaded = json.load(f)
         st.update(loaded)
-    for k, v in (("containers", []), ("images", {}), ("exec", []), ("fail", []), ("volumes", {})):
+    for k, v in (("containers", []), ("images", {}), ("exec", []), ("fail", []), ("volumes", {}), ("networks", {})):
         st.setdefault(k, v)
     return st
 
@@ -332,6 +348,47 @@ def joined_netns(c):
     return str((c.get("host_config") or {}).get("NetworkMode", "")).startswith("container:")
 
 
+def container_networks(c):
+    """.NetworkSettings.Networks: none when the container joined another's namespace; the "networks" state key when
+    set; else the single default bridge."""
+    if joined_netns(c):
+        return {}
+    if "networks" not in c:
+        return {"bridge": {"IPAddress": container_ip(c), "IPPrefixLen": 16, "Gateway": "172.17.0.1"}}
+    out = {}
+    for n, info in c["networks"].items():
+        info = dict(info or {})
+        info.setdefault("IPPrefixLen", 16)
+        info.setdefault("Gateway", "")
+        if not c["running"]:
+            info["IPAddress"] = ""
+        else:
+            info.setdefault("IPAddress", "")
+        out[n] = info
+    return out
+
+
+def next_address(name):
+    """The first free host address (from .2) of network `name`'s subnet."""
+    net = ipaddress.ip_network(ST["networks"][name]["subnet"])
+    used = {(c.get("networks") or {}).get(name, {}).get("IPAddress") for c in ST["containers"]}
+    for h in itertools.islice(net.hosts(), 1, None):
+        if str(h) not in used:
+            return str(h), net.prefixlen, str(next(net.hosts()))
+    raise err(f"no free address in {name}")
+
+
+def attach(c, name, connect=False):
+    """Put container c on created network `name`. `network connect` on a container that has none of its own listed
+    keeps its default bridge; `run --network NAME` replaces it."""
+    if "networks" not in c:
+        c["networks"] = {"bridge": {"IPAddress": container_ip(c), "IPPrefixLen": 16, "Gateway": "172.17.0.1"}} if connect else {}
+    if name in c["networks"]:
+        raise err(f"container {c['name']} is already connected to network {name}")
+    ip, plen, gw = next_address(name)
+    c["networks"][name] = {"IPAddress": ip, "IPPrefixLen": plen, "Gateway": gw}
+
+
 def container_object(c):
     ref = find_image(c["image"])
     return {
@@ -340,7 +397,7 @@ def container_object(c):
         "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"], "User": c.get("user", "")},
         "State": {"Status": container_state(c), "Running": c["running"], "ExitCode": 0, "StartedAt": c["created"]},
         # a container that joined another's network namespace (run --network container:NAME) has no network of its own
-        "NetworkSettings": {"Ports": c["ports"], "Networks": {} if joined_netns(c) else {"bridge": {"IPAddress": container_ip(c), "IPPrefixLen": 16, "Gateway": "172.17.0.1"}}},
+        "NetworkSettings": {"Ports": c["ports"], "Networks": container_networks(c)},
         "Mounts": c["mounts"],
         "HostConfig": c.get("host_config", {}),  # state key "host_config": the parts of HostConfig openjail reads
     }
@@ -437,8 +494,11 @@ def cmd_inspect(args, images_only=False):
     if not pos:
         raise unsupported("inspect without a name")
     objs = []
+    kind = f.get("--type")
+    if kind not in (None, "container", "image"):
+        raise unsupported(f"inspect --type {kind}")
     for name in pos:
-        if images_only:
+        if images_only or kind == "image":
             ref = find_image(name)
             if ref is None:
                 raise Rc(1, f"Error: No such image: {name}")
@@ -448,9 +508,9 @@ def cmd_inspect(args, images_only=False):
         if c is not None:
             objs.append(container_object(c))
             continue
-        ref = find_image(name)
+        ref = find_image(name) if kind is None else None
         if ref is None:
-            raise Rc(1, f"Error: No such object: {name}")
+            raise Rc(1, f"Error: No such {kind or 'object'}: {name}")
         objs.append(image_object(ref))
     return emit(objs, f.get("--format"))
 
@@ -544,9 +604,10 @@ def cmd_run(args):
             "--pids-limit", "--shm-size", "--device", "--gpus", "--add-host", "--ulimit", "--group-add", "--userns",
             "--tmpfs", "--hostname", "--restart", "--platform", "--log-driver", "--stop-signal", "--env-file",
             "--cgroupns", "--ipc", "--pid", "--dns", "--runtime", "--sysctl", "--oom-score-adj", "--cidfile",
-            "--stop-timeout", "--health-cmd", "--annotation", "--label-file", "--mount"}
+            "--stop-timeout", "--health-cmd", "--annotation", "--label-file", "--mount", "--log-opt"}
     multi = {"--label", "--env", "--volume", "--publish", "--cap-drop", "--cap-add", "--security-opt", "--device",
-             "--add-host", "--ulimit", "--group-add", "--tmpfs", "--dns", "--sysctl", "--annotation", "--mount"}
+             "--add-host", "--ulimit", "--group-add", "--tmpfs", "--dns", "--sysctl", "--annotation", "--mount",
+             "--network", "--log-opt"}
     short = {"d": "--detach", "i": "--interactive", "t": "--tty", "e": "--env", "v": "--volume", "p": "--publish",
              "w": "--workdir", "u": "--user", "l": "--label", "h": "--hostname", "m": "--memory"}
     f, pos = parse(args, bools=bools, vals=vals, multi=multi, short=short, stop_at_pos=True)
@@ -585,12 +646,18 @@ def cmd_run(args):
          "ports": ports, "env": env, "mounts": mounts, "created": now()}
     if f.get("--rm"):
         c["rm"] = True
-    net = f.get("--network") or ""
-    if net.startswith("container:"):
-        other = find_container(net.split(":", 1)[1])
-        if other is None or not other["running"]:
-            raise Rc(125, err(f"No such container: {net.split(':', 1)[1]}").msg)
-        c["host_config"] = {"NetworkMode": f"container:{other['id']}"}
+    nets = f.get("--network") or []
+    named = [n for n in nets if not n.startswith(("container:", "pasta", "slirp4netns", "private")) and n not in BUILTIN_NETWORKS]
+    for n in nets:
+        if n.startswith("container:"):
+            other = find_container(n.split(":", 1)[1])
+            if other is None or not other["running"]:
+                raise Rc(125, err(f"No such container: {n.split(':', 1)[1]}").msg)
+            c["host_config"] = {"NetworkMode": f"container:{other['id']}"}
+    for n in named:
+        if n not in ST["networks"]:
+            raise Rc(125, ("Error: network not found: " if PODMAN else "docker: Error response from daemon: network ") + f"{n}" + ("" if PODMAN else " not found"))
+        attach(c, n)
     if not (f.get("--rm") and not detach):  # foreground --rm: the command is not run, so nothing is kept
         ST["containers"].append(c)
     return c["id"] + "\n" if detach else ""
@@ -710,6 +777,7 @@ def cmd_port(args):
     return out
 
 
+BUILTIN_NETWORKS = ("bridge", "host", "none", "default")
 NETWORKS = {
     "bridge": {"Name": "bridge", "Driver": "bridge", "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}},
     "host": {"Name": "host", "Driver": "host", "IPAM": {"Config": []}},
@@ -717,16 +785,83 @@ NETWORKS = {
 }
 
 
+def network_object(n):
+    if n in NETWORKS:
+        return NETWORKS[n]
+    net = ipaddress.ip_network(ST["networks"][n]["subnet"])
+    return {"Name": n, "Driver": "bridge", "Labels": ST["networks"][n].get("labels") or {},
+            "IPAM": {"Config": [{"Subnet": str(net), "Gateway": str(next(net.hosts()))}]}}
+
+
 def cmd_network(args):
-    if not args or args[0] != "inspect":
-        raise unsupported(f"network {args[0] if args else ''}")
-    f, pos = parse(args[1:], vals={"--format"}, short={"f": "--format"})
-    objs = []
-    for n in pos:
-        if n not in NETWORKS:
-            raise err(f"No such network: {n}")
-        objs.append(NETWORKS[n])
-    return emit(objs, f.get("--format"))
+    if not args:
+        raise unsupported("network without a command")
+    sub, rest = args[0], args[1:]
+    nets = ST["networks"]
+    if sub == "inspect":
+        f, pos = parse(rest, vals={"--format"}, short={"f": "--format"})
+        objs = []
+        for n in pos:
+            if n not in NETWORKS and n not in nets:
+                raise err(f"No such network: {n}")
+            objs.append(network_object(n))
+        return emit(objs, f.get("--format"))
+    if sub == "create":
+        f, pos = parse(rest, vals={"--label", "--subnet"}, multi={"--label"})
+        if len(pos) != 1:
+            raise unsupported("network create form")
+        n = pos[0]
+        if n in nets or n in NETWORKS:
+            raise err(f"network with name {n} already exists")
+        labels = dict(spec.partition("=")[::2] for spec in f.get("--label", []))
+        nets[n] = {"labels": labels, "subnet": f.get("--subnet") or f"172.{20 + len(nets)}.0.0/16"}
+        return n + "\n"
+    if sub == "exists":
+        if not PODMAN:
+            raise unsupported("network exists (docker has no such command)")
+        _, pos = parse(rest)
+        if len(pos) != 1:
+            raise unsupported("network exists form")
+        if pos[0] not in nets and pos[0] not in NETWORKS:
+            raise Rc(1)
+        return ""
+    if sub == "connect":
+        _, pos = parse(rest)
+        if len(pos) != 2:
+            raise unsupported("network connect form")
+        if pos[0] not in nets:
+            raise err(f"network {pos[0]} not found")
+        attach(require_container(pos[1]), pos[0], connect=True)
+        return ""
+    if sub in ("rm", "remove"):
+        _, pos = parse(rest, bools={"--force"}, short={"f": "--force"})
+        out = ""
+        for n in pos:
+            if n not in nets:
+                raise err(f"network {n} not found")
+            if any(n in (c.get("networks") or {}) for c in ST["containers"]):
+                raise err(f"network {n} has active endpoints")
+            del nets[n]
+            out += n + "\n"
+        return out
+    if sub in ("ls", "list"):
+        f, _ = parse(rest, bools={"--quiet"}, vals={"--filter", "--format"}, multi={"--filter"},
+                     short={"q": "--quiet", "f": "--filter"})
+        names = []
+        for n in [*NETWORKS, *nets]:
+            ok = True
+            for spec in f.get("--filter", []):
+                k, val = check_filter(spec, ("label", "name"))
+                ok = ok and (label_ok((nets.get(n) or {}).get("labels") or {}, val) if k == "label" else bool(re.search(val, n)))
+            if ok:
+                names.append(n)
+        if f.get("--quiet"):
+            return emit([], None, short=names)
+        if f.get("--format") is None:
+            return "NETWORK ID\tNAME\tDRIVER\n" + "".join(f"{n}\t{n}\t{network_object(n)['Driver']}\n" for n in names)
+        return emit([{"Name": n, "Driver": network_object(n)["Driver"], "Labels": (nets.get(n) or {}).get("labels") or {}}
+                     for n in names], f["--format"])
+    raise unsupported(f"network {sub}")
 
 
 def cmd_volume(args):

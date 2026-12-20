@@ -4,7 +4,9 @@
 # It needs bash, timeout and getent only, and changes nothing.
 #
 # usage: jail-check.sh [TARGET ...]
-#   TARGET: host:PORT (this host, as the jail sees it) or ADDRESS:PORT (anything else: a LAN device, a container)
+#   TARGET: host:PORT (this host, as the jail sees it) or ADDRESS:PORT (anything else: a LAN device, a container);
+#           a container NAME:PORT works too when the project's [network] table lists it in `containers` (the name
+#           resolves through the hosts file the jail shares with its companion, with no DNS)
 # Always tried: name resolution, and the internet by address and by name.
 #
 # Each line says what happened to one TCP connection:

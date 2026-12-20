@@ -1,8 +1,9 @@
 # Outbound network filtering per jail: audit and plan (no code yet)
 
-Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 and 2 of "Order of work" are
+Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1, 2 and 3 of "Order of work" are
 implemented (the `openjail/net` image and the companion; the `internet`, `lan` and `host` openings, DNS and `net
-status`); the rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
+status`; `containers`, by name); step 3 departs from the plan below in two ways (see "Implemented so far (step 3)")
+and was checked against the fake engine only; the rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
 (section "Probe").
 
 ## Goal
@@ -319,11 +320,61 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   jail is its gateway (as the probe saw) in every setup. A local network on public address ranges is opened by `internet = true`
   (or by a `lan` list entry that names it), not by `lan = true`.
 
+## Implemented so far (step 3)
+
+- `[network] containers`: `false` (default), `true`, or a list of `NAME` / `NAME:PORTS` (ports as for `host`, `/udp`
+  included; no ports: every port and protocol). A name is `[a-zA-Z0-9][a-zA-Z0-9_.-]*`. Bad values: one line naming the
+  key, with an example. `info` (text and `--json`), `net_opens`, audit R3 and the `claude` refusal carry it.
+- `net_targets(cfg)`, before anything starts (in `run_args`, with the other checks): one `inspect --type container`
+  per name. Refused, in one line: no such container in this engine (when the other engine has one: it runs under the
+  other engine and cannot be reached as a container, use `host = [PORT]`), not running, no network with an address (for
+  `openjail-llm`: `openjail llm restart` with this version puts it on one). One network and address per target: Docker
+  takes `bridge` when the target is on it, else the first network by name; Podman the first by name.
+- The companion joins the targets' networks. Docker: created on the default bridge as before; after it started and
+  before the facts are read, `network connect NET <companion>` for each target network other than `bridge` (a failure
+  removes the companion and stops the start). Podman: with targets, created with one `--network NAME` per distinct target
+  network instead of the default one (a rootless Podman container cannot mix the two, nor join one later); without
+  targets, or with `containers = true`, nothing changes. Each target adds `--add-host NAME:IP` to the companion (the
+  jail shares its hosts file: the name resolves with no DNS) and the companion carries the label
+  `openjail.net.targets=name=ip,name=ip`.
+- The rules: after the host's two drops and before the engine networks' drop, one `ip daddr IP [tcp|udp dport { ... }]
+  counter accept comment "container NAME"` per entry (`ip6 daddr` for an IPv6 address). `containers = true` turns the
+  engine networks' drop into an accept of the same sets (the host stays closed). `net_rules` stays pure: the targets
+  travel in `facts["targets"]`; under `--dry-run` a comment says they are read at start. Every shape was loaded with
+  `nft -f` in a throwaway network namespace (syntax only).
+- Stale addresses are reported, not fixed. `net status` prints one line per recorded target (`reachable rule in
+  place`, `now has address NEW (the rule and the name still point at OLD)`, `gone or stopped`); a command that finds
+  the jail running (`start_server`) prints the same as a `warning:` on stderr, only when something is stale, with no
+  engine call when the companion has no label and none when there is no companion. `openjail reload` takes the new
+  address.
+- `openjail llm`: under Podman, `up` puts the server on the named network `openjail-llm` (`network exists`, else
+  `network create --label openjail=1`; a failure is a warning and the server starts as before; `-p` unchanged;
+  `--dry-run` prints the commands). Docker: unchanged (the default bridge). The summary prints
+  `http://openjail-llm:<container port>/v1` and the `containers = [...]` entry. A server that is running is not
+  touched until `openjail llm restart` (the network is not part of `llm_fp`). `uninstall` lists and removes the
+  `openjail-llm` network (when it carries the label) in each engine, after the containers.
+- Two departures from the plan above: (a) no dedicated "link" network per target. The companion joins a network the
+  target is already on, so no container is ever modified; the one exception is the LLM server under Podman, which
+  openjail runs itself and puts on its own named network. (b) Stale addresses are detected and reported, not rewritten in
+  the companion while the jail runs.
+- Checked against the fake engine (`tests/cli/test_network_containers.py`, the rule shapes in
+  `test_network_rules.py`); the fake gained `network create|exists|connect|rm|ls`, per-container networks and repeated
+  `--network`.
+- Not done / not verified: nothing here ran on a real Docker or Podman. Assumed, not seen: the field names of
+  `inspect` (`.State.Running`, `.NetworkSettings.Networks.<net>.IPAddress`) for a user-network container on both
+  engines and for a rootless Podman container on its default network (taken to have none); repeated `--network` on one
+  Podman `run`, together with `--add-host` and `--userns keep-id`; `network connect` on a running container under Docker;
+  `--add-host NAME:IP` with an IPv6 address; `podman network exists`; the jail resolving the name from the shared hosts
+  file under both engines; a companion on a user network under Docker (its resolver, 127.0.0.11, stays closed by the
+  first rule). Not done: names that resolve to several addresses, a container that is on no network the companion can
+  join (refused), live rewriting of the rules, `doctor` lines for `containers`, `containers = true` on rootless Podman
+  (the companion's own networks are the default one: only the host's container bridges are known).
+
 ## Order of work (after the probe)
 
 1. The `openjail/net` image; companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
 2. `internet`, `lan`, `host` rules; DNS; `net status`; `info`, `doctor`, `audit`.
-3. `containers`: lookup by name, then links, the LLM server first.
+3. `containers`: lookup by name, then links, the LLM server first. Done, without the links (see "Implemented so far (step 3)").
 4. Logs: listener, file, `net log`, rotation.
 5. Command-line rules (`--net`, `--net-only`).
 6. Later batch: openings at run time (`net allow`); rules by domain; deny as the default without a table.

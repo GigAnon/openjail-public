@@ -102,14 +102,18 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 ### Network
 - **`[network]` table: outbound traffic closed, then opened as listed.** With the table in `openjail.toml`, nothing
   leaves the jail (internet, local network, host services, other containers, DNS) except what `internet = true`,
-  `lan` (`true` or a list of addresses, ranges and ports) and `host` (`true` or a list of ports) open; this host and
+  `lan` (`true` or a list of addresses, ranges and ports), `host` (`true` or a list of ports) and `containers` (`true`
+  or a list of container names, optionally with ports: `["openjail-llm:11435", "some-db:5432"]`) open; this host and
   other containers are closed ahead of `lan` and `internet`. DNS is opened only with `internet = true`. A second
   container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the
   agents' reach. `openjail net status` shows what is open and the rules with their counters. `openjail claude` needs
-  `internet = true`. `containers` and the connection log are not in this version (refused). Without the table
+  `internet = true`. A named container must run in the same engine; openjail never modifies it: the companion joins a
+  network it is already on (Docker: `network connect`; Podman: created on the targets' networks), the name resolves
+  through the hosts file, and the address is taken at start (`net status` and a warning say when it moved:
+  `openjail reload`). The connection log is not in this version (refused). Without the table
   nothing changes, except one warning line at each start saying that outbound traffic is open (a later version
   closes it by default). Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
-  engine end to end. README, "Network: closing outbound traffic".
+  engine end to end (`containers`: fake engine only). README, "Network: closing outbound traffic".
 - `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
 
 ### Image
@@ -161,7 +165,9 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   configs when convenient. opencode's web login is still user `opencode` (its server's user).
 - To keep a telemetry or update check you relied on, set its variable in `[env]` (for example `DO_NOT_TRACK = ""`);
   Claude Code's switch is also in its managed settings, so it stays off there.
-- `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`.
+- `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`. Podman users also run
+  `openjail llm restart` once to put the server on the `openjail-llm` network, which is what makes it reachable by name
+  (`containers = ["openjail-llm:11435"]`) from a jail with a `[network]` table.
 - One container per project: nothing to prepare. The first start of each project stops its old containers and merges
   its homes; logins are kept. If the image holds opencode and Pi and you use OpenChamber, add `openchamber_pi_port`
   to `openjail.toml` first. A Pi OpenChamber instance left running from before needs `openjail reload`.
@@ -170,4 +176,5 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 
 ## Known issues
 
-- Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` yet.
+- Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` through the host yet; a jail with a `[network]`
+  table reaches it by container name.

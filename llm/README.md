@@ -26,6 +26,15 @@ still read (with a note) until the first push. Under rootless Podman the volume 
 opencode provider (OpenAI-compatible): `baseURL` = `http://host.docker.internal:11435/v1` in a jail; the model id is the
 `[models.<name>]` name.
 
+A jail whose project has a `[network]` table (outbound closed, see the main README) reaches the server by container
+name instead: `containers = ["openjail-llm:11435"]` in that table and `baseURL` = `http://openjail-llm:11435/v1`.
+`openjail llm up` prints both lines (the port is the one inside the container; with `[instances]` there is one line
+per instance). The server's published ports stay as they are. Under Docker the server is on the default bridge, where
+a Docker jail's companion already is. Under rootless Podman, `up` puts the server on a network of its own,
+`openjail-llm` (created when missing, removed by `uninstall`): a server started by an older version keeps running as it
+is, without that network, until `openjail llm restart`. If the network cannot be created, `up` warns and starts the
+server as before; jails then cannot reach it by name.
+
 ## Layout
 
 | Path | What |
@@ -117,7 +126,8 @@ tell this apart from a gate that does not answer, and give the rule:
 forces one). Under rootless Podman the container runs with `--userns=keep-id`, `gpu = "amd"` needs the crun runtime and your own access to /dev/kfd (as for jails; `openjail doctor` checks),
 and `gpu = "nvidia"` (Docker's runtime) is refused: use `nvidia-host` or `nvidia-cdi`. Podman jails reach the server
 through the host's docker0 address, so `bind = ["docker0"]` needs Docker installed alongside for now; a Podman-only
-host is an open item. The restart policy survives a reboot only with `systemctl --user enable
+host is an open item (a jail with a `[network]` table does not need it: `containers = ["openjail-llm:11435"]`
+reaches the server on its own network, see above). The restart policy survives a reboot only with `systemctl --user enable
 podman-restart.service`. Measured on 2x RX 7900 XTX: same `bench` results as under Docker.
 
 ## GPU checks

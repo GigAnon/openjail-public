@@ -200,16 +200,19 @@ class Info(NetCase):
 
     def test_closed(self):
         self.table()
-        self.assertEqual(self.info(), {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False})
+        self.assertEqual(self.info(), {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False,
+                                       "containers": False})
 
     def test_filtered_json_keeps_the_entries_as_written(self):
         self.table('internet = true\nlan = ["10.0.0.0/8:22,443", "192.168.1.0/24"]\nhost = [11435, "8000-8100"]')
         self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": True,
-                                       "lan": ["10.0.0.0/8:22,443", "192.168.1.0/24"], "host": ["11435", "8000-8100"]})
+                                       "lan": ["10.0.0.0/8:22,443", "192.168.1.0/24"], "host": ["11435", "8000-8100"],
+                                       "containers": False})
 
     def test_filtered_booleans(self):
         self.table("lan = true\nhost = true")
-        self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": False, "lan": True, "host": True})
+        self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": False, "lan": True, "host": True,
+                                       "containers": False})
 
     def test_text_says_what_is_open(self):
         self.table('internet = true\nlan = ["10.0.0.5:443"]\nhost = [11435]')

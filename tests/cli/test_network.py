@@ -265,20 +265,21 @@ class ClaudeCode(NetCase):
 
 
 class Config(NetCase):
-    def test_containers_is_refused_not_ignored(self):
-        for value in ("true", '["openjail-llm"]'):
+    def test_a_bad_containers_value_is_refused_naming_the_key(self):
+        for value in ('"openjail-llm"', "5", '["-db"]', '["db:0"]', '["db:x"]'):
             with self.subTest(value=value):
                 toml = self.jail / "config" / "openjail.toml"
                 keep = toml.read_text()
                 self.table(f"containers = {value}")
                 r = self.oj("serve")
                 self.assertEqual(r.returncode, 1)
-                self.assertIn("[network] containers in openjail.toml: only `false` in this version", r.stderr)
+                self.assertIn("[network] containers in openjail.toml", r.stderr)
                 self.assertEqual(self.runs(), [])
                 toml.write_text(keep)
 
     def test_a_bad_value_is_refused_naming_its_key(self):
-        for table, key in (("internet = 1", "internet"), ('lan = "10.0.0.0/8"', "lan"), ("host = [0]", "host")):
+        for table, key in (("internet = 1", "internet"), ('lan = "10.0.0.0/8"', "lan"), ("host = [0]", "host"),
+                           ('containers = ["a:0"]', "containers")):
             with self.subTest(table=table):
                 toml = self.jail / "config" / "openjail.toml"
                 keep = toml.read_text()
@@ -326,7 +327,8 @@ class Config(NetCase):
         r = self.oj("info")
         self.assertIn("network    outbound closed ([network] table)", r.stdout)
         j = json.loads(self.oj("info", "--json").stdout)
-        self.assertEqual(j["network"], {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False})
+        self.assertEqual(j["network"], {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False,
+                                  "containers": False})
 
     def test_info_does_not_count_the_companion_as_a_container(self):
         self.table()

@@ -230,6 +230,23 @@ host = [11435, "53/udp"]
 args = ["serve"]
 
 [[case]]
+name = "network__containers"
+toml = """
+[network]
+host = [22]
+containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]
+"""
+args = ["serve"]
+
+[[case]]
+name = "network__containers_all"
+toml = """
+[network]
+containers = true
+"""
+args = ["serve"]
+
+[[case]]
 name = "network__status"
 toml = """
 [network]

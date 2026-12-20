@@ -41,14 +41,16 @@ class Parser(Base):
         self.assertIsNone(self.mod.net_cfg())
 
     def test_empty_table_opens_nothing(self):
-        self.assertEqual(self.cfg(), {"internet": False, "lan": False, "host": False})
+        self.assertEqual(self.cfg(), {"internet": False, "lan": False, "host": False, "containers": False})
 
     def test_empty_lists_mean_false(self):
-        self.assertEqual(self.cfg(lan=[], host=[]), {"internet": False, "lan": False, "host": False})
+        self.assertEqual(self.cfg(lan=[], host=[], containers=[]),
+                         {"internet": False, "lan": False, "host": False, "containers": False})
 
     def test_booleans(self):
-        self.assertEqual(self.cfg(internet=True, lan=True, host=True), {"internet": True, "lan": True, "host": True})
-        self.assertEqual(self.cfg(containers=False)["internet"], False)
+        self.assertEqual(self.cfg(internet=True, lan=True, host=True, containers=True),
+                         {"internet": True, "lan": True, "host": True, "containers": True})
+        self.assertEqual(self.cfg(containers=False)["containers"], False)
 
     def test_lan_entries(self):
         got = self.cfg(lan=["192.168.1.0/24", "10.0.0.5", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.7:8000-8100",
@@ -59,6 +61,21 @@ class Parser(Base):
             ("10.0.0.53/32", [(53, 53)], "udp"), ("fd00::/8", None, "tcp"), ("fd00::1/128", [(443, 443)], "tcp"),
             ("fd00::2/128", None, "tcp")])
         self.assertEqual(got[0]["text"], "192.168.1.0/24")  # as written, for info
+
+    def test_containers_entries(self):
+        got = self.cfg(containers=["openjail-llm:11435", "some-db:5432,5433", "cache", "a.b_c-1:8000-8100", "dns:53/udp"])["containers"]
+        self.assertEqual([(e["text"], e["name"], e["ports"], e["proto"]) for e in got], [
+            ("openjail-llm:11435", "openjail-llm", [(11435, 11435)], "tcp"),
+            ("some-db:5432,5433", "some-db", [(5432, 5432), (5433, 5433)], "tcp"),
+            ("cache", "cache", None, "tcp"), ("a.b_c-1:8000-8100", "a.b_c-1", [(8000, 8100)], "tcp"),
+            ("dns:53/udp", "dns", [(53, 53)], "udp")])
+
+    def test_containers_true_false_and_empty(self):
+        self.assertIs(self.cfg(containers=True)["containers"], True)
+        self.assertIs(self.cfg(containers=False)["containers"], False)
+        self.assertIs(self.cfg(containers=[])["containers"], False)
+        self.mod.PRJ = types.SimpleNamespace(cfg={"network": {}})
+        self.assertIs(self.mod.net_cfg()["containers"], False)
 
     def test_lan_host_bits_are_masked(self):
         self.assertEqual(str(self.cfg(lan=["10.0.0.5/8"])["lan"][0]["net"]), "10.0.0.0/8")
@@ -97,8 +114,18 @@ class Parser(Base):
             ({"host": [True]}, "[network] host", "each entry is a port number"),
             ({"host": [1.5]}, "[network] host", "each entry is a port number"),
             ({"host": ["53/sctp"]}, "[network] host", "must be tcp or udp"),
-            ({"containers": True}, "[network] containers", "only `false`"),
-            ({"containers": ["openjail-llm"]}, "[network] containers", "only `false`"),
+            ({"containers": "openjail-llm"}, "[network] containers", "containers = true"),
+            ({"containers": 5}, "[network] containers", "containers = true"),
+            ({"containers": [5]}, "[network] containers", "each entry is a string"),
+            ({"containers": [""]}, "[network] containers", "each entry is a string"),
+            ({"containers": ["-db"]}, "[network] containers", "is not a container name"),
+            ({"containers": ["some db"]}, "[network] containers", "is not a container name"),
+            ({"containers": [":5432"]}, "[network] containers", "is not a container name"),
+            ({"containers": ["db:"]}, "[network] containers", "ports are numbers"),
+            ({"containers": ["db:0"]}, "[network] containers", "ports go from 1 to 65535"),
+            ({"containers": ["db:80-9"]}, "[network] containers", "ports go from 1 to 65535"),
+            ({"containers": ["db:http"]}, "[network] containers", "ports are numbers"),
+            ({"containers": ["db:53/icmp"]}, "[network] containers", "must be tcp or udp"),
             ({"log": "all"}, "[network] log", "not in this version yet"),
             ({"log_max_mib": 16}, "[network] log_max_mib", "not in this version yet"),
         ]
@@ -109,7 +136,7 @@ class Parser(Base):
                 self.assertIn(text, msg)
                 self.assertNotIn("\n", msg)
                 self.assertIn("openjail.toml", msg)
-                if "each entry" not in msg and "only `false`" not in msg and "not in this version" not in msg:
+                if "each entry" not in msg and "not in this version" not in msg:
                     self.assertIn("e.g.", msg)
 
     def test_an_unbracketed_ipv6_address_is_an_address_not_ports(self):
@@ -122,6 +149,9 @@ class Parser(Base):
         full = self.cfg(internet=True, lan=["10.0.0.5:443"], host=[11435])
         self.assertEqual(self.mod.net_opens(full), ["internet", "lan 10.0.0.5:443", "host ports 11435"])
         self.assertEqual(self.mod.net_opens(self.cfg(lan=True, host=True)), ["lan (all private ranges)", "host (all ports)"])
+        self.assertEqual(self.mod.net_opens(self.cfg(containers=["openjail-llm:11435", "cache"])),
+                         ["containers openjail-llm:11435, cache"])
+        self.assertEqual(self.mod.net_opens(self.cfg(containers=True)), ["containers (all)"])
 
     def test_net_internet(self):
         self.assertTrue(self.mod.net_internet(None))
@@ -261,6 +291,84 @@ class Rules(Base):
                 text = self.mod.net_rules(self.cfg(**table), facts)
                 self.assertNotIn("{ }", text)
                 self.assertNotIn("{  }", text)
+
+
+class Targets(Base):
+    """The named containers (facts["targets"], what net_targets resolved): their accepts sit between the host's drops and
+    the engine networks' drop."""
+
+    def targets(self, table, *found):
+        cfg = self.cfg(**table)
+        by = {e["text"]: e for e in cfg["containers"]} if isinstance(cfg["containers"], list) else {}
+        return cfg, [{"name": n, "network": "bridge", "ip": ip, "entry": by[t]} for t, n, ip in found]
+
+    def body(self, table, *found, facts=FACTS):
+        cfg, targets = self.targets(table, *found)
+        return [l.strip() for l in self.mod.net_rules(cfg, dict(facts, targets=targets)).splitlines()[3:-2]]
+
+    def test_between_the_host_drops_and_the_containers_drop(self):
+        r = self.body({"host": [22], "containers": ["openjail-llm:11435", "cache"]},
+                      ("openjail-llm:11435", "openjail-llm", "172.17.0.2"), ("cache", "cache", "172.20.0.5"))
+        i = r.index('ip daddr 172.17.0.2 tcp dport { 11435 } counter accept comment "container openjail-llm"')
+        self.assertEqual(r[i + 1], 'ip daddr 172.20.0.5 counter accept comment "container cache"')
+        self.assertEqual(r[i - 2:i], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"',
+                                      'ip6 daddr { fd00::20 } counter drop comment "host"'])
+        self.assertEqual(r[i + 2], 'ip daddr { 10.89.0.0/24 } counter drop comment "containers"')
+        self.assertEqual(r[i + 3], 'ip6 daddr { fd00:1::/64 } counter drop comment "containers"')
+
+    def test_with_lan_and_internet_after_them(self):
+        r = self.body({"lan": True, "internet": True, "containers": ["cache"]}, ("cache", "cache", "10.89.0.7"))
+        i = r.index('ip daddr 10.89.0.7 counter accept comment "container cache"')
+        self.assertLess(i, min(j for j, x in enumerate(r) if 'comment "lan"' in x))
+        self.assertLess(i, min(j for j, x in enumerate(r) if 'comment "internet"' in x))
+
+    def test_ports_protocols_and_an_ipv6_target(self):
+        r = self.body({"containers": ["a:53/udp", "b:8000-8100,9000", "c", "d:443"]},
+                      ("a:53/udp", "a", "10.89.0.3"), ("b:8000-8100,9000", "b", "fd00:1::5"), ("c", "c", "fd00:1::6"),
+                      ("d:443", "d", "10.89.0.4"))
+        self.assertIn('ip daddr 10.89.0.3 udp dport { 53 } counter accept comment "container a"', r)
+        self.assertIn('ip6 daddr fd00:1::5 tcp dport { 8000-8100, 9000 } counter accept comment "container b"', r)
+        self.assertIn('ip6 daddr fd00:1::6 counter accept comment "container c"', r)
+        self.assertIn('ip daddr 10.89.0.4 tcp dport { 443 } counter accept comment "container d"', r)
+
+    def test_two_entries_for_one_container_are_two_rules(self):
+        r = self.body({"containers": ["db:5432", "db:6000-6001"]}, ("db:5432", "db", "10.89.0.9"), ("db:6000-6001", "db", "10.89.0.9"))
+        self.assertEqual([x for x in r if "container db" in x],
+                         ['ip daddr 10.89.0.9 tcp dport { 5432 } counter accept comment "container db"',
+                          'ip daddr 10.89.0.9 tcp dport { 6000-6001 } counter accept comment "container db"'])
+
+    def test_the_engine_networks_stay_closed_for_a_list(self):
+        r = self.body({"containers": ["cache"]}, ("cache", "cache", "10.89.0.7"))
+        self.assertIn('ip daddr { 10.89.0.0/24 } counter drop comment "containers"', r)
+        self.assertNotIn('ip daddr { 10.89.0.0/24 } counter accept comment "containers"', r)
+
+    def test_true_replaces_the_drop_by_an_accept_in_the_same_place(self):
+        before = self.rules(containers=False)
+        after = self.rules(containers=True)
+        self.assertEqual([x.replace(" accept ", " drop ") if 'comment "containers"' in x else x for x in after], before)
+        self.assertIn('ip daddr { 10.89.0.0/24 } counter accept comment "containers"', after)
+        self.assertIn('ip6 daddr { fd00:1::/64 } counter accept comment "containers"', after)
+        self.assertFalse([x for x in after if "drop" in x and 'comment "containers"' in x])
+        self.assertLess(max(i for i, x in enumerate(after) if 'comment "host"' in x and "drop" in x),
+                        min(i for i, x in enumerate(after) if 'comment "containers"' in x))
+
+    def test_true_still_leaves_the_host_closed(self):
+        r = self.rules(containers=True, lan=True)
+        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"', r)
+
+    def test_an_empty_subnet_set_leaves_the_rule_out_for_true(self):
+        self.assertFalse([x for x in self.rules(EMPTY, containers=True) if 'comment "containers"' in x])
+
+    def test_without_targets_in_the_facts_a_list_adds_nothing(self):
+        self.assertEqual(self.rules(containers=["cache"]), self.rules(containers=False))
+
+    def test_the_dry_run_note(self):
+        cfg = self.cfg(containers=["cache"])
+        text = self.mod.net_rules(cfg, None)
+        self.assertIn("# the named containers' addresses are read from the engine at start", text)
+        self.assertNotIn('comment "container', text)
+        self.assertNotIn("the named containers", self.mod.net_rules(self.cfg(), None))
+        self.assertNotIn("the named containers", self.mod.net_rules(self.cfg(containers=True), None))
 
 
 class Facts(Base):
