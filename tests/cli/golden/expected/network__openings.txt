@@ -1,0 +1,20 @@
+rc=0
+docker run -d --rm --init --pull never --name openjail-jail-<hex>-net --label openjail=1 --label openjail.project=<HASH> --label openjail.role=net --label openjail.path=<WORK>/jail --label openjail.jail=openjail-jail-<hex> --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --add-host host.docker.internal:host-gateway openjail/net:latest sleep infinity
+docker exec -i openjail-jail-<hex>-net nft -f -
+#   table inet openjail {
+#       chain out {
+#           type filter hook output priority 0; policy drop;
+#           # host addresses, the engine's subnets and the resolvers are read from the companion at start
+#           ip daddr <IP> counter drop comment "engine resolver"
+#           oifname "lo" accept
+#           ct state established,related accept
+#           ip daddr <IP>/8 tcp dport { 22, 443 } counter accept comment "lan"
+#           ip6 daddr fd00::1 tcp dport { 443 } counter accept comment "lan"
+#           ip daddr != { 0.0.0.0/8, <IP>/8, <IP>/10, <IP>/8, <IP>/16, <IP>/12, <IP>/16, <IP>/4, <IP>/4 } counter accept comment "internet"
+#           ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8 } counter accept comment "internet"
+#           counter drop comment "refused"
+#       }
+#   }
+docker run --rm --init --pull never --name openjail-jail-<hex> --label openjail=1 --label openjail.project=<HASH> --label openjail.role=server --label openjail.path=<WORK>/jail --label openjail.tools=opencode --label openjail.fp=<FP> --user <uid>:<gid> --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 8g --memory-swap 8g --cpus 2 --pids-limit 4096 --shm-size 1g --network container:openjail-jail-<hex>-net -e HOME=/home/openjail -w /workspace -v <WORK>/jail/workspace:/workspace -v <HOME>/.local/share/openjail/<HASH>/home:/home/openjail -v <HOME>/.local/share/openjail/<HASH>/tmp:/tmp -v <HOME>/.cache/openjail/passwd-<uid>-<gid>:/etc/passwd:ro -v <HOME>/.cache/openjail/group-<uid>-<gid>:/etc/group:ro -e USER=openjail -v <HOME>/.local/share/openjail/<HASH>/hardening/opencode.json:/etc/opencode/opencode.json:ro -d openjail/opencode:latest sleep infinity
+docker exec openjail-jail-<hex> sh -c S=/opt/openjail/seed; M=$HOME/.local/state/openjail-seeded; if [ -d $S ]; then mkdir -p $HOME/.cache $HOME/.config $HOME/.local/state; cp -a --update=none $S/.cache/. $HOME/.cache/; [ -e $M ] || { cp -a --update=none $S/.config/. $HOME/.config/ && touch $M; }; fi; true
+docker exec openjail-jail-<hex> opencode service start

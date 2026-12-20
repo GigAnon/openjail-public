@@ -1,0 +1,316 @@
+"""The [network] table's openings, as functions (no engine): the parser (net_cfg), the facts (net_facts) and the
+ruleset (net_rules, a pure function of the two). What the rules do in a kernel is checked by hand and by
+tests/net/probe.sh, never here: the suite does not need nft."""
+import json
+import subprocess
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_unit_a import OpenjailUnit  # noqa: E402
+
+FACTS = {"host4": ["10.89.0.1", "192.168.1.20"], "host6": ["fd00::20"], "subnets4": ["10.89.0.0/24"],
+         "subnets6": ["fd00:1::/64"], "dns": ["10.89.0.1"]}
+EMPTY = {"host4": [], "host6": [], "subnets4": [], "subnets6": [], "dns": []}
+
+
+class Base(OpenjailUnit):
+    def cfg(self, **table):
+        self.mod.PRJ = types.SimpleNamespace(cfg={"network": table})
+        return self.mod.net_cfg()
+
+    def refused(self, **table):
+        with self.assertRaises(SystemExit) as e:
+            self.cfg(**table)
+        return str(e.exception)
+
+    def rules(self, facts=FACTS, **table):
+        text = self.mod.net_rules(self.cfg(**table), facts)
+        return [l.strip() for l in text.splitlines()[3:-2]]
+
+
+class Parser(Base):
+    def test_no_table(self):
+        self.mod.PRJ = types.SimpleNamespace(cfg={})
+        self.assertIsNone(self.mod.net_cfg())
+
+    def test_empty_table_opens_nothing(self):
+        self.assertEqual(self.cfg(), {"internet": False, "lan": False, "host": False})
+
+    def test_empty_lists_mean_false(self):
+        self.assertEqual(self.cfg(lan=[], host=[]), {"internet": False, "lan": False, "host": False})
+
+    def test_booleans(self):
+        self.assertEqual(self.cfg(internet=True, lan=True, host=True), {"internet": True, "lan": True, "host": True})
+        self.assertEqual(self.cfg(containers=False)["internet"], False)
+
+    def test_lan_entries(self):
+        got = self.cfg(lan=["192.168.1.0/24", "10.0.0.5", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.7:8000-8100",
+                            "10.0.0.53:53/udp", "fd00::/8", "[fd00::1]:443", "[fd00::2]"])["lan"]
+        self.assertEqual([(str(e["net"]), e["ports"], e["proto"]) for e in got], [
+            ("192.168.1.0/24", None, "tcp"), ("10.0.0.5/32", None, "tcp"), ("10.0.0.5/32", [(443, 443)], "tcp"),
+            ("10.0.0.0/8", [(22, 22), (443, 443)], "tcp"), ("10.0.0.7/32", [(8000, 8100)], "tcp"),
+            ("10.0.0.53/32", [(53, 53)], "udp"), ("fd00::/8", None, "tcp"), ("fd00::1/128", [(443, 443)], "tcp"),
+            ("fd00::2/128", None, "tcp")])
+        self.assertEqual(got[0]["text"], "192.168.1.0/24")  # as written, for info
+
+    def test_lan_host_bits_are_masked(self):
+        self.assertEqual(str(self.cfg(lan=["10.0.0.5/8"])["lan"][0]["net"]), "10.0.0.0/8")
+
+    def test_host_entries(self):
+        got = self.cfg(host=[11435, "8000-8100", "53/udp", "22,443", "80/tcp"])["host"]
+        self.assertEqual([(e["text"], e["ports"], e["proto"]) for e in got], [
+            ("11435", [(11435, 11435)], "tcp"), ("8000-8100", [(8000, 8100)], "tcp"), ("53/udp", [(53, 53)], "udp"),
+            ("22,443", [(22, 22), (443, 443)], "tcp"), ("80/tcp", [(80, 80)], "tcp")])
+
+    def test_refusals_name_the_key_and_show_an_example(self):
+        cases = [
+            ({"internet": "yes"}, "[network] internet", "internet = true"),
+            ({"internet": ["10.0.0.0/8"]}, "[network] internet", "internet = true"),
+            ({"lan": "10.0.0.0/8"}, "[network] lan", "lan = true"),
+            ({"lan": 3}, "[network] lan", "lan = true"),
+            ({"host": "11435"}, "[network] host", "host = true"),
+            ({"host": 11435}, "[network] host", "host = true"),
+            ({"lan": [5]}, "[network] lan", "each entry is a string"),
+            ({"lan": [""]}, "[network] lan", "each entry is a string"),
+            ({"lan": ["not-an-address"]}, "[network] lan", "is not an IPv4/IPv6 address"),
+            ({"lan": ["10.0.0.0/33"]}, "[network] lan", "is not an IPv4/IPv6 address"),
+            ({"lan": ["10.0.0.5:0"]}, "[network] lan", "ports go from 1 to 65535"),
+            ({"lan": ["10.0.0.5:65536"]}, "[network] lan", "ports go from 1 to 65535"),
+            ({"lan": ["10.0.0.5:9-3"]}, "[network] lan", "ports go from 1 to 65535"),
+            ({"lan": ["10.0.0.5:http"]}, "[network] lan", "ports are numbers"),
+            ({"lan": ["10.0.0.5:22,"]}, "[network] lan", "ports are numbers"),
+            ({"lan": ["10.0.0.5:22/icmp"]}, "[network] lan", "must be tcp or udp"),
+            ({"lan": ["[fd00::1"]}, "[network] lan", "[ADDRESS]"),
+            ({"lan": ["[fd00::1]443"]}, "[network] lan", "[ADDRESS]"),
+            ({"lan": ["[10.0.0.5:443"]}, "[network] lan", "[ADDRESS]"),
+            ({"host": [0]}, "[network] host", "ports go from 1 to 65535"),
+            ({"host": [70000]}, "[network] host", "ports go from 1 to 65535"),
+            ({"host": ["9-3"]}, "[network] host", "ports go from 1 to 65535"),
+            ({"host": ["abc"]}, "[network] host", "ports are numbers"),
+            ({"host": [True]}, "[network] host", "each entry is a port number"),
+            ({"host": [1.5]}, "[network] host", "each entry is a port number"),
+            ({"host": ["53/sctp"]}, "[network] host", "must be tcp or udp"),
+            ({"containers": True}, "[network] containers", "only `false`"),
+            ({"containers": ["openjail-llm"]}, "[network] containers", "only `false`"),
+            ({"log": "all"}, "[network] log", "not in this version yet"),
+            ({"log_max_mib": 16}, "[network] log_max_mib", "not in this version yet"),
+        ]
+        for table, key, text in cases:
+            with self.subTest(table=table):
+                msg = self.refused(**table)
+                self.assertIn(key, msg)
+                self.assertIn(text, msg)
+                self.assertNotIn("\n", msg)
+                self.assertIn("openjail.toml", msg)
+                if "each entry" not in msg and "only `false`" not in msg and "not in this version" not in msg:
+                    self.assertIn("e.g.", msg)
+
+    def test_an_unbracketed_ipv6_address_is_an_address_not_ports(self):
+        (e,) = self.cfg(lan=["fd00::1:443"])["lan"]
+        self.assertEqual((str(e["net"]), e["ports"]), ("fd00::1:443/128", None))
+
+    def test_opens_in_words(self):
+        none = self.cfg()
+        self.assertEqual(self.mod.net_opens(none), [])
+        full = self.cfg(internet=True, lan=["10.0.0.5:443"], host=[11435])
+        self.assertEqual(self.mod.net_opens(full), ["internet", "lan 10.0.0.5:443", "host ports 11435"])
+        self.assertEqual(self.mod.net_opens(self.cfg(lan=True, host=True)), ["lan (all private ranges)", "host (all ports)"])
+
+    def test_net_internet(self):
+        self.assertTrue(self.mod.net_internet(None))
+        self.assertFalse(self.mod.net_internet(self.cfg()))
+        self.assertTrue(self.mod.net_internet(self.cfg(internet=True)))
+
+
+class Rules(Base):
+    def test_nothing_open_still_closes_everything(self):
+        self.assertEqual(self.rules(), [
+            'ip daddr 127.0.0.11 counter drop comment "engine resolver"',
+            'oifname "lo" accept',
+            "ct state established,related accept",
+            'ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"',
+            'ip6 daddr { fd00::20 } counter drop comment "host"',
+            'ip daddr { 10.89.0.0/24 } counter drop comment "containers"',
+            'ip6 daddr { fd00:1::/64 } counter drop comment "containers"',
+            'counter drop comment "refused"'])
+
+    def test_the_table_and_the_chain(self):
+        text = self.mod.net_rules(self.cfg(), FACTS)
+        self.assertTrue(text.startswith("table inet openjail {\n    chain out {\n"
+                                        "        type filter hook output priority 0; policy drop;\n"))
+        self.assertTrue(text.endswith("    }\n}\n"))
+
+    def test_no_facts_is_the_step_one_ruleset_plus_a_note(self):
+        r = self.rules(facts=None)
+        self.assertEqual(r[0], "# host addresses, the engine's subnets and the resolvers are read from the companion at start")
+        self.assertEqual(r[1:], ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
+                                 "ct state established,related accept", 'counter drop comment "refused"'])
+
+    def test_empty_facts_leave_no_empty_set(self):
+        for table in ({}, {"internet": True, "lan": True, "host": True}, {"host": [22]}):
+            with self.subTest(table=table):
+                text = "\n".join(self.rules(facts=EMPTY, **table))
+                self.assertNotIn("{ }", text)
+                self.assertNotIn("{  }", text)
+        r = self.rules(facts=EMPTY)
+        self.assertEqual(r, ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
+                             "ct state established,related accept", 'counter drop comment "refused"'])
+
+    def test_everything_open_in_order(self):
+        r = self.rules(internet=True, lan=True, host=True)
+        kinds = [x.rsplit('comment "', 1)[1][:-1] if "comment" in x else x for x in r]
+        self.assertEqual(kinds, ["engine resolver", 'oifname "lo" accept', "ct state established,related accept",
+                                 "dns", "dns", "host", "host", "host", "host", "containers", "containers", "lan", "lan",
+                                 "internet", "internet", "refused"])
+        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"', r)
+        self.assertIn('ip6 daddr { fd00::20 } counter accept comment "host"', r)
+
+    def test_host_and_containers_are_closed_before_lan_and_internet(self):
+        r = self.rules(internet=True, lan=True, host=[22])
+        first = {w: min(i for i, x in enumerate(r) if f'comment "{w}"' in x and "accept" in x) for w in ("lan", "internet")}
+        drop = {w: max(i for i, x in enumerate(r) if f'comment "{w}"' in x and "drop" in x) for w in ("host", "containers")}
+        for opening in first.values():
+            for closing in drop.values():
+                self.assertLess(closing, opening)
+        # and the ports opened on the host come before the host is closed
+        self.assertLess(min(i for i, x in enumerate(r) if 'accept comment "host"' in x),
+                        min(i for i, x in enumerate(r) if 'drop comment "host"' in x))
+
+    def test_dns_only_with_internet(self):
+        self.assertFalse([x for x in self.rules(lan=True, host=True) if "dns" in x])
+        r = [x for x in self.rules(internet=True) if "dns" in x]
+        self.assertEqual(r, ['ip daddr 10.89.0.1 udp dport 53 accept comment "dns"',
+                             'ip daddr 10.89.0.1 tcp dport 53 accept comment "dns"'])
+
+    def test_dns_ipv6_resolver(self):
+        r = self.rules(facts=dict(FACTS, dns=["fd00::53"]), internet=True)
+        self.assertIn('ip6 daddr fd00::53 udp dport 53 accept comment "dns"', r)
+        self.assertIn('ip6 daddr fd00::53 tcp dport 53 accept comment "dns"', r)
+
+    def test_dockers_resolver_is_closed_unless_internet_opens_it(self):
+        docker = dict(FACTS, dns=["127.0.0.11"])
+        closed = 'ip daddr 127.0.0.11 counter drop comment "engine resolver"'
+        self.assertIn(closed, self.rules(facts=docker))
+        self.assertIn(closed, self.rules(facts=docker, lan=True))
+        r = self.rules(facts=docker, internet=True)
+        self.assertNotIn(closed, r)
+        self.assertIn('ip daddr 127.0.0.11 udp dport 53 accept comment "dns"', r)
+        self.assertIn(closed, self.rules(facts=FACTS, internet=True))  # another resolver: 127.0.0.11 stays closed
+
+    def test_host_true(self):
+        r = self.rules(host=True)
+        self.assertEqual(r[3:5], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"',
+                                  'ip6 daddr { fd00::20 } counter accept comment "host"'])
+
+    def test_host_ports_by_protocol(self):
+        r = self.rules(host=[11435, "8000-8100", "53/udp", "22,443"])
+        self.assertEqual(r[3:7], [
+            'ip daddr { 10.89.0.1, 192.168.1.20 } tcp dport { 11435, 8000-8100, 22, 443 } counter accept comment "host"',
+            'ip daddr { 10.89.0.1, 192.168.1.20 } udp dport { 53 } counter accept comment "host"',
+            'ip6 daddr { fd00::20 } tcp dport { 11435, 8000-8100, 22, 443 } counter accept comment "host"',
+            'ip6 daddr { fd00::20 } udp dport { 53 } counter accept comment "host"'])
+
+    def test_host_ports_only_for_the_families_that_exist(self):
+        r = self.rules(facts=dict(FACTS, host6=[]), host=[11435])
+        self.assertEqual([x for x in r if "accept comment" in x],
+                         ['ip daddr { 10.89.0.1, 192.168.1.20 } tcp dport { 11435 } counter accept comment "host"'])
+
+    def test_lan_true(self):
+        r = self.rules(lan=True)
+        self.assertIn('ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } '
+                      'counter accept comment "lan"', r)
+        self.assertIn('ip6 daddr { fc00::/7, fe80::/10 } counter accept comment "lan"', r)
+        self.assertFalse([x for x in r if "internet" in x])
+
+    def test_lan_entries_one_rule_each(self):
+        r = self.rules(lan=["192.168.1.0/24", "10.0.0.5", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.7:8000-8100",
+                            "10.0.0.53:53/udp", "fd00::/8", "[fd00::1]:443", "[fd00::2]:53/udp"])
+        lan = [x for x in r if 'comment "lan"' in x]
+        self.assertEqual(lan, [
+            'ip daddr 192.168.1.0/24 counter accept comment "lan"',
+            'ip daddr 10.0.0.5 counter accept comment "lan"',
+            'ip daddr 10.0.0.5 tcp dport { 443 } counter accept comment "lan"',
+            'ip daddr 10.0.0.0/8 tcp dport { 22, 443 } counter accept comment "lan"',
+            'ip daddr 10.0.0.7 tcp dport { 8000-8100 } counter accept comment "lan"',
+            'ip daddr 10.0.0.53 udp dport { 53 } counter accept comment "lan"',
+            'ip6 daddr fd00::/8 counter accept comment "lan"',
+            'ip6 daddr fd00::1 tcp dport { 443 } counter accept comment "lan"',
+            'ip6 daddr fd00::2 udp dport { 53 } counter accept comment "lan"'])
+
+    def test_internet_is_everything_but_the_private_ranges(self):
+        r = self.rules(internet=True)
+        self.assertIn('ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, '
+                      '192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter accept comment "internet"', r)
+        self.assertIn('ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8 } counter accept comment "internet"', r)
+        self.assertEqual(r[-1], 'counter drop comment "refused"')
+
+    def test_nothing_opened_means_no_accept_but_loopback_and_replies(self):
+        r = self.rules()
+        self.assertEqual([x for x in r if "accept" in x], ['oifname "lo" accept', "ct state established,related accept"])
+
+    def test_every_set_has_an_element(self):
+        for table in ({"internet": True, "lan": True, "host": True}, {"lan": ["10.0.0.5"], "host": [1]}):
+            for facts in (FACTS, EMPTY, dict(FACTS, host6=[], subnets6=[])):
+                text = self.mod.net_rules(self.cfg(**table), facts)
+                self.assertNotIn("{ }", text)
+                self.assertNotIn("{  }", text)
+
+
+class Facts(Base):
+    INSPECT = {"bridge": {"IPAddress": "172.17.0.2", "IPPrefixLen": 16, "Gateway": "172.17.0.1",
+                          "GlobalIPv6Address": "fd00:1::2", "GlobalIPv6PrefixLen": 64, "IPv6Gateway": "fd00:1::1"},
+               "other": {"IPAddress": "", "IPPrefixLen": 0, "Gateway": ""}}
+
+    def run_with(self, inspect=None, getent="", resolv="", inspect_rc=0, local=("127.0.0.1", "192.168.1.20")):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd[1:])
+            if cmd[1] == "inspect":
+                return subprocess.CompletedProcess(cmd, inspect_rc, json.dumps(inspect or self.INSPECT), "")
+            out = getent if "getent" in cmd else resolv
+            return subprocess.CompletedProcess(cmd, 0 if out else 2, out, "")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set(local)):
+            self.mod.DRY = False
+            return self.mod.net_facts("jail-net"), calls
+
+    def test_what_is_read_and_how(self):
+        facts, calls = self.run_with(getent="172.17.0.1 host.docker.internal\n172.17.0.1 host.containers.internal\n",
+                                     resolv="search lan\nnameserver 127.0.0.11\nnameserver fd00:1::1\noptions ndots:0\n")
+        self.assertEqual(calls, [["inspect", "jail-net", "-f", "{{json .NetworkSettings.Networks}}"],
+                                 ["exec", "jail-net", "getent", "hosts", "host.docker.internal", "host.containers.internal"],
+                                 ["exec", "jail-net", "cat", "/etc/resolv.conf"]])
+        self.assertEqual(facts, {"host4": ["172.17.0.1", "192.168.1.20"], "host6": ["fd00:1::1"],
+                                 "subnets4": ["172.17.0.0/16"], "subnets6": ["fd00:1::/64"],
+                                 "dns": ["127.0.0.11", "fd00:1::1"]})
+
+    def test_a_failing_getent_and_no_resolver_are_fine(self):
+        facts, _ = self.run_with()
+        self.assertEqual(facts["host4"], ["172.17.0.1", "192.168.1.20"])
+        self.assertEqual(facts["dns"], [])
+
+    def test_loopback_is_not_the_host(self):
+        facts, _ = self.run_with(local=("127.0.0.1", "127.0.1.1"), inspect={"b": {}})
+        self.assertEqual(facts["host4"], [])
+
+    def test_a_host_alias_that_is_not_an_address_is_skipped(self):
+        facts, _ = self.run_with(getent="not-an-ip name\n", inspect={"b": {}}, local=())
+        self.assertEqual(facts["host4"], [])
+
+    def test_dry_run_reads_nothing(self):
+        self.mod.DRY = True
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("engine called")):
+            self.assertIsNone(self.mod.net_facts("jail-net"))
+
+    def test_an_inspect_that_fails_is_an_error(self):
+        with self.assertRaises(SystemExit) as e:
+            self.run_with(inspect_rc=1)
+        self.assertIn("could not read the networks of jail-net", str(e.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

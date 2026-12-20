@@ -9,7 +9,9 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
   version [-f T]                 Client/Server version
   info [-f T]                    engine info (docker: ServerVersion, SecurityOptions, ...; podman: host.security...)
   ps [-a] [-q] [-f F]... [--format T]
-  inspect [-f T] [--type T] NAME|ID...        containers first, then images
+  inspect [-f T] [--type T] NAME|ID...        containers first, then images. A running container's network "bridge"
+                                 reports IPAddress, IPPrefixLen (16) and Gateway ("172.17.0.1"): what openjail's
+                                 network facts read (net_facts); a stopped one has an empty IPAddress
   image inspect [-f T] REF...
   image ls|images [-a] [-q] [-f F]... [--format T] [REF...]
   image rm|rmi [-f] REF...
@@ -18,7 +20,9 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
                                  the command is NOT executed. Options: see RUN_BOOL / RUN_VAL below.
   start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted
   rm [-f] NAME...
-  exec [-d] [-i] [-t] [-e K=V] [-w DIR] [-u USER] NAME CMD...    answered from the exec rules
+  exec [-d] [-i] [-t] [-e K=V] [-w DIR] [-u USER] NAME CMD...    answered from the exec rules (tests add one for
+                                 `getent hosts ...` and `cat /etc/resolv.conf`, which the network facts read; no
+                                 rule: empty output, exit 0)
   logs [-n N] [-f] [-t] [--since X] NAME         the container's "logs" text (state), tail applied
   cp SRC DST                     checks that the NAME: side exists; copies nothing
   pull REF                       present locally: ok; missing: error (never pulls)
@@ -336,7 +340,7 @@ def container_object(c):
         "Config": {"Image": c["image"], "Labels": c["labels"], "Env": c["env"], "User": c.get("user", "")},
         "State": {"Status": container_state(c), "Running": c["running"], "ExitCode": 0, "StartedAt": c["created"]},
         # a container that joined another's network namespace (run --network container:NAME) has no network of its own
-        "NetworkSettings": {"Ports": c["ports"], "Networks": {} if joined_netns(c) else {"bridge": {"IPAddress": container_ip(c)}}},
+        "NetworkSettings": {"Ports": c["ports"], "Networks": {} if joined_netns(c) else {"bridge": {"IPAddress": container_ip(c), "IPPrefixLen": 16, "Gateway": "172.17.0.1"}}},
         "Mounts": c["mounts"],
         "HostConfig": c.get("host_config", {}),  # state key "host_config": the parts of HostConfig openjail reads
     }

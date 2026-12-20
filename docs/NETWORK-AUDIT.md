@@ -1,8 +1,9 @@
 # Outbound network filtering per jail: audit and plan (no code yet)
 
-Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: step 1 of "Order of work" is implemented
-(the `openjail/net` image, the companion, an empty `[network]` table that closes everything); the rest of this
-document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host (section "Probe").
+Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 and 2 of "Order of work" are
+implemented (the `openjail/net` image and the companion; the `internet`, `lan` and `host` openings, DNS and `net
+status`); the rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
+(section "Probe").
 
 ## Goal
 
@@ -268,6 +269,36 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   both are the companion's.
 - Checked against the fake engine only (`tests/cli/test_network.py`): the order and the content of what openjail
   asks of the engine. On a real engine: the probe's rules, not yet this code.
+
+## Implemented so far (step 2)
+
+- `[network]` keys: `internet` (bool), `lan` (bool, or a list of `ADDRESS[/BITS][:PORTS][/udp]` entries, IPv6 with
+  ports in brackets) and `host` (bool, or a list of ports: numbers, `"first-last"`, `"22,443"`, `"53/udp"`). An empty
+  list is `false`. Every bad value is an error naming the key with an example. `containers`, `log` and `log_max_mib`
+  are still refused.
+- Facts, read from the running companion before the rules load (`net_facts`): this host's addresses as the jail
+  sees them (each network's `Gateway`/`IPv6Gateway`, what `getent hosts host.docker.internal host.containers.internal`
+  prints, the host's own non-loopback addresses), the engine subnets the companion is on, and the nameservers of its
+  `/etc/resolv.conf`. An `inspect` that fails stops the start (the companion is removed, no jail).
+- The rules (`net_rules(cfg, facts)`, a pure function): engine resolver closed (unless it is a nameserver and
+  `internet` is true); loopback; replies; DNS to the nameservers (`internet` only); the `host` accepts; the host's
+  addresses closed; the engine's subnets closed; `lan`; `internet` (everything outside the private ranges); counted
+  drop. Host and containers are closed before `lan` and `internet`, so those never open them. A rule whose set would be
+  empty is left out (nft refuses `{ }`).
+- `openjail net status`: the table's openings, the companion's `nft list table inet openjail` (counters) while the
+  jail runs, a note when nothing runs or the jail has no companion (`openjail reload` applies the table). `--dry-run`
+  prints the engine command.
+- `info` (text and `--json`: `outbound` is `open`, `closed` or `filtered`, with the three keys), audit R3 and the
+  `claude` refusal (`set internet = true`) say what the table opens. `openjail init` carries a commented example.
+- Checked against the fake engine (`tests/cli/test_network*.py`): the order of the calls, the parser, the rules as
+  text. The generated rules were also loaded in a throwaway network namespace with `nft -f` (syntax only; no traffic
+  was sent). Not run on a real engine.
+- Not done: `containers` (step 3); the log (step 4); command-line rules (step 5); `doctor` has no line for the
+  network; under `--dry-run` the rules for the host, the engine's subnets and DNS are not shown (they need the
+  companion); the warning when there is no table; no resource limits on the companion. Open questions for a real
+  host: what `getent` returns inside the companion under each engine, whether the resolver of a rootless Podman
+  jail is its gateway (as the probe saw) in every setup. A local network on public address ranges is opened by `internet = true`
+  (or by a `lan` list entry that names it), not by `lan = true`.
 
 ## Order of work (after the probe)
 

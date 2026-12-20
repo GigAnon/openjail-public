@@ -1,0 +1,3 @@
+rc=0
+[network]  outbound closed except: internet
+docker exec <container>-net nft list table inet openjail

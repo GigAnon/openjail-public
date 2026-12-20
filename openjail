@@ -595,6 +595,10 @@ GIT_COMMITTER_EMAIL = "{email}"
 # memory_swap = "{mem}"                # RAM + swap; equal to memory = no swap; "-1" = unlimited swap
 # cpus = {cpus}
 # pids = 4096
+# [network]                           # present, even empty: nothing leaves the jail except what follows (README)
+# internet = true                     # every address that is not private, link-local or this host's (and DNS)
+# lan = ["192.168.1.0/24", "10.0.0.5:443"]   # true (private ranges) or a list: ADDRESS[/BITS][:PORTS][/udp]
+# host = [11435]                      # true or a list of ports of services on this host (e.g. an LLM server)
 # [[mounts]]
 # src = "~/models"
 # dst = "/models"                      # read-only unless rw = true
@@ -1924,30 +1928,112 @@ def check_harness(a, tools):
 NET_IMAGE = "openjail/net"
 NET_TARGETS = ("internet", "lan", "host", "containers")
 NET_KEYS = {*NET_TARGETS, "log", "log_max_mib"}
+# Ranges that are not "the internet": internet = true opens every address outside them (the host's own addresses and
+# the engine's networks are closed ahead of it, see net_rules). lan = true opens the private ones among them.
+NET_PRIVATE4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+                "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
+NET_PRIVATE6 = ("::1", "fc00::/7", "fe80::/10", "ff00::/8")
+NET_LAN4 = ("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
+NET_LAN6 = ("fc00::/7", "fe80::/10")
+
+
+def net_ports(text, key, example):
+    """(ranges, proto) of `22,443`, `8000-8100`, `53/udp`: ranges as [(first, last)], proto tcp unless `/udp`."""
+    def bad(why):
+        sys.exit(f"[network] {key} in openjail.toml: {why} in {text!r}; e.g. {example}")
+    body, _, proto = text.partition("/")
+    if proto not in ("", "tcp", "udp"):
+        bad("the protocol after / must be tcp or udp")
+    ranges = []
+    for part in body.split(","):
+        first, dash, last = part.strip().partition("-")
+        if not (first.isdigit() and (not dash or last.isdigit())):
+            bad("ports are numbers or first-last ranges, comma-separated")
+        lo, hi = int(first), int(last) if dash else int(first)
+        if not 1 <= lo <= hi <= 65535:
+            bad("ports go from 1 to 65535, and a range from its smaller end to its larger")
+        ranges.append((lo, hi))
+    return ranges, proto or "tcp"
+
+
+def net_lan_entry(text):
+    """One entry of `lan = [...]`: ADDRESS or CIDR, then optionally `:PORTS` ([addr] when it is IPv6) and `/udp`."""
+    example = '"192.168.1.0/24", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.53:53/udp", "[fd00::1]:443"'
+    if not isinstance(text, str) or not text.strip():
+        sys.exit(f"[network] lan in openjail.toml: each entry is a string, e.g. {example}")
+    text = text.strip()
+    if text.startswith("["):
+        addr, close, rest = text[1:].partition("]")
+        if not close or (rest and not rest.startswith(":")):
+            sys.exit(f"[network] lan in openjail.toml: {text!r} is not [ADDRESS] or [ADDRESS]:PORTS; e.g. {example}")
+        ports = rest[1:] if rest else ""
+    elif text.count(":") == 1:
+        addr, _, ports = text.partition(":")
+    else:
+        addr, ports = text, ""  # no colon, or an IPv6 address: its ports, if any, need brackets
+    try:
+        net = ipaddress.ip_network(addr, strict=False)
+    except ValueError:
+        sys.exit(f"[network] lan in openjail.toml: {addr!r} is not an IPv4/IPv6 address or range (in {text!r}; an IPv6 "
+                 f"address followed by ports goes in brackets); e.g. {example}")
+    ranges, proto = net_ports(ports, "lan", example) if ports else (None, "tcp")
+    return {"text": text, "net": net, "ports": ranges, "proto": proto}
+
+
+def net_host_entry(item):
+    """One entry of `host = [...]`: a port (int) or a string `8000-8100`, `22,443`, `53/udp`."""
+    example = '[11435, "8000-8100", "53/udp"]'
+    if isinstance(item, bool) or not isinstance(item, (int, str)):
+        sys.exit(f"[network] host in openjail.toml: each entry is a port number or a string, e.g. {example}")
+    ranges, proto = net_ports(str(item).strip(), "host", example)
+    return {"text": str(item), "ports": ranges, "proto": proto}
 
 
 def net_cfg():
-    """The [network] table: None when there is none (the jail is on the engine's network), else what it opens.
-    This version opens nothing: the table closes all outbound traffic, and a key that asks for more is refused
-    instead of ignored."""
+    """The [network] table: None when there is none (the jail is on the engine's network), else what it opens:
+    {"internet": bool, "lan": False | True | [entries], "host": False | True | [entries]} (an empty list is False;
+    entries as net_lan_entry and net_host_entry return them). A bad value is an error naming the key, never ignored;
+    `containers` and the log keys are not in this version."""
     n = PRJ.cfg.get("network")
     if n is None:
         return None
     if not isinstance(n, dict):
         sys.exit("network in openjail.toml: a table, e.g. [network] on a line of its own")
-    for k in NET_TARGETS:
-        if n.get(k, False) is not False:
-            sys.exit(f"[network] {k} in openjail.toml: only `false` in this version; a [network] table closes all "
-                     "outbound traffic for now (remove the table to keep the engine's network)")
+    if n.get("containers", False) is not False:
+        sys.exit("[network] containers in openjail.toml: only `false` in this version (other containers are always "
+                 "closed); remove the key")
     for k in ("log", "log_max_mib"):
         if k in n:
             sys.exit(f"[network] {k} in openjail.toml: the connection log is not in this version yet; remove the key")
-    return {}
+    if not isinstance(n.get("internet", False), bool):
+        sys.exit("[network] internet in openjail.toml: true or false, e.g. internet = true")
+    cfg = {"internet": n.get("internet", False)}
+    for k, entry, example in (("lan", net_lan_entry, 'lan = true, or lan = ["192.168.1.0/24", "10.0.0.5:443"]'),
+                              ("host", net_host_entry, 'host = true, or host = [11435, "8000-8100"]')):
+        v = n.get(k, False)
+        if isinstance(v, list):
+            v = [entry(x) for x in v] or False
+        elif not isinstance(v, bool):
+            sys.exit(f"[network] {k} in openjail.toml: true, false or a list, e.g. {example}")
+        cfg[k] = v
+    return cfg
 
 
 def net_internet(cfg):
     """Whether a [network] table (net_cfg) opens the internet. No table: the engine's network, open."""
-    return cfg is None or cfg.get("internet") is True
+    return cfg is None or cfg["internet"] is True
+
+
+def net_opens(cfg):
+    """What a [network] table (net_cfg) opens, in words: a list of short phrases, empty when nothing."""
+    out = ["internet"] if cfg["internet"] else []
+    for k, what in (("lan", "lan"), ("host", "host ports")):
+        v = cfg[k]
+        if v is True:
+            out.append("lan (all private ranges)" if k == "lan" else "host (all ports)")
+        elif v:
+            out.append(f"{what} " + ", ".join(e["text"] for e in v))
+    return out
 
 
 def claude_needs_internet(a):
@@ -1955,8 +2041,7 @@ def claude_needs_internet(a):
     closes that, before any container is started, instead of leaving it to fail on its first request."""
     if a.tool == "claude" and not net_internet(net_cfg()):
         sys.exit("Claude Code needs internet access and this project's [network] table closes it "
-                 "(openjail.toml; the `internet` opening is not in this version yet): remove the table, then "
-                 "`openjail reload`, to run Claude Code here")
+                 "(openjail.toml): set `internet = true` in [network], then `openjail reload`, or remove the table")
 
 
 def net_name(jail):
@@ -1967,19 +2052,127 @@ def is_net(labels):
     return labels.get("openjail.role") == "net"
 
 
-def net_rules(cfg):
-    """The companion's ruleset: outbound closed, loopback and the replies to connections made from outside (a
-    published port) allowed. 127.0.0.11 is where Docker puts its resolver on user-created networks; it forwards
-    names to the host's DNS from outside this namespace, so it is closed ahead of the loopback rule."""
+def net_set(items):
+    return "{ " + ", ".join(items) + " }"
+
+
+def net_ranges(ranges):
+    return net_set(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges)
+
+
+def net_rules(cfg, facts):
+    """The companion's ruleset (nft text), a pure function of the config (net_cfg) and the facts read from the
+    companion (net_facts; None under --dry-run). Outbound is closed; the rules, in this order, open only what is
+    listed: loopback and replies to connections made from outside (a published port); DNS (internet only); the host's
+    ports; then the host's addresses and the engine's networks are closed, so that `lan` and `internet`, which come
+    after, never reach this host or another container (`containers`, not in this version, will open those); the
+    LAN; the internet (every address outside the private ranges); the rest is counted and dropped.
+    127.0.0.11 is where Docker puts its resolver on user-created networks; it forwards names to the host's DNS from
+    outside this namespace, so it is closed ahead of the loopback rule unless internet opens DNS."""
+    dns = (facts or {}).get("dns", [])
+    h4, h6 = (facts or {}).get("host4", []), (facts or {}).get("host6", [])
+    c4, c6 = (facts or {}).get("subnets4", []), (facts or {}).get("subnets6", [])
+    rules = []
+
+    def add(rule, verdict, comment, counter=True):
+        rules.append(f"{rule} {'counter ' if counter else ''}{verdict} comment \"{comment}\"")
+
+    def per_family(addr4, addr6, dports, verdict, comment, counter=True, plain=False):
+        """The same rule for the IPv4 and the IPv6 addresses: dports is None (any port) or {proto: ranges}; plain: one
+        address or range, written without a set."""
+        for fam, addrs in (("ip", addr4), ("ip6", addr6)):
+            if not addrs:
+                continue
+            for proto, ranges in sorted((dports or {None: None}).items()):
+                port = f" {proto} dport {net_ranges(ranges)}" if proto else ""
+                add(f"{fam} daddr {addrs[0] if plain else net_set(addrs)}{port}", verdict, comment, counter)
+
+    if facts is None:
+        rules.append("# host addresses, the engine's subnets and the resolvers are read from the companion at start")
+    if not (cfg["internet"] and "127.0.0.11" in dns):
+        rules.append('ip daddr 127.0.0.11 counter drop comment "engine resolver"')
+    rules += ['oifname "lo" accept', "ct state established,related accept"]
+    if cfg["internet"]:
+        for ns in dns:
+            fam = "ip6" if ":" in ns else "ip"
+            rules += [f'{fam} daddr {ns} {proto} dport 53 accept comment "dns"' for proto in ("udp", "tcp")]
+    if cfg["host"] is True:
+        per_family(h4, h6, None, "accept", "host")
+    elif cfg["host"]:
+        ports = {}
+        for e in cfg["host"]:
+            ports.setdefault(e["proto"], []).extend(e["ports"])
+        per_family(h4, h6, ports, "accept", "host")
+    per_family(h4, h6, None, "drop", "host")
+    per_family(c4, c6, None, "drop", "containers")
+    if cfg["lan"] is True:
+        per_family(list(NET_LAN4), list(NET_LAN6), None, "accept", "lan")
+    else:
+        for e in cfg["lan"] or []:
+            net = e["net"]
+            addr = str(net.network_address if net.prefixlen == net.max_prefixlen else net)
+            per_family([addr] if net.version == 4 else [], [addr] if net.version == 6 else [],
+                       {e["proto"]: e["ports"]} if e["ports"] else None, "accept", "lan", plain=True)
+    if cfg["internet"]:
+        add(f"ip daddr != {net_set(NET_PRIVATE4)}", "accept", "internet")
+        add(f"ip6 daddr != {net_set(NET_PRIVATE6)}", "accept", "internet")
+    rules.append('counter drop comment "refused"')
     return ('table inet openjail {\n'
             '    chain out {\n'
             '        type filter hook output priority 0; policy drop;\n'
-            '        ip daddr 127.0.0.11 counter drop comment "engine resolver"\n'
-            '        oifname "lo" accept\n'
-            '        ct state established,related accept\n'
-            '        counter drop comment "refused"\n'
-            '    }\n'
+            + "".join(f"        {r}\n" for r in rules)
+            + '    }\n'
             '}\n')
+
+
+def net_facts(net):
+    """What the rules need to know about this host and the engine, read from the running companion `net`: the
+    host's addresses as the jail sees them (the networks' gateways, the engine's host aliases, this host's own
+    addresses), the subnets of the networks the companion is on (where other containers live), and the resolvers.
+    None under --dry-run (nothing is read). The companion is the project's, so the jail sees the same."""
+    if DRY:
+        return None
+    r = subprocess.run([engine(), "inspect", net, "-f", "{{json .NetworkSettings.Networks}}"], capture_output=True, text=True)
+    try:
+        nets = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        nets = None
+    if not isinstance(nets, dict):
+        sys.exit(f"could not read the networks of {net} ({engine()} inspect failed): the jail was not started")
+    host, subnets = set(), set()
+    for n in nets.values():
+        n = n or {}
+        host.update(n.get(k) for k in ("Gateway", "IPv6Gateway") if n.get(k))
+        for ip, plen in (("IPAddress", "IPPrefixLen"), ("GlobalIPv6Address", "GlobalIPv6PrefixLen")):
+            if n.get(ip) and n.get(plen):
+                subnets.add(ipaddress.ip_interface(f"{n[ip]}/{n[plen]}").network)
+    r = subprocess.run([engine(), "exec", net, "getent", "hosts", "host.docker.internal", "host.containers.internal"],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        host.update(l.split()[0] for l in r.stdout.splitlines() if l.split())
+    host.update(ip for ip in local_ips() if not ip.startswith("127."))
+    addrs = set()
+    for h in host:
+        try:
+            addrs.add(ipaddress.ip_address(h.split("%")[0]))
+        except ValueError:
+            pass
+    r = subprocess.run([engine(), "exec", net, "cat", "/etc/resolv.conf"], capture_output=True, text=True)
+    dns = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        w = line.split()
+        if len(w) >= 2 and w[0] == "nameserver":
+            try:
+                ns = str(ipaddress.ip_address(w[1].split("%")[0]))
+            except ValueError:
+                continue
+            if ns not in dns:
+                dns.append(ns)
+
+    def by_version(items, v):
+        return [str(x) for x in sorted(x for x in items if x.version == v)]
+    return {"host4": by_version(addrs, 4), "host6": by_version(addrs, 6),
+            "subnets4": by_version(subnets, 4), "subnets6": by_version(subnets, 6), "dns": dns}
 
 
 def check_net_image():
@@ -2002,8 +2195,8 @@ def split_publish(args):
 
 
 def net_up(jail, cfg, args):
-    """Start the jail's companion with `args` (the host alias, the published ports) and load the rules; the jail's
-    network option. The jail is started only after the rules loaded: it never runs with an open network by accident."""
+    """Start the jail's companion with `args` (the host alias, the published ports), read the facts the rules need
+    from it (net_facts), load the rules; the jail's network option. The jail is started only after the rules loaded: it never runs with an open network by accident."""
     net = net_name(jail)
     r = docker("run", "-d", "--rm", "--init", "--pull", "never", "--name", net,
                "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}", "--label", "openjail.role=net",
@@ -2013,7 +2206,12 @@ def net_up(jail, cfg, args):
     if r.returncode:
         sys.exit(f"{engine()} could not start {net}, the container that holds the jail's outbound rules: "
                  + ((r.stderr or "").strip().splitlines() or ["no output"])[-1])
-    rules = net_rules(cfg)
+    try:
+        facts = net_facts(net)
+    except SystemExit:
+        net_down(jail)
+        raise
+    rules = net_rules(cfg, facts)
     r = docker("exec", "-i", net, "nft", "-f", "-", input=rules, capture_output=not DRY, text=True)
     if DRY:
         print("".join(f"#   {l}\n" for l in rules.splitlines()), end="")
@@ -2032,6 +2230,33 @@ def net_down(jail):
             print(engine(), "rm", "-f", net_name(jail))
         return
     subprocess.run([engine(), "rm", "-f", net_name(jail)], capture_output=True)
+
+
+def cmd_net(a):
+    """`net status`: what this project's [network] table opens and, while a jail runs with its companion, the rules
+    the companion holds, with their packet counters (what was refused, what each opening let through)."""
+    cfg = net_cfg()
+    if cfg is None:
+        print("[network]  no table in openjail.toml: the jail is on the engine's network, outbound open")
+    else:
+        opens = net_opens(cfg)
+        print("[network]  outbound " + (f"closed except: {', '.join(opens)}" if opens else "closed (the table opens nothing)"))
+    if DRY:
+        if cfg is not None:
+            docker("exec", net_name("<container>"), "nft", "list", "table", "inet", "openjail")
+        return
+    cur, _, nets = project_all()
+    if not cur and not nets:
+        print("nothing runs for this project")
+    elif not nets:
+        print(f"{cur[0][0]} is on the engine's network (it started without a [network] table)"
+              + ("; `openjail reload` applies the table" if cfg is not None else ""))
+    for comp, _ in nets:
+        r = subprocess.run([engine(), "exec", comp, "nft", "list", "table", "inet", "openjail"], capture_output=True, text=True)
+        if r.returncode:
+            engine_failed(comp, "exec nft list table inet openjail", r)
+        print(f"companion  {comp}: the rules in force (counters: packets and bytes since the start)")
+        print(r.stdout, end="")
 
 
 def run_args(a, role, detach=False):
@@ -3611,7 +3836,9 @@ def audit_container(au, a, name, temp, info):
         comp = net_name(name)
         rules = subprocess.run([engine(), "exec", comp, "nft", "list", "table", "inet", "openjail"], capture_output=True, text=True)
         if rules.returncode == 0 and "policy drop" in rules.stdout:
-            au.say("R3", "PASS", f"own network namespace, held by {comp}: outbound closed by its rules ([network] table)")
+            opens = net_opens(net_cfg() or {"internet": False, "lan": False, "host": False})
+            au.say("R3", "PASS", f"own network namespace, held by {comp}: outbound closed by its rules ([network] table)"
+                   + (f", except: {', '.join(opens)}" if opens else ""))
         else:
             au.say("R3", "FAIL", f"network namespace of {comp}, but its outbound rules could not be read",
                    " ".join((rules.stderr or "").split())[:200], "openjail reload")
@@ -3953,7 +4180,11 @@ def cmd_info(a):
     except SystemExit as e:
         info["limits"] = {"error": str(e)}
     try:
-        info["network"] = {"filtered": net_cfg() is not None, "outbound": "closed" if net_cfg() is not None else "open"}
+        nc = net_cfg()
+        info["network"] = ({"filtered": False, "outbound": "open"} if nc is None else
+                           {"filtered": True, "outbound": "filtered" if net_opens(nc) else "closed",
+                            "internet": nc["internet"], "lan": [e["text"] for e in nc["lan"]] if isinstance(nc["lan"], list) else nc["lan"],
+                            "host": [e["text"] for e in nc["host"]] if isinstance(nc["host"], list) else nc["host"]})
     except SystemExit as e:
         info["network"] = {"error": str(e)}
     sec = []
@@ -4054,9 +4285,17 @@ def info_text(i, a):
                   f"/dev/shm {lim['shm-size']}" if "shm-size" in lim else "/dev/shm: engine default (64m)"]
         print("limits     " + ", ".join(parts) + ("   (defaults from this host)" if not PRJ.cfg.get("limits") else ""))
     net = i.get("network") or {"filtered": False}
-    print("network    " + (net["error"] if "error" in net else
-                           "outbound closed ([network] table): nothing leaves the jail; published ports still answer"
-                           if net["filtered"] else "the engine's network, outbound open (no [network] table)"))
+    if "error" in net:
+        what = net["error"]
+    elif not net["filtered"]:
+        what = "the engine's network, outbound open (no [network] table)"
+    elif net["outbound"] == "closed":
+        what = "outbound closed ([network] table): nothing leaves the jail; published ports still answer"
+    else:
+        opens = net_opens({"internet": net["internet"], **{k: [{"text": t} for t in net[k]] if isinstance(net[k], list) else net[k]
+                                                         for k in ("lan", "host")}})
+        what = "outbound closed ([network] table) except: " + ", ".join(opens) + "; other containers stay closed"
+    print("network    " + what)
     print(f"security   {', '.join(i['security'])}")
 
     im = i["image"]
@@ -6410,6 +6649,8 @@ def build_parser():
     pp = add("plugin", cmd_plugin, "plugin add SPEC...: install into the container's cache, print the config entry")
     pp.add_argument("action", choices=["add"])
     pp.add_argument("specs", nargs="+", metavar="SPEC")
+    add("net", cmd_net, "net status: what [network] opens; the companion's rules and counters"
+        ).add_argument("action", choices=["status"])
     ch = add("chamber", cmd_chamber, "OpenChamber web UI inside the jail, from the host's AppImage (openchamber = in "
              "openjail.toml)")
     ch.add_argument("action", nargs="?", default="start", choices=["start", "stop", "status", "logs"])

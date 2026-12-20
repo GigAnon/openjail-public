@@ -100,11 +100,15 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   `openchamber_pi_port`, side by side; `openchamber_autostart` starts the one of the agent the command runs.
 
 ### Network
-- **`[network]` table: outbound traffic closed.** With the table in `openjail.toml`, nothing leaves the jail
-  (internet, local network, host services, other containers, DNS); published ports still answer. A second container
-  per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the agents'
-  reach. This version opens nothing: `internet`, `lan`, `host` and `containers` are refused with any value but
-  `false`. Without the table nothing changes. README, "Network: closing outbound traffic".
+- **`[network]` table: outbound traffic closed, then opened as listed.** With the table in `openjail.toml`, nothing
+  leaves the jail (internet, local network, host services, other containers, DNS) except what `internet = true`,
+  `lan` (`true` or a list of addresses, ranges and ports) and `host` (`true` or a list of ports) open; this host and
+  other containers are closed ahead of `lan` and `internet`. DNS is opened only with `internet = true`. A second
+  container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the
+  agents' reach. `openjail net status` shows what is open and the rules with their counters. `openjail claude` needs
+  `internet = true`. `containers` and the connection log are not in this version (refused). Without the table
+  nothing changes. Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
+  engine end to end. README, "Network: closing outbound traffic".
 - `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
 
 ### Image

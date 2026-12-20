@@ -262,15 +262,27 @@ class ClaudeCode(NetCase):
 
 
 class Config(NetCase):
-    def test_openings_are_refused_not_ignored(self):
-        for key, value in (("internet", "true"), ("lan", '["10.0.0.0/8"]'), ("host", "[11435]"), ("containers", '["openjail-llm"]')):
-            with self.subTest(key=key):
+    def test_containers_is_refused_not_ignored(self):
+        for value in ("true", '["openjail-llm"]'):
+            with self.subTest(value=value):
                 toml = self.jail / "config" / "openjail.toml"
                 keep = toml.read_text()
-                self.table(f"{key} = {value}")
+                self.table(f"containers = {value}")
                 r = self.oj("serve")
                 self.assertEqual(r.returncode, 1)
-                self.assertIn(f"[network] {key} in openjail.toml: only `false` in this version", r.stderr)
+                self.assertIn("[network] containers in openjail.toml: only `false` in this version", r.stderr)
+                self.assertEqual(self.runs(), [])
+                toml.write_text(keep)
+
+    def test_a_bad_value_is_refused_naming_its_key(self):
+        for table, key in (("internet = 1", "internet"), ('lan = "10.0.0.0/8"', "lan"), ("host = [0]", "host")):
+            with self.subTest(table=table):
+                toml = self.jail / "config" / "openjail.toml"
+                keep = toml.read_text()
+                self.table(table)
+                r = self.oj("serve")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"[network] {key} in openjail.toml", r.stderr)
                 self.assertEqual(self.runs(), [])
                 toml.write_text(keep)
 
@@ -311,7 +323,7 @@ class Config(NetCase):
         r = self.oj("info")
         self.assertIn("network    outbound closed ([network] table)", r.stdout)
         j = json.loads(self.oj("info", "--json").stdout)
-        self.assertEqual(j["network"], {"filtered": True, "outbound": "closed"})
+        self.assertEqual(j["network"], {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False})
 
     def test_info_does_not_count_the_companion_as_a_container(self):
         self.table()

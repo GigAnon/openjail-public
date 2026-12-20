@@ -1,13 +1,13 @@
 rc=0
 usage: openjail [-h] [-C DIR] [--config-dir CONFIG_DIR] [--gpu GPU] [-e K[=V]]
                 [--image IMAGE] [--claude] [--pi] [--dry-run] [--version]
-                {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
+                {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,net,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
 
 openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a
 hardened, per-project container.
 
 positional arguments:
-  {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion}
+  {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,net,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion}
     build               fetch opencode, build the image
     init                create config/ and workspace/ in a directory
     trust               approve a jail dir openjail refuses to use: a clone,
@@ -29,6 +29,8 @@ positional arguments:
                         skills edits); keeps the container
     plugin              plugin add SPEC...: install into the container's
                         cache, print the config entry
+    net                 net status: what [network] opens; the companion's
+                        rules and counters
     chamber             OpenChamber web UI inside the jail, from the host's
                         AppImage (openchamber = in openjail.toml)
     web                 browser UI: print a one-time login link on the

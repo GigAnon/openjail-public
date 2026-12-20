@@ -218,6 +218,25 @@ web_password = "not-a-real-password"
 """
 args = ["web"]
 
+# ---------------------------------------------------------------- network
+[[case]]
+name = "network__openings"
+toml = """
+[network]
+internet = true
+lan = ["10.0.0.0/8:22,443", "[fd00::1]:443"]
+host = [11435, "53/udp"]
+"""
+args = ["serve"]
+
+[[case]]
+name = "network__status"
+toml = """
+[network]
+internet = true
+"""
+args = ["net", "status"]
+
 # ---------------------------------------------------------------- chamber
 [[case]]
 name = "chamber__no_config"
