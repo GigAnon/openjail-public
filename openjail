@@ -1945,6 +1945,20 @@ def net_cfg():
     return {}
 
 
+def net_internet(cfg):
+    """Whether a [network] table (net_cfg) opens the internet. No table: the engine's network, open."""
+    return cfg is None or cfg.get("internet") is True
+
+
+def claude_needs_internet(a):
+    """Claude Code talks to its provider over the internet: refuse to start it in a jail whose [network] table
+    closes that, before any container is started, instead of leaving it to fail on its first request."""
+    if a.tool == "claude" and not net_internet(net_cfg()):
+        sys.exit("Claude Code needs internet access and this project's [network] table closes it "
+                 "(openjail.toml; the `internet` opening is not in this version yet): remove the table, then "
+                 "`openjail reload`, to run Claude Code here")
+
+
 def net_name(jail):
     return f"{jail}-net"
 
@@ -2171,6 +2185,7 @@ def start_server(a, autostart=True):
 
 def cmd_claude(a):
     """Claude Code in this project's container (started if needed); arguments after `claude` go to it."""
+    claude_needs_internet(a)
     exec_opencode(a, start_server(a), a.rest)
 
 
@@ -2233,6 +2248,7 @@ def cmd_serve(a):
 
 
 def cmd_join(a):
+    claude_needs_internet(a)
     name = pick(a, a.name)
     check_fingerprint(a, name)
     check_harness_running(a, name)
@@ -2240,6 +2256,7 @@ def cmd_join(a):
 
 
 def cmd_run(a):
+    claude_needs_internet(a)
     exec_opencode(a, start_server(a), [])
 
 

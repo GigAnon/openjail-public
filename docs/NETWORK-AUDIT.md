@@ -259,6 +259,8 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   left behind by a jail that ended on its own is removed at the next start.
 - `list` (role `net`), `info` (text and `--json`: `network`), shell completion, `web` (the companion's address),
   `audit` R3.
+- `openjail claude`, and `run` or `join` with `--claude`, are refused when the table does not open the internet
+  (always, for now), before any container is started.
 - Not done in this step: the warning when there is no table (it waits for the openings: until then the table cuts
   the jail off from every model server, and a warning would push users towards it); `doctor` has no line for the
   network; no resource limits on the companion. `audit`: R3 reads the companion's rules (PASS when the chain is

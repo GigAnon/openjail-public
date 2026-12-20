@@ -225,6 +225,42 @@ class AuditRule(NetCase):
         self.assertIn("FAIL", line)
 
 
+class ClaudeCode(NetCase):
+    MSG = "Claude Code needs internet access and this project's [network] table closes it"
+
+    def test_claude_is_refused_before_anything_starts(self):
+        self.table()
+        for args in (("claude",), ("--claude", "run"), ("--dry-run", "claude")):
+            with self.subTest(args=args):
+                self.clear_log()
+                r = self.oj(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(self.MSG, r.stderr)
+                self.assertEqual(self.runs(), [])
+        self.assertEqual(self.state_containers(), [])
+
+    def test_claude_is_refused_in_a_jail_that_already_runs(self):
+        self.table()
+        self.oj("serve")
+        self.clear_log()
+        for args in (("claude",), ("--claude", "join")):
+            with self.subTest(args=args):
+                r = self.oj(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(self.MSG, r.stderr)
+        self.assertEqual([a for a in self.argvs() if a[0] == "exec"], [])
+
+    def test_without_the_table_claude_starts(self):
+        r = self.oj("--dry-run", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(self.MSG, r.stderr)
+
+    def test_the_other_agents_are_not_refused(self):
+        self.table()
+        r = self.oj("serve")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 class Config(NetCase):
     def test_openings_are_refused_not_ignored(self):
         for key, value in (("internet", "true"), ("lan", '["10.0.0.0/8"]'), ("host", "[11435]"), ("containers", '["openjail-llm"]')):

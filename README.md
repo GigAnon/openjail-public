@@ -615,6 +615,9 @@ of this host that listen beyond 127.0.0.1. A `[network]` table in `openjail.toml
   namespace and holds an nftables ruleset there, with `CAP_NET_ADMIN` as its only capability. The jail joins that
   namespace with no capability at all, so the agents can neither read nor change the rules. The companion holds no
   workspace, no home and no credentials; it runs `sleep`.
+- **Claude Code** needs the internet, so `openjail claude` (and `--claude run` or `join`) is refused in a project
+  with the table, before any container starts. opencode and Pi are not refused: they can be pointed at a local
+  model, which the coming openings will make reachable.
 - **Order.** The companion starts, the rules load, then the jail starts. If the rules do not load, the jail is not
   started.
 - **Image.** `openjail build` also builds `openjail/net` (a few MiB on top of the same Debian base); `export` puts it
