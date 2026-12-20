@@ -1,5 +1,9 @@
 # claudejail: running Claude Code in an openjail-style container
 
+A design note from October 2026, kept for its reasoning. One thing changed since: Claude Code no longer has a
+container and a home of its own. From v3 a project has one container and one home for every agent its image holds
+(see the README, "Claude Code" and "Credential deny rules").
+
 Outcome of a design discussion (2026-10-04). Since 2026-10-21 openjail keeps per-project state in
 directories under `~/.local/share/openjail` instead of Docker volumes; "volume" below means that per-project home. Status 2026-10-20: a first slice is built and merged into main for v1.1 (`--claude`, see the
 README section "Claude Code"); the sketch below is otherwise unchanged. Facts come from Anthropic's

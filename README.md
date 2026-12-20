@@ -124,11 +124,11 @@ to rebuild the image, which needs the network.
 #   --plugin (repeatable) sets the plugins baked into the image; default opencode-cockpit@0.11.2, `--plugin ''` = none
 cd /path/to/project
 openjail init [DIR]           # create config/ and workspace/
-openjail [opts] opencode [opencode args]
+openjail [opts] opencode [opencode args]   # start the project's container if needed, run opencode in it (the container stays up: openjail stop)
 openjail serve               # detached container + opencode background service (no-op if running)
 openjail join [container]    # TUI attached to that service
 openjail run                 # serve + join
-openjail reload              # stop + serve every running container of the project (--pi/--claude: that one only): applies config changes
+openjail reload              # stop + serve the project's container: applies config changes (it says what ends: Pi windows, Claude Code sessions, the opencode service)
 openjail reload-opencode [name]  # `opencode reload` only: re-read config/agents/skills, container kept
 openjail plugin add SPEC...   # install a plugin in the container, print the opencode.jsonc entry to merge
 openjail web [name]            # browser UI on the container's IP: one-time link, or the fixed login if web_password is set
