@@ -195,7 +195,11 @@ Every check passed on both engines: items 1 to 6 of the list below hold there. W
 - Under Docker the companion's namespace also holds the engine's own NAT table for that resolver. openjail's rules
   live in their own table (`inet openjail`) and never flush the ruleset.
 
-Not run yet: Podman-only hosts, Debian 12 (Podman 4.3, slirp4netns), Docker 20.10, hosts without network access.
+Same day, a second host with Podman only (Debian 13, kernel 6.12, Podman 5.4 rootless, netavark, pasta): every
+check passed, same findings as Podman above. On that host `nf_tables` was not among the loaded modules before the
+run, and the rules loaded all the same: nothing has to be prepared on the host as root.
+
+Not run yet: Debian 12 (Podman 4.3, slirp4netns), Docker 20.10, hosts without network access.
 
 ## Not verified (the probe checks the first six)
 
