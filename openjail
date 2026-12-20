@@ -2133,12 +2133,15 @@ def net_facts(net):
     if DRY:
         return None
     r = subprocess.run([engine(), "inspect", "-f", "{{json .NetworkSettings.Networks}}", net], capture_output=True, text=True)
+    if r.returncode:
+        err = ((r.stderr or "").strip().splitlines() or ["no output"])[-1]
+        sys.exit(f"could not read the networks of {net} ({engine()} inspect: {err}): the jail was not started")
     try:
-        nets = json.loads(r.stdout) if r.returncode == 0 else None
+        nets = json.loads(r.stdout or "null")
     except ValueError:
         nets = None
-    if not isinstance(nets, dict):
-        sys.exit(f"could not read the networks of {net} ({engine()} inspect failed): the jail was not started")
+    if not isinstance(nets, dict):  # null: a container without an engine network (rootless Podman's default, pasta)
+        nets = {}
     host, subnets = set(), set()
     for n in nets.values():
         n = n or {}

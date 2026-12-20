@@ -309,6 +309,22 @@ class Facts(Base):
             facts = self.mod.net_facts("jail-net")
         self.assertEqual(facts["host4"], ["169.254.1.2"])
 
+    def test_no_engine_network_is_not_a_failure(self):
+        """Rootless Podman's default network (pasta) is not an engine network: inspect prints null. The host then
+        comes from the engine's alias and this host's own addresses."""
+        def fake_run(cmd, **kw):
+            if cmd[1] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, "null\n", "")
+            if "getent" in cmd:
+                return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "nameserver 169.254.1.1\n", "")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), \
+                mock.patch.object(self.mod, "local_ips", lambda: {"127.0.0.1", "192.168.1.20"}):
+            self.mod.DRY = False
+            facts = self.mod.net_facts("jail-net")
+        self.assertEqual(facts, {"host4": ["169.254.1.2", "192.168.1.20"], "host6": [], "subnets4": [], "subnets6": [],
+                                 "dns": ["169.254.1.1"]})
+
     def test_loopback_is_not_the_host(self):
         facts, _ = self.run_with(local=("127.0.0.1", "127.0.1.1"), inspect={"b": {}})
         self.assertEqual(facts["host4"], [])
