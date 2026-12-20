@@ -277,7 +277,7 @@ class Facts(Base):
                 return subprocess.CompletedProcess(cmd, inspect_rc, json.dumps(inspect or self.INSPECT), "")
             out = getent if "getent" in cmd else resolv
             return subprocess.CompletedProcess(cmd, 0 if out else 2, out, "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set(local)):
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set(local)):
             self.mod.DRY = False
             return self.mod.net_facts("jail-net"), calls
 
@@ -307,7 +307,7 @@ class Facts(Base):
             if "getent" in cmd:
                 return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set()):
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), mock.patch.object(self.mod, "local_ips", lambda: set()):
             self.mod.DRY = False
             facts = self.mod.net_facts("jail-net")
         self.assertEqual(facts["host4"], ["169.254.1.2"])
@@ -321,12 +321,32 @@ class Facts(Base):
             if "getent" in cmd:
                 return subprocess.CompletedProcess(cmd, 2, "169.254.1.2 host.containers.internal\n", "")
             return subprocess.CompletedProcess(cmd, 0, "nameserver 169.254.1.1\n", "")
-        with mock.patch.object(self.mod.subprocess, "run", fake_run), \
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips6", lambda: set()), \
                 mock.patch.object(self.mod, "local_ips", lambda: {"127.0.0.1", "192.168.1.20"}):
             self.mod.DRY = False
             facts = self.mod.net_facts("jail-net")
         self.assertEqual(facts, {"host4": ["169.254.1.2", "192.168.1.20"], "host6": [], "subnets4": [], "subnets6": [],
                                  "dns": ["169.254.1.1"]})
+
+    def test_this_hosts_ipv6_addresses_are_the_host_too(self):
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, "null\n" if cmd[1] == "inspect" else "", "")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run), mock.patch.object(self.mod, "local_ips", lambda: set()), \
+                mock.patch.object(self.mod, "local_ips6", lambda: {"fd00::20", "fe80::1"}):
+            self.mod.DRY = False
+            facts = self.mod.net_facts("jail-net")
+        self.assertEqual(facts["host6"], ["fd00::20", "fe80::1"])
+        rules = self.mod.net_rules({"internet": True, "lan": True, "host": False}, facts)
+        body = [l.strip() for l in rules.splitlines()]
+        closed = body.index('ip6 daddr { fd00::20, fe80::1 } counter drop comment "host"')
+        self.assertLess(closed, next(i for i, l in enumerate(body) if 'comment "lan"' in l))
+
+    def test_local_ips6_reads_the_kernel_table(self):
+        table = ("00000000000000000000000000000001 01 80 10 80       lo\n"
+                 "fd0000000000000000000000000000ab 02 40 00 00     eth0\n"
+                 "fe80000000000000021122fffe334455 02 40 20 80     eth0\n")
+        with mock.patch.object(self.mod.Path, "read_text", lambda self, *a, **k: table):
+            self.assertEqual(self.mod.local_ips6(), {"fd00::ab", "fe80::211:22ff:fe33:4455"})
 
     def test_loopback_is_not_the_host(self):
         facts, _ = self.run_with(local=("127.0.0.1", "127.0.1.1"), inspect={"b": {}})

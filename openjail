@@ -2157,6 +2157,7 @@ def net_facts(net):
     # getent exits 2 when one of the names is unknown (each engine has only its own alias) and still prints the other
     host.update(l.split()[0] for l in (r.stdout or "").splitlines() if l.split())
     host.update(ip for ip in local_ips() if not ip.startswith("127."))
+    host.update(local_ips6())  # so that `lan` (fc00::/7, fe80::/10) and `internet` never open this host over IPv6
     addrs = set()
     for h in host:
         try:
@@ -3401,6 +3402,21 @@ def gateway_ip(name=None):
     r = subprocess.run([engine(), "network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"],
                        capture_output=True, text=True)
     return r.stdout.strip() or iface_ipv4("docker0") or "172.17.0.1"
+
+
+def local_ips6():
+    """This host's own IPv6 addresses, loopback excluded, from /proc/net/if_inet6 (no tools needed)."""
+    ips = set()
+    try:
+        for line in Path("/proc/net/if_inet6").read_text().splitlines():
+            h = line.split()[0] if line.split() else ""
+            if len(h) == 32:
+                ip = ipaddress.ip_address(":".join(h[i:i + 4] for i in range(0, 32, 4)))
+                if not ip.is_loopback:
+                    ips.add(str(ip))
+    except (OSError, ValueError):
+        pass
+    return ips
 
 
 def local_ips():
