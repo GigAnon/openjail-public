@@ -95,12 +95,12 @@ class TestC45Chamber(BCase):
                        "mkdir -p squashfs-root/resources && : > squashfs-root/openchamber "
                        "&& : > squashfs-root/resources/app.asar\n")
         app.chmod(0o755)
-        with socket.socket() as so:  # a free port: the bind check must not depend on this host
+        # two free ports: the bind check must not depend on this host. Both sockets are held until both are
+        # bound, or the kernel can hand the first port out again for the second
+        with socket.socket() as so, socket.socket() as so2:
             so.bind(("127.0.0.1", 0))
-            port = so.getsockname()[1]
-        with socket.socket() as so:
-            so.bind(("127.0.0.1", 0))
-            self.pi_port = so.getsockname()[1]
+            so2.bind(("127.0.0.1", 0))
+            port, self.pi_port = so.getsockname()[1], so2.getsockname()[1]
         toml = cfg / "openjail.toml"  # top-level keys go before the [env] table of the template
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
                         f"openchamber_pi_port = {self.pi_port}\n" + toml.read_text())
