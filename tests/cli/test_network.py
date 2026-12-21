@@ -44,8 +44,9 @@ class NetCase(GapCase):
         return json.loads(self.oj("info", "--json").stdout)["project"]["hash"]
 
     def log_keys(self, mode="all"):
-        """What `info --json` says about the connection log of a table that does not set it."""
-        return {"log": mode, "log_file": str(self.net_dir() / "connections.log")}
+        """What `info --json` says about the connection log of a table that does not set it, and that no command-line
+        rules are in effect."""
+        return {"log": mode, "log_file": str(self.net_dir() / "connections.log"), "cli": False}
 
     def net_dir(self):
         """The folder of the connection log on the host (the project's `net` folder)."""

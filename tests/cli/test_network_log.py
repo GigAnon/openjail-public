@@ -40,7 +40,9 @@ class Companion(NetCase):
         i = comp.index(NET)
         self.assertEqual(comp[i + 1:], [*LISTENER, "/log/connections.log", "1", str(16 * 1024 * 1024), "nothing"])
         self.assertEqual(values(comp, "-v"), [f"{self.net_dir()}:/log"])
-        self.assertEqual(values(comp, "--label")[-1].split("=")[0], "openjail.jail")  # labels as before
+        labels = values(comp, "--label")
+        self.assertIn("openjail.role=net", labels)  # labels as before, and what the rules opened (step 5)
+        self.assertEqual([l for l in labels if l.startswith("openjail.net.opens=")], ["openjail.net.opens=nothing"])
         self.assertEqual(values(comp, "--cap-add"), ["NET_ADMIN"])
 
     def test_the_command_says_what_the_rules_open_and_the_cap(self):

@@ -1,9 +1,9 @@
 # Outbound network filtering per jail: audit and plan (no code yet)
 
-Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 to 4 of "Order of work" are
+Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 to 5 of "Order of work" are
 implemented (the `openjail/net` image and the companion; the `internet`, `lan` and `host` openings, DNS and `net
-status`; `containers`, by name; the connection log and `net log`); step 3 departs from the plan below in two ways (see
-"Implemented so far (step 3)"), step 4 in one (see its section); all of it was checked against the fake engine only,
+status`; `containers`, by name; the connection log and `net log`; `--net` and `--net-only`); step 3 departs from the
+plan below in two ways (see "Implemented so far (step 3)"), step 4 in one (see its section); all of it was checked against the fake engine only,
 apart from what each section says was seen on a real engine. The listener of step 4 was also run in a network namespace
 on a development machine (IPv4 only, outside any container). The rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
 (section "Probe").
@@ -383,7 +383,9 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
 ## Implemented so far (step 4)
 
 - `[network] log` (`"all"` by default, `"refused"`, `"off"`) and `log_max_mib` (integer, 1 to 1024, default 16); a bad
-  value is an error naming the key with an example. `net_cfg()` returns them as `log` and `log_max_mib`.
+  value is an error naming the key with an example. `net_cfg()` returns them as `log` and `log_max_mib`. A refused
+  attempt that the program retries is logged once per try (a dropped packet leaves no connection behind); not seen on a
+  real engine, from how the rules are ordered.
 - The rules (`net_rules`): `log group 1 prefix "allow|refuse COMMENT"` between `counter` and the verdict, the prefix cut
   to 120 characters. `all`: every accept and drop (the DNS accepts, which have no counter, get the statement before
   `accept`); `refused`: the drops only; `off`: the rules are exactly what they were. Loopback, replies and IPv6
@@ -433,13 +435,51 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   the listener time for its last line; SELinux hosts (no relabelling of the mount); `inspect` failing, rather than
   reporting `false`, for a `--rm` container that already ended (both are handled); Debian 12 and Docker 20.10.
 
+## Implemented so far (step 5)
+
+- Two global options, repeatable: `--net RULE` (adds to what the `[network]` table opens) and `--net-only RULE` (replaces
+  it; the table's `log` settings are kept). A RULE is `internet`, `lan`, `host`, `containers` (the same as `KEY = true`), or
+  `lan=ENTRY`, `host=ENTRY`, `containers=ENTRY` with one entry in the exact syntax of the toml lists: the existing entry
+  parsers are used, their error text only renames the source (`--net lan=ENTRY ('lan=...'): ...`). `none` goes with
+  `--net-only` only, alone among its options; `--net none`, an unknown key and `internet=...` are errors. Parsed once in
+  `main` (`net_cli_parse`) into the module-level `NET_CLI` (None for a script that imports the file: no options).
+- `net_cfg()` is the effective configuration everywhere: `net_table_cfg()` (the table alone) merged with `NET_CLI` by
+  `net_merge`: the table's openings (nothing when `--net-only` is given or there is no table), plus every `--net-only` rule,
+  plus every `--net` rule; `internet` true if any says so; `lan`, `host` and `containers`: `true` wins, else the lists are
+  joined without duplicates (same text). A bad table is refused even when `--net-only` replaces it. The start, the `reload`
+  check of named containers, the Claude Code refusal (which now suggests `--net internet`), `info`, `net status` and audit
+  all read it.
+- A project without a table and with `--net` or `--net-only` is filtered by those rules (log defaults: `all`, 16 MiB); the
+  "no [network] table" warning is not printed then. `net_down` under `--dry-run` follows the same rule.
+- `fingerprint` includes the command-line rules only when some are given (`net_cli_text`), so existing fingerprints do not
+  change. A jail that runs with other rules than the current command line gets the existing "`openjail reload` to apply"
+  warning; `openjail --net internet reload` applies them. The options apply to the container the command creates, and a
+  later command without them says the configuration changed: documented in the README.
+- The companion carries the label `openjail.net.opens=<what the rules open, or "nothing">`. `net status` prints the
+  effective openings as before (with "(with --net/--net-only from the command line)" when they come from it), and, when the
+  running companion's label differs from what the table and command line give now, `in force since its start: <label>` and
+  that `openjail reload` applies the current ones. A companion without the label (older) is not judged.
+- `info`: the text line says `(with --net/--net-only from the command line)` when they are in effect; `--json`: `network.cli`.
+- Shell completion: both options complete like the other global options (`set_completers`), offering `internet lan host
+  containers` (and `none` for `--net-only`) as values. Checked with argcomplete's protocol by four cases in
+  `tests/completion.sh` and by unit tests of the two completers; not through a real shell's Tab.
+- Checked against the fake engine only (`tests/cli/test_network_cli.py`): the parser (every form and refusal), the merge, a
+  project without a table, the warning, the fingerprint and the label, `net status`, `info`, Claude Code, the `reload`
+  pre-check with `--net containers=missing`, and dry-run goldens.
+- Not done / not verified: no real engine saw a companion started with these options (the rules are the same shapes as
+  from the table, which were loaded with `nft` in a throwaway namespace); a label value with spaces and commas through
+  Docker and Podman (passed as one argument, never through a shell); the unchanged-fingerprint claim rests on the code
+  adding to the hash only when options are given, and on the golden snapshots, which normalise the fingerprint; `--net`
+  cannot be used after the command word (it is a global option); no per-command rules for a jail that is already running
+  (that is `net allow`, a later batch); `doctor` does not know the options.
+
 ## Order of work (after the probe)
 
 1. The `openjail/net` image; companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
 2. `internet`, `lan`, `host` rules; DNS; `net status`; `info`, `doctor`, `audit`.
 3. `containers`: lookup by name, then links, the LLM server first. Done, without the links (see "Implemented so far (step 3)").
 4. Logs: listener, file, `net log`, rotation. Done (see "Implemented so far (step 4)").
-5. Command-line rules (`--net`, `--net-only`).
+5. Command-line rules (`--net`, `--net-only`). Done (see "Implemented so far (step 5)").
 6. Later batch: openings at run time (`net allow`); rules by domain; deny as the default without a table.
 
 Each step with tests against the fake engine, and one real-host check from the probe's list.

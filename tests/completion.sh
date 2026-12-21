@@ -27,6 +27,10 @@ t() {
 }
 
 t "openjail ser" "serve"
+t "openjail --net " "containers host internet lan"          # the bare rules of --net / --net-only
+t "openjail --net-only " "containers host internet lan none"
+t "openjail --net-only n" "none"
+t "openjail --net l" "lan"
 t "openjail re" "reload reload-opencode"
 t "openjail llm u" "unload up"
 t "openjail llm build --backend " "cpu cuda rocm"

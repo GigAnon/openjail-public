@@ -1268,6 +1268,8 @@ def fingerprint(a):
     if root and (root / "settings.json").is_file():  # not mounted: written into the home at each start
         h.update((root / "settings.json").read_bytes())
     h.update(hardening_digest(a).encode())
+    if net_cli_active():  # only when some are given: the fingerprints of commands without them do not change
+        h.update(f"\0net-cli\0{net_cli_text()}".encode())
     return h.hexdigest()[:10]
 
 
@@ -2014,11 +2016,13 @@ NET_LOG_MODES = ("all", "refused", "off")
 
 
 def net_cfg():
-    """The [network] table: None when there is none (the jail is on the engine's network), else what it opens:
+    """The [network] rules in force for this command, None when there are none (the jail is on the engine's network):
     {"internet": bool, "lan": False | True | [entries], "host": False | True | [entries], "containers": False | True |
     [entries], "log": "all" | "refused" | "off", "log_max_mib": int} (an empty list is False; entries as net_lan_entry,
-    net_host_entry and net_container_entry return them). A bad value is an error naming the key, never ignored."""
-    return net_table_cfg()
+    net_host_entry and net_container_entry return them). That is the project's table (net_table_cfg) with the
+    command-line rules (--net, --net-only, see net_merge) applied; a project with no table and no such option has
+    none. A bad value is an error naming the key, never ignored."""
+    return net_merge(net_table_cfg(), NET_CLI)
 
 
 def net_table_cfg():
@@ -2051,7 +2055,83 @@ def net_table_cfg():
     return cfg
 
 
-NET_LOG_MIB = 16  # log_max_mib when the table has none
+# The --net / --net-only rules of this command (net_cli_parse, set once by main): {"add": [rule], "only": [rule] | None}
+# where a rule is (key, True | entry, the text as typed). None: no such option (a script that imports this file).
+NET_CLI = None
+NET_LOG_MIB = 16
+
+
+def net_cli_rule(text, option):
+    """One RULE of --net / --net-only: (key, True | an entry as the toml lists give it, text). `internet`, `lan`, `host`,
+    `containers` mean what `KEY = true` does; `lan=ENTRY`, `host=ENTRY`, `containers=ENTRY` one entry of that list, in
+    the same syntax (the same parsers, so the same errors, naming the option); `none` (--net-only only, alone)."""
+    text = text.strip()
+    key, eq, value = text.partition("=")
+    key, value = key.strip(), value.strip()
+    if key == "none" and not eq:
+        return ("none", True, text)
+    if key not in NET_TARGETS:
+        sys.exit(f"{option} {text!r}: the rule is internet, lan, host or containers, optionally =ENTRY "
+                 "(lan=10.0.0.5:443, host=11435, containers=openjail-llm:11435); --net-only none opens nothing")
+    if not eq:
+        return (key, True, text)
+    if key == "internet":
+        sys.exit(f"{option} {text!r}: internet takes no entry; use --net internet")
+    parse = {"lan": net_lan_entry, "host": net_host_entry, "containers": net_container_entry}[key]
+    try:
+        entry = parse(value)
+    except SystemExit as e:  # the toml parsers say "[network] KEY in openjail.toml: ..."
+        sys.exit(str(e.code).replace(f"[network] {key} in openjail.toml", f"{option} {key}=ENTRY ({text!r})", 1))
+    return (key, {**entry, "cli": True}, text)  # "cli": where a refusal says it comes from (net_targets)
+
+
+def net_cli_parse(add, only):
+    """NET_CLI from the values of --net (add) and --net-only (only), both lists of RULE text or None; exits on a bad one."""
+    rules_add = [net_cli_rule(t, "--net") for t in add or []]
+    rules_only = None if only is None else [net_cli_rule(t, "--net-only") for t in only]
+    if any(k == "none" for k, _, _ in rules_add):
+        sys.exit("--net none: `none` only goes with --net-only (--net-only none: nothing leaves the jail)")
+    if rules_only and any(k == "none" for k, _, _ in rules_only) and len(rules_only) > 1:
+        sys.exit("--net-only none: `none` stands alone (it opens nothing); put the openings on other --net-only options "
+                 "or on --net")
+    if rules_only is not None:
+        rules_only = [r for r in rules_only if r[0] != "none"]
+    return {"add": rules_add, "only": rules_only}
+
+
+def net_cli_active():
+    """Whether this command carries --net or --net-only rules."""
+    return bool(NET_CLI) and bool(NET_CLI["add"] or NET_CLI["only"] is not None)
+
+
+def net_cli_text():
+    """The command-line rules as one string (what the fingerprint holds): --net-only first, then --net."""
+    if not net_cli_active():
+        return ""
+    only = "" if NET_CLI["only"] is None else "only:" + ",".join(t for _, _, t in NET_CLI["only"]) + ";"
+    return only + "add:" + ",".join(t for _, _, t in NET_CLI["add"])
+
+
+def net_merge(table, cli):
+    """The effective rules: what the table opens (nothing when --net-only is given or there is no table) plus every
+    --net-only rule plus every --net rule. internet: true if any says so. lan, host, containers: true wins, else the
+    lists are joined without duplicates (same text). The log settings are the table's (or the defaults)."""
+    if not (cli and (cli["add"] or cli["only"] is not None)):
+        return table
+    out = {"internet": False, "lan": False, "host": False, "containers": False,
+           "log": (table or {}).get("log", "all"), "log_max_mib": (table or {}).get("log_max_mib", NET_LOG_MIB)}
+    if table is not None and cli["only"] is None:
+        out.update({k: table[k] for k in NET_TARGETS})
+        out.update({k: list(v) for k, v in out.items() if isinstance(v, list)})
+    for key, entry, _text in [*(cli["only"] or []), *cli["add"]]:
+        if key == "internet":
+            out["internet"] = True
+        elif entry is True:
+            out[key] = True
+        elif out[key] is not True:
+            have = out[key] or []
+            out[key] = have if any(e["text"] == entry["text"] for e in have) else have + [entry]
+    return out
 
 
 def net_internet(cfg):
@@ -2082,7 +2162,8 @@ def claude_needs_internet(a):
     closes that, before any container is started, instead of leaving it to fail on its first request."""
     if a.tool == "claude" and not net_internet(net_cfg()):
         sys.exit("Claude Code needs internet access and this project's [network] table closes it "
-                 "(openjail.toml): set `internet = true` in [network], then `openjail reload`, or remove the table")
+                 "(openjail.toml): set `internet = true` in [network], then `openjail reload`, or remove the table; "
+                 "for one start, `--net internet`")
 
 
 def net_name(jail):
@@ -2305,8 +2386,9 @@ def net_targets(cfg):
     Nothing is read under --dry-run."""
     if DRY or not isinstance(cfg["containers"], list):
         return []
-    def refuse(name, why):
-        sys.exit(f"[network] containers in openjail.toml: {name}: {why}; the jail was not started")
+    def refuse(name, why, e):
+        src = f"--net/--net-only containers={e['text']}" if e.get("cli") else "[network] containers in openjail.toml"
+        sys.exit(f"{src}: {name}: {why}; the jail was not started")
 
     where, out = {}, []
     for e in cfg["containers"]:
@@ -2316,15 +2398,15 @@ def net_targets(cfg):
             if found is None:
                 if net_in_other_engine(name):
                     refuse(name, f"it runs under {other_engine()}, and a jail under {engine()} cannot reach it as a "
-                                 "container; if it publishes a port on this host, use host = [PORT]")
-                refuse(name, f"container not found in {engine()}; start it first")
+                                 "container; if it publishes a port on this host, use host = [PORT]", e)
+                refuse(name, f"container not found in {engine()}; start it first", e)
             running, networks = found
             if not running:
-                refuse(name, "container is not running; start it first")
+                refuse(name, "container is not running; start it first", e)
             where[name] = net_pick(networks)
             if where[name] is None:
                 refuse(name, "container has no network with an address, so it cannot be reached as a container"
-                       + ("; `openjail llm restart` with this version puts it on a network" if name == LLM_NAME else ""))
+                       + ("; `openjail llm restart` with this version puts it on a network" if name == LLM_NAME else ""), e)
         net, ip = where[name]
         out.append({"name": name, "network": net, "ip": ip, "entry": e})
     return out
@@ -2496,6 +2578,7 @@ def net_up(jail, cfg, args, targets=()):
     r = docker("run", "-d", "--rm", "--init", "--pull", "never", "--name", net,
                "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}", "--label", "openjail.role=net",
                "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.jail={jail}",
+               "--label", f"{NET_OPENS_LABEL}={net_opens_text(cfg)}",
                "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges:true",
                *args, *log_args, *net_target_args(targets), f"{NET_IMAGE}:latest", *command, capture_output=not DRY, text=True)
     if r.returncode:
@@ -2536,6 +2619,9 @@ def net_up(jail, cfg, args, targets=()):
     return ["--network", f"container:{net}"]
 
 
+NET_OPENS_LABEL = "openjail.net.opens"  # what the rules of a companion opened when it started (net_opens_text)
+
+
 def net_stop(name):
     """Stop a companion and leave nothing: `stop -t 3` lets the listener write its last line (a SIGKILL would lose
     it), `rm -f` when that fails. The companion runs with --rm, so a stop removes it. Under --dry-run: printed."""
@@ -2557,7 +2643,7 @@ def net_down(jail):
 def net_filtered():
     """Whether this command's jail has a companion: a [network] table or --net/--net-only rules. (Does not check
     the values: a bad one is refused where the rules are read.)"""
-    return isinstance(PRJ.cfg.get("network"), dict)
+    return isinstance(PRJ.cfg.get("network"), dict) or net_cli_active()
 
 
 def net_log_state(cfg):
@@ -2588,11 +2674,13 @@ def cmd_net(a):
     if a.action == "log":
         return cmd_net_log(a)
     cfg = net_cfg()
+    cli = " (with --net/--net-only from the command line)" if net_cli_active() else ""
     if cfg is None:
         print("[network]  no table in openjail.toml: the jail is on the engine's network, outbound open")
     else:
         opens = net_opens(cfg)
-        print("[network]  outbound " + (f"closed except: {', '.join(opens)}" if opens else "closed (the table opens nothing)"))
+        nothing = "the rules open nothing" if cli else "the table opens nothing"
+        print("[network]  outbound " + (f"closed except: {', '.join(opens)}" if opens else f"closed ({nothing})") + cli)
         print(net_log_line(cfg))
     if DRY:
         if cfg is not None:
@@ -2610,6 +2698,11 @@ def cmd_net(a):
             engine_failed(comp, "exec nft list table inet openjail", r)
         print(f"companion  {comp}: the rules in force (counters: packets and bytes since the start)")
         print(r.stdout, end="")
+        started = labels.get(NET_OPENS_LABEL)
+        now = net_opens_text(cfg) if cfg is not None else None
+        if started is not None and started != now:
+            print(f"in force since its start: {started}; the rules now give {now or 'none'}: "
+                  "`openjail reload` applies the current ones")
         for line in net_stale_lines(labels):
             print(line)
 
@@ -4673,10 +4766,10 @@ def cmd_info(a):
         info["limits"] = {"error": str(e)}
     try:
         nc = net_cfg()
-        info["network"] = ({"filtered": False, "outbound": "open", "log": None, "log_file": None} if nc is None else
+        info["network"] = ({"filtered": False, "outbound": "open", "log": None, "log_file": None, "cli": False} if nc is None else
                            {"filtered": True, "outbound": "filtered" if net_opens(nc) else "closed",
                             "log": nc["log"], "log_file": str(net_log_state(nc)[1]) if nc["log"] != "off" else None,
-                            "internet": nc["internet"], "lan": [e["text"] for e in nc["lan"]] if isinstance(nc["lan"], list) else nc["lan"],
+                            "cli": net_cli_active(), "internet": nc["internet"], "lan": [e["text"] for e in nc["lan"]] if isinstance(nc["lan"], list) else nc["lan"],
                             "host": [e["text"] for e in nc["host"]] if isinstance(nc["host"], list) else nc["host"],
                             "containers": [e["text"] for e in nc["containers"]] if isinstance(nc["containers"], list) else nc["containers"]})
     except SystemExit as e:
@@ -4791,7 +4884,8 @@ def info_text(i, a):
         what = "outbound closed ([network] table) except: " + ", ".join(opens) + (
             "" if net["containers"] is True else "; other containers stay closed")
     if "error" not in net and net["filtered"]:
-        what += ("; connection log " + (f"{net['log']} ({net['log_file']})" if net["log"] != "off" else "off"))
+        what += ("; connection log " + (f"{net['log']} ({net['log_file']})" if net["log"] != "off" else "off")
+                 + (" (with --net/--net-only from the command line)" if net.get("cli") else ""))
     print("network    " + what)
     print(f"security   {', '.join(i['security'])}")
 
@@ -7141,6 +7235,13 @@ def build_parser():
     p.add_argument("--claude", action="store_true",
                    help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
     p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
+    p.add_argument("--net", action="append", metavar="RULE", dest="net_add",
+                   help="[network]: open one more thing in the container this command creates: internet, lan, host, "
+                        "containers, or lan=ENTRY, host=ENTRY, containers=ENTRY as in the toml lists (repeatable); a "
+                        "project without a table is filtered by these alone")
+    p.add_argument("--net-only", action="append", metavar="RULE", dest="net_only",
+                   help="[network]: replace what the table opens by these rules (same syntax; `none` opens nothing); "
+                        "the table's log settings stay")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     p.add_argument("--version", action=VersionAction)
     p.set_defaults(tool="opencode", tool_flag=False)  # see set_tool
@@ -7271,6 +7372,14 @@ def complete_dirs(prefix, **_):
     return [p + "/" for p in glob.glob(base + "*") if os.path.isdir(p)]
 
 
+def complete_net_rules(prefix, **_):
+    return [w for w in NET_TARGETS if w.startswith(prefix)]
+
+
+def complete_net_only_rules(prefix, **_):
+    return [w for w in (*NET_TARGETS, "none") if w.startswith(prefix)]
+
+
 def set_completers(parser):
     """Attach completers by destination, through every subcommand (argcomplete reads `action.completer`)."""
     for act in parser._actions:
@@ -7283,6 +7392,10 @@ def set_completers(parser):
             act.completer = complete_models
         elif act.dest == "instance":
             act.completer = complete_instances
+        elif act.dest == "net_add":
+            act.completer = complete_net_rules
+        elif act.dest == "net_only":
+            act.completer = complete_net_only_rules
         elif act.dest in ("project", "config_dir", "dir"):
             act.completer = complete_dirs
 
@@ -7341,7 +7454,7 @@ def set_tool(a):
 
 
 def main():
-    global DRY, PRJ
+    global DRY, PRJ, NET_CLI
     p = build_parser()
     if os.environ.get("_ARGCOMPLETE"):  # the shell asks for completions (argcomplete exits here when it answers)
         try:
@@ -7353,6 +7466,7 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
+    NET_CLI = net_cli_parse(a.net_add, a.net_only)  # once: net_cfg() reads it everywhere
     set_tool(a)
     if a.needs_project and not getattr(a, "all_projects", False):
         start = Path(a.project).expanduser() if a.project else Path.cwd()

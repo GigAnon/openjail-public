@@ -1,5 +1,5 @@
 rc=0
-docker run -d --rm --init --pull never --name openjail-jail-<hex>-net --label openjail=1 --label openjail.project=<HASH> --label openjail.role=net --label openjail.path=<WORK>/jail --label openjail.jail=openjail-jail-<hex> --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --add-host host.docker.internal:host-gateway openjail/net:latest sleep infinity
+docker run -d --rm --init --pull never --name openjail-jail-<hex>-net --label openjail=1 --label openjail.project=<HASH> --label openjail.role=net --label openjail.path=<WORK>/jail --label openjail.jail=openjail-jail-<hex> --label openjail.net.opens=internet --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --add-host host.docker.internal:host-gateway openjail/net:latest sleep infinity
 docker exec -i openjail-jail-<hex>-net nft -f -
 #   table inet openjail {
 #       chain out {

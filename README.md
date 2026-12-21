@@ -164,7 +164,7 @@ openjail completion                                   # how to turn on Tab compl
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
-`-e K[=V]`, `--image`, `--claude`, `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
+`-e K[=V]`, `--image`, `--claude`, `--net RULE`, `--net-only RULE` (see Network), `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
 environment, not its command line (other users of the host cannot read them in the process list; `--dry-run` shows
 the names only). The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
 or `podman` forces one.
@@ -677,7 +677,30 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   companion's rules with their packet counters (what each opening let through, how much was refused). Not running: it
   says so; a jail that started without the table: it says it is on the engine's network and that `openjail reload`
   applies the table. `info` (text and `--json`) and audit R3 name the openings and the log too.
-- **The connection log.** One line per new connection (not per packet), no payload:
+- **Rules on the command line.** Two global options, repeatable, for the container the command creates:
+
+  ```
+  openjail --net internet --net lan=10.0.0.5:443 serve    # the table's openings, plus these
+  openjail --net-only host=11435 serve                    # instead of the table's openings
+  openjail --net-only none serve                          # nothing leaves the jail
+  ```
+
+  A rule is `internet`, `lan`, `host` or `containers` (the same as `KEY = true`), or `lan=ENTRY`, `host=ENTRY`,
+  `containers=ENTRY`: one entry, in the syntax of the toml lists (`lan=10.0.0.5:443`, `host=8000-8100`,
+  `containers=openjail-llm:11435`), with the same errors, naming the option. `none` goes with `--net-only` only, alone
+  among the `--net-only` options (`--net none`, an unknown key and `internet=...` are errors).
+  The effective rules are what the table opens (nothing when `--net-only` is given, or when there is no table), plus
+  every `--net-only` rule, plus every `--net` rule: `internet` is on if any says so; for `lan`, `host` and `containers`
+  `true` wins, else the lists are joined without duplicates. The table's `log` settings stay. A project **without** a
+  `[network]` table is filtered by these rules alone (log on, defaults), and the "no table" warning is not printed.
+  `info`, `net status`, audit, `claude` (`--net internet` lets it start) and the `reload` check of named containers
+  all use the effective rules. They apply to the container the command **creates**: the companion records what it
+  was started with (label `openjail.net.opens`), and the fingerprint covers the options when some are given, so a
+  later command *without* them (or with others) says the configuration changed and that `openjail reload` applies it;
+  `openjail --net internet reload` applies them. `net status` adds `in force since its start: ...` when the running
+  companion's rules differ from what the table and the command line give now.
+- **The connection log.** One line per new connection, no payload (a refused attempt that the program retries gives a
+  line per try, since nothing was established):
 
   ```
   2026-12-21T09:14:03+00:00 refuse tcp 192.168.1.20 22 lan

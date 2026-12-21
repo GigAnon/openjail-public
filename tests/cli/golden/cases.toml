@@ -273,6 +273,24 @@ log = "off"
 """
 args = ["serve"]
 
+[[case]]
+name = "network__cli_no_table"
+args = ["--net", "internet", "--net", "lan=10.0.0.5:443", "serve"]
+
+[[case]]
+name = "network__cli_only"
+toml = """
+[network]
+internet = true
+host = [22]
+log = "refused"
+"""
+args = ["--net-only", "host=11435", "--net", "containers=openjail-llm:11435", "serve"]
+
+[[case]]
+name = "network__cli_status"
+args = ["--net-only", "none", "net", "status"]
+
 # ---------------------------------------------------------------- chamber
 [[case]]
 name = "chamber__no_config"

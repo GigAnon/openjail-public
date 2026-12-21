@@ -197,7 +197,8 @@ class Info(NetCase):
         return next(l for l in self.oj("info").stdout.splitlines() if l.startswith("network "))
 
     def test_no_table(self):
-        self.assertEqual(self.info(), {"filtered": False, "outbound": "open", "log": None, "log_file": None})
+        self.assertEqual(self.info(), {"filtered": False, "outbound": "open", "log": None, "log_file": None,
+                                      "cli": False})
 
     def test_closed(self):
         self.table()

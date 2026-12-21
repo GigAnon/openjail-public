@@ -1,5 +1,5 @@
 rc=0
-docker run -d --rm --init --pull never --name openjail-jail-<hex>-net --label openjail=1 --label openjail.project=<HASH> --label openjail.role=net --label openjail.path=<WORK>/jail --label openjail.jail=openjail-jail-<hex> --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --add-host host.docker.internal:host-gateway -v <HOME>/.local/share/openjail/<HASH>/net:/log openjail/net:latest python3 /usr/local/bin/openjail-netlog /log/connections.log 1 16777216 containers (all)
+docker run -d --rm --init --pull never --name openjail-jail-<hex>-net --label openjail=1 --label openjail.project=<HASH> --label openjail.role=net --label openjail.path=<WORK>/jail --label openjail.jail=openjail-jail-<hex> --label openjail.net.opens=containers (all) --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --add-host host.docker.internal:host-gateway -v <HOME>/.local/share/openjail/<HASH>/net:/log openjail/net:latest python3 /usr/local/bin/openjail-netlog /log/connections.log 1 16777216 containers (all)
 docker exec -i openjail-jail-<hex>-net nft -f -
 #   table inet openjail {
 #       chain out {

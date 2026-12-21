@@ -113,7 +113,10 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   `openjail reload`). **Connection log**: `log = "all"` (default; `"refused"`, `"off"`) writes one line per new
   connection, allowed or refused, to a file on the host the jail cannot reach, capped by `log_max_mib` (16); `openjail
   net log [-f] [-n N]` prints it. The listener is the companion's main process: no log, no network. `net status`, `info`
-  and `audit` report it. Without the table
+  and `audit` report it. **On the command line**: `--net RULE` adds to the table's openings, `--net-only RULE` replaces
+  them (`--net-only none`: nothing), for the container the command creates (`--net internet`, `--net lan=10.0.0.5:443`,
+  `--net host=11435`, `--net containers=openjail-llm:11435`); a project with no table is filtered by them alone. A later
+  command without them says `openjail reload`. Without the table
   nothing changes, except one warning line at each start saying that outbound traffic is open (a later version
   closes it by default). Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
   engine end to end (`containers`, the log: fake engine only; the listener itself was run in a network namespace,

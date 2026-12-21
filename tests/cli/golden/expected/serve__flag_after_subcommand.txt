@@ -1,5 +1,6 @@
 rc=2
 usage: openjail [-h] [-C DIR] [--config-dir CONFIG_DIR] [--gpu GPU] [-e K[=V]]
-                [--image IMAGE] [--claude] [--pi] [--dry-run] [--version]
+                [--image IMAGE] [--claude] [--pi] [--net RULE]
+                [--net-only RULE] [--dry-run] [--version]
                 {build,init,trust,opencode,claude,pi,serve,join,run,exec,bash,reload,reload-opencode,plugin,net,chamber,web,logs,gc,export,import,stop,doctor,info,audit,list,uninstall,llm,completion} ...
 openjail: error: unrecognized arguments: --pi

@@ -86,7 +86,8 @@ rc=0
     "filtered": false,
     "outbound": "open",
     "log": null,
-    "log_file": null
+    "log_file": null,
+    "cli": false
   },
   "security": [
     "--read-only",
