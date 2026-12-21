@@ -1,8 +1,10 @@
 # openjail v3.0-rc1
 
-A release candidate for 3.0. Since v2.0-rc1: Pi as a third agent (with tmux, subagents, permissions and OpenChamber support),
-opencode pinned to 2.2.7 with a checked download, telemetry off for every agent, the container user renamed to
-`openjail`, llama.cpp v1.1.1 for `openjail llm`, and a test suite for the CLI that found and fixed a number of bugs.
+A release candidate for 3.0. Since v2.0-rc1: one container and one home per project for every agent, Pi as a third
+agent (with tmux, subagents, permissions and OpenChamber support), outbound network filtering per jail with a
+connection log (`[network]`), opencode pinned to 2.2.7 with a checked download, telemetry off for every agent, the
+container user renamed to `openjail`, llama.cpp v1.1.1 for `openjail llm`, and a test suite for the CLI that found
+and fixed a number of bugs.
 
 ## Breaking changes
 
@@ -194,3 +196,5 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 
 - Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` through the host yet; a jail with a `[network]`
   table reaches it by container name.
+- The `[network]` table was run on rootful Docker 29 and rootless Podman 5.4 (Debian 13) only: not on Debian 12's
+  Podman 4.3 nor on Docker 20.10. `tests/net/probe.sh` tells what a host's engine supports before relying on it.
