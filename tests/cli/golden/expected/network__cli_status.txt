@@ -1,4 +1,4 @@
 rc=0
 [network]  outbound closed (the rules open nothing) (with --net/--net-only from the command line)
-log        all: <HOME>/.local/share/openjail/<HASH>/net/connections.log (0 B on disk, with connections.log.1), cap 16 MiB; `openjail net log` prints it
+log        all: <HOME>/.local/share/openjail/<HASH>/net/connections.log (0 B on disk), cap 16 MiB; `openjail net log` prints it
 docker exec <container>-net nft list table inet openjail

@@ -440,7 +440,13 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   companion's main process, every attempt of the check script appears with its verdict and rule, `stop` leaves a
   "stopped" line, `net log` and `net log -f` read it. Two changes came out of it: the retries were logged one by
   one (now one line per attempt), and each start logged the kernel's own IPv6 group reports as refused connections
-  (now dropped by a rule of their own, neither counted nor logged). Not yet run with Docker as the jail's engine.
+  (now dropped by a rule of their own, neither counted nor logged).
+- Rootful Docker 29 as the jail's engine, on a project whose log the Podman runs had created: the first start was
+  refused (the companion's root could not append to the user's 644 file); with the folder at 777 and the files at
+  666 it starts, logs one line per attempt and appends to that same file. `--net-only host=PORT` was used for that
+  run: the port opens whatever the table says, and `net status` without the option reports what is in force.
+- Not run on a real engine: `log = "refused"` and `"off"`, rotation at the cap, a log first created under Docker
+  and then written under Podman.
 
 ## Implemented so far (step 5)
 

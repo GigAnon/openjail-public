@@ -2675,7 +2675,8 @@ def net_log_line(cfg):
     mode, path, size = net_log_state(cfg)
     if path is None:
         return "log        off" if cfg is not None else "log        none (no [network] table)"
-    return (f"log        {mode}: {path} ({human(size)} on disk, with {NET_LOG_FILE}.1), cap {cfg['log_max_mib']} MiB; "
+    older = f", {NET_LOG_FILE}.1 included" if (Path(path).parent / (NET_LOG_FILE + ".1")).is_file() else ""
+    return (f"log        {mode}: {path} ({human(size)} on disk{older}), cap {cfg['log_max_mib']} MiB; "
             "`openjail net log` prints it")
 
 
