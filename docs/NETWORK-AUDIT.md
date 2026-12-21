@@ -360,7 +360,10 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
 - Checked against the fake engine (`tests/cli/test_network_containers.py`, the rule shapes in
   `test_network_rules.py`); the fake gained `network create|exists|connect|rm|ls`, per-container networks and repeated
   `--network`.
-- Not done / not verified: nothing here ran on a real Docker or Podman. Assumed, not seen: the field names of
+- Seen on a real engine (rootless Podman 5.4): the server restarted on its own network with its host ports still
+  answering; a jail whose table names it reaches it by name on the listed port only, with the companion created on
+  that network; everything else stays closed.
+- Not done / not verified: the rest of this step has not run on a real Docker or Podman. Assumed, not seen: the field names of
   `inspect` (`.State.Running`, `.NetworkSettings.Networks.<net>.IPAddress`) for a user-network container on both
   engines and for a rootless Podman container on its default network (taken to have none); repeated `--network` on one
   Podman `run`, together with `--add-host` and `--userns keep-id`; `network connect` on a running container under Docker;
