@@ -604,11 +604,11 @@ deny_paths = ["/home/openjail/.ssh"]         # your own additions: absolute path
 
 By default a jail is on the engine's network: its agents can reach the internet, the local network and the services
 of this host that listen beyond 127.0.0.1. A `[network]` table in `openjail.toml` closes all of it, then opens only
-what you list:
+what you list, and records what was tried.
 
 What it is for: keeping an agent from reaching what it has no business with (a careless `curl`, a tool that phones
-home, a scan of the local network), and recording what it tried. It is a guardrail against agents being careless, not
-a wall against one that is trying to get out: a container is not a security boundary.
+home, a scan of the local network). It is a guardrail against agents being careless, not a wall against one that is
+trying to get out: a container is not a security boundary.
 
 ```toml
 [network]                 # present, even empty: nothing leaves the jail
@@ -670,12 +670,12 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
 - **Refused, not ignored.** A connection the rules do not allow is answered at once: the program gets "No route to
   host" ("Permission denied" over IPv6) instead of waiting for its own timeout, so a tool fails fast. That error is
   not the "Connection refused" of a closed port on a machine that was reached, which tells the two apart.
-- **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS (only with `internet = true`); `host`
-  ports; then this host's addresses are **closed**; the named `containers` are opened; the engine's networks and the host's container bridges are
-  **closed** (opened instead with `containers = true`); then `lan`; then `internet`; the rest
-  is refused and counted. So `lan` and `internet` never open this host or another container, whatever their ranges
-  say: a `lan` entry that names this host or a container's address is closed, only `host` opens the host and only
-  `containers` opens a container.
+- **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS
+  (only with `internet = true`); `host` ports; then this host's addresses are **closed**; the named `containers` are
+  opened; the engine's networks and the host's container bridges are **closed** (opened instead with
+  `containers = true`); then `lan`; then `internet`; the rest is refused and counted. So `lan` and `internet` never
+  open this host or another container, whatever their ranges say: a `lan` entry that names this host or a
+  container's address is closed, only `host` opens the host and only `containers` opens a container.
 - **The LLM server by name.** `containers = ["openjail-llm:11435"]` (the port inside the server's container, which
   `openjail llm up` prints) and the provider URL `http://openjail-llm:11435/v1`. Under Docker the server is on the
   default bridge already; under Podman `openjail llm up` puts it on a network of its own (`openjail-llm`), so a server
@@ -719,7 +719,7 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   and the rule that decided it (`lan`, `host`, `container NAME`, `dns`, `internet`, `engine resolver`, `containers`;
   `refused` when nothing opened it). Lines that start with `#` are the listener's own notes (start, rotation, stop).
   - `log = "all"` (the default when the table exists) records every new connection, allowed or refused; `"refused"`
-    only what was dropped; `"off"` nothing, and the companion is the plain `sleep` of before. Loopback, replies and
+    only what was refused; `"off"` nothing, and the companion is the plain `sleep` of before. Loopback, replies and
     IPv6 neighbour discovery are never logged.
   - The file is `<data dir>/<project hash>/net/connections.log` on the host (`net status` and `info` print the path),
     next to `connections.log.1`. At half of `log_max_mib` the file is renamed to `.1`, replacing the previous one, so
@@ -748,23 +748,21 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   resolvers, the rules load, then the jail starts. If the rules do not load, the jail is not started.
 - **Claude Code** needs the internet: `openjail claude` (and `--claude run` or `join`) is refused in a project whose
   table does not have `internet = true`, before any container starts. opencode and Pi are not refused.
-- **Image.** `openjail build` also builds `openjail/net` (a few MiB on top of the same Debian base); `export` puts it
-  in the bundle when it exists. Without it a project with the table refuses to start.
+- **Image.** `openjail build` also builds `openjail/net` (nftables and the listener's Python, as one layer on the
+  same Debian base as the agents' image); `export` puts it in the bundle when it exists. Without it a project with
+  the table refuses to start.
 - **Commands.** `stop` and `reload` end both containers, `list` shows the companion with role `net`. Adding,
   removing or changing the table takes `openjail reload`.
 - **Without the table** a start prints one warning line saying the jail's outbound traffic is open. A later version
   will close it by default.
 - **Not there yet:** openings while the jail runs, rules by domain name.
-- **What was checked.** The listener (netlink binding, parsing of real logged packets, rotation, clean stop) was run in
-  a network namespace on a development machine, IPv4 only, outside any container; its parts are unit-tested. Nothing of
-  the log was run in a container on a real engine: the companion's command, mount and folder mode, the image label and
-  the start check were checked against the fake engine only, and the `log` statements were loaded with `nft -f` in a
-  throwaway namespace (syntax only). The rule syntax and the mechanism (companion, jail joining its namespace, rules the jail
-  cannot read or change, a rule added while it runs) on rootful Docker 29 and rootless Podman 5.4 (Debian 13) with
-  `tests/net/probe.sh`. This code, the openings and the facts it reads were checked against a fake engine only, not
-  yet on a real one; the generated rules were loaded in a throwaway network namespace. **`containers` in particular
-  was checked against the fake engine only**: no real Docker or Podman has joined a companion to a target's network
-  with this code yet. Not checked: Debian 12's Podman 4.3, Docker 20.10.
+- **What was checked.** Every key above, the log (its three modes, rotation at the cap, one log written under both
+  engines in turn), `--net` and `--net-only`, the refusals and the stale-address messages were run on rootful
+  Docker 29 and rootless Podman 5.4 (Debian 13, kernel 6.12), with `tests/net/jail-check.sh` inside the jail
+  (`tests/net/probe.sh` checks, without openjail, what a host's engine supports). Not checked on a real engine:
+  Debian 12's Podman 4.3, Docker 20.10, importing `openjail/net` on a host without network access, the error a
+  refused connection gets over IPv6, and `openjail web` or OpenChamber together with the table. Everything else
+  rests on the tests against a fake engine (`tests/cli/test_network*.py`).
 
 ## Limits
 

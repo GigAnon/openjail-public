@@ -100,28 +100,35 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   `openchamber_pi_port`, side by side; `openchamber_autostart` starts the one of the agent the command runs.
 
 ### Network
-- **`[network]` table: outbound traffic closed, then opened as listed.** With the table in `openjail.toml`, nothing
-  leaves the jail (internet, local network, host services, other containers, DNS) except what `internet = true`,
-  `lan` (`true` or a list of addresses, ranges and ports), `host` (`true` or a list of ports) and `containers` (`true`
-  or a list of container names, optionally with ports: `["openjail-llm:11435", "some-db:5432"]`) open; this host and
-  other containers are closed ahead of `lan` and `internet`. DNS is opened only with `internet = true`. A second
-  container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds the rules, out of the
-  agents' reach. `openjail net status` shows what is open and the rules with their counters. `openjail claude` needs
-  `internet = true`. A named container must run in the same engine; openjail never modifies it: the companion joins a
-  network it is already on (Docker: `network connect`; Podman: created on the targets' networks), the name resolves
-  through the hosts file, and the address is taken at start (`net status` and a warning say when it moved:
-  `openjail reload`). **Connection log**: `log = "all"` (default; `"refused"`, `"off"`) writes one line per new
-  connection, allowed or refused, to a file on the host the jail cannot reach, capped by `log_max_mib` (16); `openjail
-  net log [-f] [-n N]` prints it. The listener is the companion's main process: no log, no network. `net status`, `info`
-  and `audit` report it. **On the command line**: `--net RULE` adds to the table's openings, `--net-only RULE` replaces
-  them (`--net-only none`: nothing), for the container the command creates (`--net internet`, `--net lan=10.0.0.5:443`,
-  `--net host=11435`, `--net containers=openjail-llm:11435`); a project with no table is filtered by them alone. A later
-  command without them says `openjail reload`. Without the table
-  nothing changes, except one warning line at each start saying that outbound traffic is open (a later version
-  closes it by default). Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
-  engine end to end (`containers`, the log: fake engine only; the listener itself was run in a network namespace,
-  outside any container). README, "Network: closing outbound traffic".
-- `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
+- **`[network]` table: outbound traffic closed, then opened as listed.** With the table in `openjail.toml` nothing
+  leaves the jail except what it opens:
+  - `internet = true`: every address that is not private, and DNS;
+  - `lan`: `true`, or a list of addresses, ranges and ports;
+  - `host`: `true`, or a list of ports of this host's services (`host = [11435]` for an LLM server);
+  - `containers`: `true`, or container names with optional ports (`["openjail-llm:11435"]`). A named container must
+    run in the same engine and is never modified; its address is taken at start, and `net status` says when it moved.
+  This host and other containers are closed ahead of `lan` and `internet`, whatever their ranges say.
+- **Refused connections fail at once** ("No route to host") instead of timing out, so tools do not hang.
+- **Connection log**, on by default with the table: one line per attempt (time, allow or refuse, protocol,
+  destination, port, rule) in a file on the host that the jail cannot reach, capped by `log_max_mib` (16).
+  `log = "refused"` or `"off"` change it; `openjail net log [-f] [-n N]` prints it. No log, no network: if the
+  listener cannot write, the jail loses its network.
+- **On the command line**: `--net RULE` adds to the table's openings, `--net-only RULE` replaces them
+  (`--net-only none`: nothing), for the container the command creates. A project without a table is filtered by
+  them alone.
+- **`openjail net status`**: what is open, the log, and the live rules with their packet counters.
+- **How**: a second container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds
+  nftables rules in the network namespace the jail joins; the agents can neither read nor change them. It is a
+  guardrail against careless agents, not a security boundary.
+- `openjail claude` needs `internet = true` (or `--net internet`) in a project with the table.
+- `openjail llm up` under Podman puts the server on a network of its own (`openjail-llm`) so that jails can reach it
+  by name; its published ports are unchanged.
+- **Without the table** nothing changes, except one warning line at each start saying that outbound traffic is open;
+  a later version closes it by default.
+- Run on rootful Docker 29 and rootless Podman 5.4 (Debian 13). Not run: Debian 12's Podman 4.3, Docker 20.10.
+  README, "Network: closing outbound traffic".
+- `tests/net/probe.sh` checks, without openjail, that a host's engine supports the mechanism; `tests/net/jail-check.sh`
+  reports, from inside a jail, what it can reach.
 
 ### Image
 - C/C++ toolchain: see Breaking changes.

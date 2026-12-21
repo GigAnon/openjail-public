@@ -1,12 +1,19 @@
-# Outbound network filtering per jail: audit and plan (no code yet)
+# Outbound network filtering per jail: audit, plan and what was built
 
-Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 to 5 of "Order of work" are
-implemented (the `openjail/net` image and the companion; the `internet`, `lan` and `host` openings, DNS and `net
-status`; `containers`, by name; the connection log and `net log`; `--net` and `--net-only`); step 3 departs from the
-plan below in two ways (see "Implemented so far (step 3)"), step 4 in one (see its section); all of it was checked against the fake engine only,
-apart from what each section says was seen on a real engine. The listener of step 4 was also run in a network namespace
-on a development machine (IPv4 only, outside any container). The rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
-(section "Probe").
+Written on 2026-12-20 as a plan, before any code; implemented on the branch `network-filter` over the two following
+days and merged into main. The sections up to "Still open" are the plan as it was agreed, kept as written; where the
+code departs from it, the "Implemented so far" sections say so and are the reference. In short:
+
+- Steps 1 to 5 of "Order of work" exist: the `openjail/net` image and the companion; the `internet`, `lan` and
+  `host` openings, DNS and `net status`; `containers`, by name; the connection log and `net log`; `--net` and
+  `--net-only`. Refused traffic is answered instead of dropped (its own section).
+- Departures from the plan: no dedicated "link" network per container (the companion joins a network the target is
+  already on); stale addresses are reported, not rewritten while the jail runs; the log is a file written by a
+  listener that is the companion's main process, capped by size.
+- All of it has run on rootful Docker 29 and rootless Podman 5.4 (Debian 13); each section says what was seen
+  there. The user documentation is the README's "Network: closing outbound traffic".
+- Left for a later batch (operator's decisions): openings while the jail runs, rules by domain name, deny by default
+  without a table.
 
 ## Goal
 
@@ -246,6 +253,10 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   namespace. With loopback accepted, a jail with nothing open could still resolve outside names, which is a small
   channel out. Expected fix: a rule that closes that address unless DNS is opened; the probe reports what it sees.
 - **The listener**: `tcpdump` on the nflog group is what the probe uses; the real one is `net/netlog.py` (step 4).
+
+Both are settled: the rules close 127.0.0.11 ahead of loopback unless DNS is opened and it is one of the resolvers
+(seen closed under Docker on a user network, without telling which of the rule or the resolver refused), and the
+listener is `net/netlog.py`.
 
 ## Implemented so far (step 1)
 
@@ -503,6 +514,9 @@ escape; a container is not a security boundary. The README's network section say
   (that is `net allow`, a later batch); `doctor` does not know the options.
 
 ## Order of work (after the probe)
+
+Steps 1 to 5 are done; step 6 is the later batch.
+
 
 1. The `openjail/net` image; companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
 2. `internet`, `lan`, `host` rules; DNS; `net status`; `info`, `doctor`, `audit`.
