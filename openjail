@@ -2521,12 +2521,20 @@ NET_LOG_WAIT = 10.0  # seconds the listener has to write its start line
 
 
 def net_log_prepare(folder):
-    """Create the log's folder, sticky and writable by anyone, whatever the umask. Under rootful Docker the companion's
-    root has no CAP_DAC_OVERRIDE (it keeps NET_ADMIN only), so it can create files only in a folder that "other" may
-    write; the parents are the user's own private folders (the project's state folder is 0700), so nobody else reaches
-    it, and the sticky bit leaves deletion to the folder's owner (the user) and the files' owner."""
+    """Create the log's folder, writable by anyone whatever the umask, and open the log files it already holds to
+    every writer. The listener is the companion's root, and who that is on the host depends on the engine: the user
+    under rootless Podman, real root WITHOUT CAP_DAC_OVERRIDE under rootful Docker (the companion keeps NET_ADMIN
+    only). Without the right to override permissions, that root can create, rename and append only where "other"
+    may; and a project can be started under one engine after the other, so a file one wrote must stay writable for
+    the next. No sticky bit, for the same reason (it would keep one from rotating the other's file). The parents are
+    the user's own private folders (the project's state folder is 0700): nobody else reaches any of it."""
     folder.mkdir(parents=True, exist_ok=True)
-    folder.chmod(0o1777)
+    folder.chmod(0o777)
+    for f in (folder / NET_LOG_FILE, folder / (NET_LOG_FILE + ".1")):
+        try:
+            f.chmod(0o666)  # ours to change only when we own it; one we do not own was created 0666 by the listener
+        except OSError:
+            pass
 
 
 def net_log_last(logfile):

@@ -52,7 +52,7 @@ class Companion(NetCase):
         i = comp.index(NET)
         self.assertEqual(comp[i + 5:], ["2097152", "internet, lan 10.0.0.5:443, host ports 11435"])
 
-    def test_the_folder_is_sticky_and_world_writable_whatever_the_umask(self):
+    def test_the_folder_is_writable_by_anyone_whatever_the_umask(self):
         self.table()
         old = os.umask(0o077)
         try:
@@ -60,7 +60,7 @@ class Companion(NetCase):
         finally:
             os.umask(old)
         mode = stat.S_IMODE(self.net_dir().stat().st_mode)
-        self.assertEqual(mode, 0o1777, oct(mode))
+        self.assertEqual(mode, 0o777, oct(mode))
         self.assertEqual(stat.S_IMODE(self.net_dir().parent.stat().st_mode), 0o700)  # the project's own folder stays private
 
     def test_a_folder_that_exists_is_put_right(self):
@@ -68,7 +68,18 @@ class Companion(NetCase):
         self.oj("serve")
         self.net_dir().chmod(0o700)
         self.oj("reload")
-        self.assertEqual(stat.S_IMODE(self.net_dir().stat().st_mode), 0o1777)
+        self.assertEqual(stat.S_IMODE(self.net_dir().stat().st_mode), 0o777)
+
+    def test_log_files_left_by_an_earlier_run_are_opened_to_the_next_writer(self):
+        """The same project under another engine is another user on the host: a file it must append to stays 0666."""
+        self.table()
+        self.net_dir().mkdir(parents=True)
+        for name in ("connections.log", "connections.log.1"):
+            (self.net_dir() / name).write_text("# earlier\n")
+            (self.net_dir() / name).chmod(0o644)
+        self.assertEqual(self.oj("serve").returncode, 0)
+        for name in ("connections.log", "connections.log.1"):
+            self.assertEqual(stat.S_IMODE((self.net_dir() / name).stat().st_mode), 0o666, name)
 
     def test_the_jail_never_gets_the_folder(self):
         self.table()

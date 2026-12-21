@@ -723,10 +723,10 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
     process. If it cannot run or cannot write (a full disk, a folder that is not writable), it exits, the companion ends
     with it and the jail loses its network. At start the jail is not started and the message says why. `log = "off"`
     is the way out.
-  - The folder is mounted into the companion only: the jail can neither read, change nor delete the log. Its mode
-    is 1777 (sticky, writable by anyone): under rootful Docker the companion's root has no right to override file
-    permissions, so it can create files only in a folder that others may write; the folders above it are yours alone,
-    and the sticky bit leaves deleting to you and to the file's owner.
+  - The folder is mounted into the companion only: the jail can neither read, change nor delete the log. The folder
+    and the log files are writable by anyone (777, 666): under rootful Docker the companion's root has no right to
+    override file permissions, and a project started under one engine and then the other is written by two different
+    users. The folders above it are yours alone, so nobody else reaches them.
   - It cannot say **which agent** made a connection (opencode, Claude Code and Pi share the jail's namespace and user),
     nor the **domain name** (the firewall sees addresses).
   - `openjail gc` and `gc --all` leave the folder alone; `uninstall` removes it with the rest of the data dir.

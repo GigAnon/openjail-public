@@ -181,7 +181,13 @@ class Log:
         self.open()
 
     def open(self):
-        self.f = open(self.path, "a", buffering=1)
+        try:
+            self.f = open(self.path, "a", buffering=1)
+        except PermissionError:
+            # written by another user (the same project under another engine) and closed to this one: set it aside
+            # (the folder lets anyone rename) and start a new file
+            os.replace(self.path, self.path + ".1")
+            self.f = open(self.path, "a", buffering=1)
         self.size = os.fstat(self.f.fileno()).st_size
 
     def write(self, text):
@@ -201,6 +207,7 @@ def main(argv):
     if len(argv) < 4:
         sys.exit(__doc__.split("usage:")[1].split("\n")[0].join(("usage:", "")))
     path, group, max_bytes, note = argv[1], int(argv[2]), int(argv[3]), " ".join(argv[4:])
+    os.umask(0)  # the files stay writable for whoever runs the next listener (another engine: another user)
     log = Log(path, max_bytes)
     sock = bind(group)
 

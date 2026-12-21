@@ -398,10 +398,11 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   build` (or `log = "off"`); with `log = "off"` any `openjail/net` image is accepted.
 - The companion (`net_up`): with the log on, its main process is `python3 /usr/local/bin/openjail-netlog
   /log/connections.log 1 MAX_BYTES WHAT-THE-RULES-OPEN` and `<data dir>/<project hash>/net` is mounted at `/log`, into
-  the companion only (the jail never gets it). The folder is created and set to 1777 explicitly (umask does not matter):
-  under rootful Docker the companion's root keeps only `NET_ADMIN`, no `CAP_DAC_OVERRIDE`, so it can create files only
-  in a folder "other" may write; the folders above it are the user's private ones, and the sticky bit leaves deleting to
-  the folder's owner and the file's owner. No SELinux suffix is added to the mount: openjail has none on any other mount.
+  the companion only (the jail never gets it). The folder is set to 777 and the log files to 666 explicitly (umask does not
+  matter): under rootful Docker the companion's root keeps only `NET_ADMIN`, no `CAP_DAC_OVERRIDE`, so it can create,
+  append and rename only where "other" may, and the same project under another engine is written by another user
+  (first Docker start after Podman runs failed on exactly that: the existing file was the user's, 644). The folders
+  above it are the user's private ones. No SELinux suffix is added to the mount: openjail has none on any other mount.
 - **Departure from the plan: the start waits for the listener's first line.** A single `inspect` after `run -d` would
   nearly always see a container that is still running, since the listener fails a few tens of milliseconds later (it
   cannot write, or cannot bind). `net_up` therefore polls `inspect -f '{{.State.Running}}'` and the log file until
@@ -429,7 +430,7 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   (`tests/cli/test_netlog.py`).
 - Not done / not verified: the image was not built here; the listener has not run in a companion under Docker or rootless Podman (that `CAP_NET_ADMIN`
   alone lets it bind the nflog group in the container's namespace, that `nfnetlink_log` is available or loads on
-  demand there); the 1777 folder and the file the companion's root creates, under rootful Docker, rootless Docker and
+  demand there); the 777 folder and the file the companion's root creates, under rootful Docker, rootless Docker and
   rootless Podman (where the companion's root is the user); a rotation with the file owned by another uid; IPv6 packets
   in the log; a 120-character prefix in the kernel (nft accepts it; only the syntax was loaded); that `stop -t 3` leaves
   the listener time for its last line; SELinux hosts (no relabelling of the mount); `inspect` failing, rather than
