@@ -306,7 +306,8 @@ class PodmanNetworks(ContCase):
                 self.stderr_of_start()
                 self.assertEqual(values(self.companion_run(), "--network"), [])
                 (alias,) = values(self.companion_run(), "--add-host")  # the host alias only
-                self.assertTrue(alias.startswith("host.") and alias.endswith(":host-gateway"), alias)
+                # its value depends on the machine the tests run on (a docker0 interface gives its address)
+                self.assertTrue(alias.startswith("host.docker.internal:"), alias)
                 self.assertEqual(values(self.companion_run(), "--label").count(LABEL), 0)
                 self.oj("stop")
 
