@@ -19,6 +19,7 @@ EMPTY = {"host4": [], "host6": [], "subnets4": [], "subnets6": [], "dns": []}
 
 
 ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"'
+REFUSE = 'reject with icmpx type admin-prohibited'  # what a refused packet gets: an answer at once, not a silent drop
 MLD = 'icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop comment "ipv6 multicast reports"'
 
 
@@ -172,14 +173,14 @@ class Parser(Base):
 class Rules(Base):
     def test_nothing_open_still_closes_everything(self):
         self.assertEqual(self.rules(), [
-            'ip daddr 127.0.0.11 counter drop comment "engine resolver"',
+            'ip daddr 127.0.0.11 counter reject with icmpx type admin-prohibited comment "engine resolver"',
             'oifname "lo" accept',
             "ct state established,related accept", ND,
-            'ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"',
-            'ip6 daddr { fd00::20 } counter drop comment "host"',
-            'ip daddr { 10.89.0.0/24 } counter drop comment "containers"',
-            'ip6 daddr { fd00:1::/64 } counter drop comment "containers"',
-            MLD, 'counter drop comment "refused"'])
+            'ip daddr { 10.89.0.1, 192.168.1.20 } counter reject with icmpx type admin-prohibited comment "host"',
+            'ip6 daddr { fd00::20 } counter reject with icmpx type admin-prohibited comment "host"',
+            'ip daddr { 10.89.0.0/24 } counter reject with icmpx type admin-prohibited comment "containers"',
+            'ip6 daddr { fd00:1::/64 } counter reject with icmpx type admin-prohibited comment "containers"',
+            MLD, 'counter reject with icmpx type admin-prohibited comment "refused"'])
 
     def test_the_table_and_the_chain(self):
         text = self.mod.net_rules(self.cfg(), FACTS)
@@ -190,8 +191,8 @@ class Rules(Base):
     def test_no_facts_is_the_step_one_ruleset_plus_a_note(self):
         r = self.rules(facts=None)
         self.assertEqual(r[0], "# host addresses, the engine's subnets and the resolvers are read from the companion at start")
-        self.assertEqual(r[1:], ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                                 "ct state established,related accept", ND, MLD, 'counter drop comment "refused"'])
+        self.assertEqual(r[1:], ['ip daddr 127.0.0.11 counter reject with icmpx type admin-prohibited comment "engine resolver"', 'oifname "lo" accept',
+                                 "ct state established,related accept", ND, MLD, 'counter reject with icmpx type admin-prohibited comment "refused"'])
 
     def test_empty_facts_leave_no_empty_set(self):
         for table in ({}, {"internet": True, "lan": True, "host": True}, {"host": [22]}):
@@ -200,8 +201,8 @@ class Rules(Base):
                 self.assertNotIn("{ }", text)
                 self.assertNotIn("{  }", text)
         r = self.rules(facts=EMPTY)
-        self.assertEqual(r, ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                             "ct state established,related accept", ND, MLD, 'counter drop comment "refused"'])
+        self.assertEqual(r, ['ip daddr 127.0.0.11 counter reject with icmpx type admin-prohibited comment "engine resolver"', 'oifname "lo" accept',
+                             "ct state established,related accept", ND, MLD, 'counter reject with icmpx type admin-prohibited comment "refused"'])
 
     def test_everything_open_in_order(self):
         r = self.rules(internet=True, lan=True, host=True)
@@ -215,13 +216,13 @@ class Rules(Base):
     def test_host_and_containers_are_closed_before_lan_and_internet(self):
         r = self.rules(internet=True, lan=True, host=[22])
         first = {w: min(i for i, x in enumerate(r) if f'comment "{w}"' in x and "accept" in x) for w in ("lan", "internet")}
-        drop = {w: max(i for i, x in enumerate(r) if f'comment "{w}"' in x and "drop" in x) for w in ("host", "containers")}
+        drop = {w: max(i for i, x in enumerate(r) if f'comment "{w}"' in x and REFUSE in x) for w in ("host", "containers")}
         for opening in first.values():
             for closing in drop.values():
                 self.assertLess(closing, opening)
         # and the ports opened on the host come before the host is closed
         self.assertLess(min(i for i, x in enumerate(r) if 'accept comment "host"' in x),
-                        min(i for i, x in enumerate(r) if 'drop comment "host"' in x))
+                        min(i for i, x in enumerate(r) if 'reject with icmpx type admin-prohibited comment "host"' in x))
 
     def test_dns_only_with_internet(self):
         self.assertFalse([x for x in self.rules(lan=True, host=True) if "dns" in x])
@@ -236,7 +237,7 @@ class Rules(Base):
 
     def test_dockers_resolver_is_closed_unless_internet_opens_it(self):
         docker = dict(FACTS, dns=["127.0.0.11"])
-        closed = 'ip daddr 127.0.0.11 counter drop comment "engine resolver"'
+        closed = 'ip daddr 127.0.0.11 counter reject with icmpx type admin-prohibited comment "engine resolver"'
         self.assertIn(closed, self.rules(facts=docker))
         self.assertIn(closed, self.rules(facts=docker, lan=True))
         r = self.rules(facts=docker, internet=True)
@@ -289,7 +290,7 @@ class Rules(Base):
         self.assertIn('ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, '
                       '192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter accept comment "internet"', r)
         self.assertIn('ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8 } counter accept comment "internet"', r)
-        self.assertEqual(r[-1], 'counter drop comment "refused"')
+        self.assertEqual(r[-1], 'counter reject with icmpx type admin-prohibited comment "refused"')
 
     def test_nothing_opened_means_no_accept_but_loopback_and_replies(self):
         r = self.rules()
@@ -325,6 +326,23 @@ class LogSettings(Base):
         self.assertTrue({"log", "log_max_mib"} <= self.mod.NET_KEYS)
 
 
+class ActiveRefusal(Base):
+    """Refused traffic is answered at once, so that a tool fails fast instead of waiting for its timeout; the answer
+    is "administratively prohibited", which a program sees as "No route to host", not as a closed port."""
+
+    def test_every_closing_rule_refuses_actively_and_none_drops_silently(self):
+        mod = self.mod
+        facts = {"host4": ["10.89.0.1"], "host6": ["fd00::20"], "subnets4": ["10.89.0.0/24"], "subnets6": [],
+                 "dns": ["127.0.0.53"], "targets": []}
+        body = [l.strip() for l in mod.net_rules({"internet": True, "lan": True, "host": [], "containers": False,
+                                                  "log": "off", "log_max_mib": 16}, facts).splitlines()]
+        closing = [l for l in body if 'comment "' in l and not l.endswith(('"dns"', '"lan"', '"internet"', '"ipv6 neighbours"'))]
+        self.assertEqual([l for l in closing if " drop " in l], [MLD])  # the kernel's own group reports only
+        for word in ("engine resolver", "host", "containers", "refused"):
+            self.assertTrue([l for l in closing if l.endswith(f'{REFUSE} comment "{word}"')], word)
+        self.assertEqual(mod.NET_REFUSE, REFUSE)
+
+
 class LogStatements(Base):
     """net_rules with the connection log: a statement between `counter` and the verdict, by mode."""
 
@@ -342,14 +360,14 @@ class LogStatements(Base):
             if line.startswith("#") or any(w in line for w in ('oifname "lo"', "ct state", "icmpv6")):
                 continue
             with self.subTest(line=line):
-                self.assertRegex(line, r'^.* (counter )?log group 1 prefix "(allow|refuse) [^"]+" (accept|drop) comment "[^"]+"$')
+                self.assertRegex(line, r'^.* (counter )?log group 1 prefix "(allow|refuse) [^"]+" (accept|reject with icmpx type admin-prohibited) comment "[^"]+"$')
 
     def test_the_statement_sits_between_the_counter_and_the_verdict(self):
         r = self.lines("all")
         self.assertIn('ip daddr 10.0.0.5 tcp dport { 443 } counter log group 1 prefix "allow lan" accept comment "lan"', r)
-        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter log group 1 prefix "refuse host" drop comment "host"', r)
-        self.assertIn('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" drop comment "engine resolver"', r)
-        self.assertEqual(r[-1], 'counter log group 1 prefix "refuse refused" drop comment "refused"')
+        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter log group 1 prefix "refuse host" reject with icmpx type admin-prohibited comment "host"', r)
+        self.assertIn('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" reject with icmpx type admin-prohibited comment "engine resolver"', r)
+        self.assertEqual(r[-1], 'counter log group 1 prefix "refuse refused" reject with icmpx type admin-prohibited comment "refused"')
 
     def test_dns_has_no_counter_and_the_statement_goes_before_accept(self):
         r = self.lines("all", facts=dict(FACTS, dns=["10.89.0.1", "fd00::53"]))
@@ -374,15 +392,15 @@ class LogStatements(Base):
             with self.subTest(line=line):
                 if line == MLD:  # the kernel's own group reports: dropped, never logged
                     self.assertNotIn("log group", line)
-                elif " drop " in line:
-                    self.assertRegex(line, r'counter log group 1 prefix "refuse [^"]+" drop comment')
+                elif f" {REFUSE} " in line:
+                    self.assertRegex(line, r'counter log group 1 prefix "refuse [^"]+" reject with icmpx type admin-prohibited comment')
                 else:
                     self.assertNotIn("log group", line)
 
     def test_refused_without_the_engine_networks_drop_logs_the_other_drops(self):
         r = self.lines("refused")  # containers = true turns that drop into an accept: not logged
         self.assertFalse([l for l in r if 'comment "containers"' in l and "log group" in l])
-        self.assertTrue([l for l in r if 'comment "host"' in l and "drop" in l and "log group" in l])
+        self.assertTrue([l for l in r if 'comment "host"' in l and REFUSE in l and "log group" in l])
 
     def test_loopback_replies_and_neighbours_are_never_logged(self):
         for mode in ("all", "refused"):
@@ -397,8 +415,8 @@ class LogStatements(Base):
         # the same rules as `all`, minus the statement: the log adds nothing else
         self.assertEqual(self.LOG.sub("", self.text("all")), off)
         self.assertEqual(self.LOG.sub("", self.text("refused")), off)
-        self.assertIn('ip daddr 127.0.0.11 counter drop comment "engine resolver"', off)
-        self.assertIn('\n        counter drop comment "refused"\n', off)
+        self.assertIn('ip daddr 127.0.0.11 counter reject with icmpx type admin-prohibited comment "engine resolver"', off)
+        self.assertIn('\n        counter reject with icmpx type admin-prohibited comment "refused"\n', off)
 
     def test_a_config_without_log_keys_is_off(self):
         cfg = self.cfg(internet=True)
@@ -417,8 +435,8 @@ class LogStatements(Base):
         self.assertTrue(line.endswith(f'comment "container {name}"'))
 
     def test_a_short_prefix_is_not_padded(self):
-        self.assertEqual(self.mod.net_log_stmt("all", "drop", "lan"), 'log group 1 prefix "refuse lan" ')
-        self.assertEqual(self.mod.net_log_stmt("off", "drop", "lan"), "")
+        self.assertEqual(self.mod.net_log_stmt("all", REFUSE, "lan"), 'log group 1 prefix "refuse lan" ')
+        self.assertEqual(self.mod.net_log_stmt("off", REFUSE, "lan"), "")
         self.assertEqual(self.mod.net_log_stmt("refused", "accept", "lan"), "")
 
 
@@ -440,10 +458,10 @@ class Targets(Base):
                       ("openjail-llm:11435", "openjail-llm", "172.17.0.2"), ("cache", "cache", "172.20.0.5"))
         i = r.index('ip daddr 172.17.0.2 tcp dport { 11435 } counter accept comment "container openjail-llm"')
         self.assertEqual(r[i + 1], 'ip daddr 172.20.0.5 counter accept comment "container cache"')
-        self.assertEqual(r[i - 2:i], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"',
-                                      'ip6 daddr { fd00::20 } counter drop comment "host"'])
-        self.assertEqual(r[i + 2], 'ip daddr { 10.89.0.0/24 } counter drop comment "containers"')
-        self.assertEqual(r[i + 3], 'ip6 daddr { fd00:1::/64 } counter drop comment "containers"')
+        self.assertEqual(r[i - 2:i], ['ip daddr { 10.89.0.1, 192.168.1.20 } counter reject with icmpx type admin-prohibited comment "host"',
+                                      'ip6 daddr { fd00::20 } counter reject with icmpx type admin-prohibited comment "host"'])
+        self.assertEqual(r[i + 2], 'ip daddr { 10.89.0.0/24 } counter reject with icmpx type admin-prohibited comment "containers"')
+        self.assertEqual(r[i + 3], 'ip6 daddr { fd00:1::/64 } counter reject with icmpx type admin-prohibited comment "containers"')
 
     def test_with_lan_and_internet_after_them(self):
         r = self.body({"lan": True, "internet": True, "containers": ["cache"]}, ("cache", "cache", "10.89.0.7"))
@@ -468,22 +486,22 @@ class Targets(Base):
 
     def test_the_engine_networks_stay_closed_for_a_list(self):
         r = self.body({"containers": ["cache"]}, ("cache", "cache", "10.89.0.7"))
-        self.assertIn('ip daddr { 10.89.0.0/24 } counter drop comment "containers"', r)
+        self.assertIn('ip daddr { 10.89.0.0/24 } counter reject with icmpx type admin-prohibited comment "containers"', r)
         self.assertNotIn('ip daddr { 10.89.0.0/24 } counter accept comment "containers"', r)
 
     def test_true_replaces_the_drop_by_an_accept_in_the_same_place(self):
         before = self.rules(containers=False)
         after = self.rules(containers=True)
-        self.assertEqual([x.replace(" accept ", " drop ") if 'comment "containers"' in x else x for x in after], before)
+        self.assertEqual([x.replace(" accept ", f" {REFUSE} ") if 'comment "containers"' in x else x for x in after], before)
         self.assertIn('ip daddr { 10.89.0.0/24 } counter accept comment "containers"', after)
         self.assertIn('ip6 daddr { fd00:1::/64 } counter accept comment "containers"', after)
-        self.assertFalse([x for x in after if "drop" in x and 'comment "containers"' in x])
-        self.assertLess(max(i for i, x in enumerate(after) if 'comment "host"' in x and "drop" in x),
+        self.assertFalse([x for x in after if REFUSE in x and 'comment "containers"' in x])
+        self.assertLess(max(i for i, x in enumerate(after) if 'comment "host"' in x and REFUSE in x),
                         min(i for i, x in enumerate(after) if 'comment "containers"' in x))
 
     def test_true_still_leaves_the_host_closed(self):
         r = self.rules(containers=True, lan=True)
-        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter drop comment "host"', r)
+        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter reject with icmpx type admin-prohibited comment "host"', r)
 
     def test_an_empty_subnet_set_leaves_the_rule_out_for_true(self):
         self.assertFalse([x for x in self.rules(EMPTY, containers=True) if 'comment "containers"' in x])
@@ -575,7 +593,7 @@ class Facts(Base):
         self.assertEqual(facts["host6"], ["fd00::20", "fe80::1"])
         rules = self.mod.net_rules({"internet": True, "lan": True, "host": False}, facts)
         body = [l.strip() for l in rules.splitlines()]
-        closed = body.index('ip6 daddr { fd00::20, fe80::1 } counter drop comment "host"')
+        closed = body.index('ip6 daddr { fd00::20, fe80::1 } counter reject with icmpx type admin-prohibited comment "host"')
         self.assertLess(closed, next(i for i, l in enumerate(body) if 'comment "lan"' in l))
 
     def test_local_ips6_reads_the_kernel_table(self):
@@ -604,7 +622,7 @@ class Facts(Base):
             facts = self.mod.net_facts("jail-net")
         self.assertEqual(facts["subnets4"], ["172.17.0.0/16", "172.18.0.0/16"])
         body = [l.strip() for l in self.mod.net_rules({"internet": False, "lan": True, "host": False}, facts).splitlines()]
-        closed = body.index('ip daddr { 172.17.0.0/16, 172.18.0.0/16 } counter drop comment "containers"')
+        closed = body.index('ip daddr { 172.17.0.0/16, 172.18.0.0/16 } counter reject with icmpx type admin-prohibited comment "containers"')
         self.assertLess(closed, next(i for i, l in enumerate(body) if 'comment "lan"' in l))
 
     def test_loopback_is_not_the_host(self):

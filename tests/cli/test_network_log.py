@@ -318,16 +318,16 @@ class Rules(NetCase):
     def test_the_default_logs_every_opening_and_the_refusals(self):
         rules = self.rules('internet = true\nlan = ["10.0.0.5:443"]')
         self.assertIn('ip daddr 10.0.0.5 tcp dport { 443 } counter log group 1 prefix "allow lan" accept comment "lan"', rules)
-        self.assertEqual(rules[-3], 'counter log group 1 prefix "refuse refused" drop comment "refused"')
+        self.assertEqual(rules[-3], 'counter log group 1 prefix "refuse refused" reject with icmpx type admin-prohibited comment "refused"')
 
     def test_refused_logs_only_the_drops(self):
         rules = self.rules('internet = true\nlan = ["10.0.0.5:443"]\nlog = "refused"')
         self.assertIn('ip daddr 10.0.0.5 tcp dport { 443 } counter accept comment "lan"', rules)
-        self.assertEqual(rules[-3], 'counter log group 1 prefix "refuse refused" drop comment "refused"')
+        self.assertEqual(rules[-3], 'counter log group 1 prefix "refuse refused" reject with icmpx type admin-prohibited comment "refused"')
 
     def test_off_logs_nothing(self):
         rules = self.rules('internet = true\nlog = "off"')
-        self.assertEqual(rules[-3], 'counter drop comment "refused"')
+        self.assertEqual(rules[-3], 'counter reject with icmpx type admin-prohibited comment "refused"')
         self.assertFalse([r for r in rules if "log group" in r])
 
 

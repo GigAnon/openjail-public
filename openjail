@@ -2182,11 +2182,19 @@ def net_ranges(ranges):
     return net_set(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges)
 
 
+# What a refused packet gets. Not a silent drop: the program that sent it is told at once (TCP: "No route to host",
+# or "Permission denied" over IPv6) instead of waiting for its own timeout, which for a tool an agent runs can be
+# minutes. The answer is made inside the jail's namespace and tells nobody outside anything. "Administratively
+# prohibited" and not a TCP reset, so that a refusal by these rules does not read as a closed port on a machine
+# that was reached ("Connection refused").
+NET_REFUSE = "reject with icmpx type admin-prohibited"
+
+
 def net_log_stmt(mode, verdict, comment):
     """The nft statement (with a trailing space) that hands one packet to the connection log's listener (group 1), or
     "" when the log is not to hold this rule: `off` holds nothing, `refused` only the drops. The prefix is `allow ` or
     `refuse ` and the rule's comment, at most 120 characters (the listener splits it at the first space)."""
-    if mode in (None, "off") or (mode == "refused" and verdict != "drop"):
+    if mode in (None, "off") or (mode == "refused" and verdict == "accept"):
         return ""
     prefix = f"{'allow' if verdict == 'accept' else 'refuse'} {comment}"[:NET_PREFIX_MAX]
     return f'log group 1 prefix "{prefix}" '
@@ -2233,7 +2241,7 @@ def net_rules(cfg, facts):
         if isinstance(cfg.get("containers"), list):
             rules.append("# the named containers' addresses are read from the engine at start")
     if not (cfg["internet"] and "127.0.0.11" in dns):
-        add("ip daddr 127.0.0.11", "drop", "engine resolver")
+        add("ip daddr 127.0.0.11", NET_REFUSE, "engine resolver")
     rules += ['oifname "lo" accept', "ct state established,related accept",
               # IPv6 finds its next hop with ICMPv6 on the link (IPv4's ARP is not filtered here): without these no
               # IPv6 packet leaves at all, replies to a published port included
@@ -2250,13 +2258,13 @@ def net_rules(cfg, facts):
         for e in cfg["host"]:
             ports.setdefault(e["proto"], []).extend(e["ports"])
         per_family(h4, h6, ports, "accept", "host")
-    per_family(h4, h6, None, "drop", "host")
+    per_family(h4, h6, None, NET_REFUSE, "host")
     for t in (facts or {}).get("targets", []):
         e = t["entry"]
         ports = {e["proto"]: e["ports"]} if e["ports"] else None
         v6 = ":" in t["ip"]
         per_family([] if v6 else [t["ip"]], [t["ip"]] if v6 else [], ports, "accept", f"container {t['name']}", plain=True)
-    per_family(c4, c6, None, "accept" if cfg.get("containers") is True else "drop", "containers")
+    per_family(c4, c6, None, "accept" if cfg.get("containers") is True else NET_REFUSE, "containers")
     if cfg["lan"] is True:
         per_family(list(NET_LAN4), list(NET_LAN6), None, "accept", "lan")
     else:
@@ -2272,7 +2280,7 @@ def net_rules(cfg, facts):
     # what the agents do: dropped like the rest, but not counted or logged as a refused connection
     rules.append('icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop '
                  'comment "ipv6 multicast reports"')
-    add("", "drop", "refused")
+    add("", NET_REFUSE, "refused")
     return ('table inet openjail {\n'
             '    chain out {\n'
             '        type filter hook output priority 0; policy drop;\n'

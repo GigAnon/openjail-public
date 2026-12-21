@@ -448,6 +448,22 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
 - Not run on a real engine: `log = "refused"` and `"off"`, rotation at the cap, a log first created under Docker
   and then written under Podman.
 
+- Seen on real engines since (rootful Docker 29, rootless Podman 5.4): `log = "refused"` (drops only), `log = "off"`
+  (no listener, the files untouched), rotation at a 1 MiB cap (12,000 refused attempts, none lost, the two files
+  under the cap), and one log written by both engines in turn, in each order.
+
+## Refused traffic is answered (after step 5)
+
+Operator's decision, 2026-12-21: tools must fail fast, not hang. The rules that close something (engine resolver,
+host, containers, the final one) no longer drop silently: they `reject with icmpx type admin-prohibited`. A program
+gets "No route to host" at once for TCP (seen in a network namespace: 0.00 s instead of the connect timeout), and
+"Permission denied" over IPv6 by the kernel's mapping (not tried). The answer is generated inside the jail's own
+namespace. It is not a TCP reset, so a refusal by the rules does not read as a closed port on a reached machine.
+The chain's policy stays drop, and the kernel's IPv6 group reports are still dropped without an answer.
+
+The same day the operator stated the threat model this feature serves: agents being careless, not agents trying to
+escape; a container is not a security boundary. The README's network section says so.
+
 ## Implemented so far (step 5)
 
 - Two global options, repeatable: `--net RULE` (adds to what the `[network]` table opens) and `--net-only RULE` (replaces

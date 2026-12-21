@@ -132,7 +132,7 @@ class DenyAll(NetCase):
         accepts = [l for l in body if "accept" in l]
         self.assertEqual(accepts, ['oifname "lo" accept', "ct state established,related accept", ND])
         # the engine's resolver address is closed before loopback is accepted
-        self.assertLess(body.index('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" drop comment '
+        self.assertLess(body.index('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" reject with icmpx type admin-prohibited comment '
                                    '"engine resolver"'), body.index('oifname "lo" accept'))
 
     def test_a_second_start_reuses_the_running_jail(self):

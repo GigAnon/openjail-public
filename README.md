@@ -606,6 +606,10 @@ By default a jail is on the engine's network: its agents can reach the internet,
 of this host that listen beyond 127.0.0.1. A `[network]` table in `openjail.toml` closes all of it, then opens only
 what you list:
 
+What it is for: keeping an agent from reaching what it has no business with (a careless `curl`, a tool that phones
+home, a scan of the local network), and recording what it tried. It is a guardrail against agents being careless, not
+a wall against one that is trying to get out: a container is not a security boundary.
+
 ```toml
 [network]                 # present, even empty: nothing leaves the jail
 internet = true           # bool only
@@ -663,6 +667,9 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
     `gone or stopped`) and a command that finds the jail already running prints a `warning:` line on stderr. `openjail
     reload` takes the new address. A container started with a fixed address (`--ip`, on a network of its own) never
     has the problem.
+- **Refused, not ignored.** A connection the rules do not allow is answered at once: the program gets "No route to
+  host" ("Permission denied" over IPv6) instead of waiting for its own timeout, so a tool fails fast. That error is
+  not the "Connection refused" of a closed port on a machine that was reached, which tells the two apart.
 - **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS (only with `internet = true`); `host`
   ports; then this host's addresses are **closed**; the named `containers` are opened; the engine's networks and the host's container bridges are
   **closed** (opened instead with `containers = true`); then `lan`; then `internet`; the rest

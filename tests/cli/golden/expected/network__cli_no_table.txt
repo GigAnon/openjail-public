@@ -5,7 +5,7 @@ docker exec -i openjail-jail-<hex>-net nft -f -
 #       chain out {
 #           type filter hook output priority 0; policy drop;
 #           # host addresses, the engine's subnets and the resolvers are read from the companion at start
-#           ip daddr <IP> counter log group 1 prefix "refuse engine resolver" drop comment "engine resolver"
+#           ip daddr <IP> counter log group 1 prefix "refuse engine resolver" reject with icmpx type admin-prohibited comment "engine resolver"
 #           oifname "lo" accept
 #           ct state established,related accept
 #           icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"
@@ -13,7 +13,7 @@ docker exec -i openjail-jail-<hex>-net nft -f -
 #           ip daddr != { 0.0.0.0/8, <IP>/8, <IP>/10, <IP>/8, <IP>/16, <IP>/12, <IP>/16, <IP>/4, <IP>/4 } counter log group 1 prefix "allow internet" accept comment "internet"
 #           ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8 } counter log group 1 prefix "allow internet" accept comment "internet"
 #           icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop comment "ipv6 multicast reports"
-#           counter log group 1 prefix "refuse refused" drop comment "refused"
+#           counter log group 1 prefix "refuse refused" reject with icmpx type admin-prohibited comment "refused"
 #       }
 #   }
 docker run --rm --init --pull never --name openjail-jail-<hex> --label openjail=1 --label openjail.project=<HASH> --label openjail.role=server --label openjail.path=<WORK>/jail --label openjail.tools=opencode --label openjail.fp=<FP> --user <uid>:<gid> --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 8g --memory-swap 8g --cpus 2 --pids-limit 4096 --shm-size 1g --network container:openjail-jail-<hex>-net -e HOME=/home/openjail -w /workspace -v <WORK>/jail/workspace:/workspace -v <HOME>/.local/share/openjail/<HASH>/home:/home/openjail -v <HOME>/.local/share/openjail/<HASH>/tmp:/tmp -v <HOME>/.cache/openjail/passwd-<uid>-<gid>:/etc/passwd:ro -v <HOME>/.cache/openjail/group-<uid>-<gid>:/etc/group:ro -e USER=openjail -v <HOME>/.local/share/openjail/<HASH>/hardening/opencode.json:/etc/opencode/opencode.json:ro -e PYTHONUNBUFFERED -e OPENCODE_DISABLE_FREE_MODELS -e GIT_AUTHOR_NAME -e GIT_AUTHOR_EMAIL -e GIT_COMMITTER_NAME -e GIT_COMMITTER_EMAIL -d openjail/opencode:latest sleep infinity

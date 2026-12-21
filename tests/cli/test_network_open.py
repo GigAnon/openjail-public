@@ -12,7 +12,7 @@ from test_gap_high import values  # noqa: E402
 
 LIST = "nft list table inet openjail"
 RULES = ('table inet openjail {\n\tchain out {\n\t\ttype filter hook output priority filter; policy drop;\n'
-         '\t\toifname "lo" accept\n\t\tcounter packets 12 bytes 840 drop comment "refused"\n\t}\n}\n')
+         '\t\toifname "lo" accept\n\t\tcounter packets 12 bytes 840 reject with icmpx type admin-prohibited comment "refused"\n\t}\n}\n')
 
 
 class Facts(NetCase):
@@ -75,7 +75,7 @@ class DryRun(NetCase):
         self.assertIn('ip daddr 10.0.0.0/8 tcp dport { 22, 443 } counter accept comment "lan"', rules)
         self.assertIn('ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, '
                       '192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter accept comment "internet"', rules)
-        self.assertEqual(rules[-3:], ['counter drop comment "refused"', "}", "}"])
+        self.assertEqual(rules[-3:], ['counter reject with icmpx type admin-prohibited comment "refused"', "}", "}"])
         # nothing is read from the engine under --dry-run, and no rule that needs what would be read
         self.assertNotIn("inspect", self.table_text)
         self.assertFalse([l for l in rules if 'comment "host"' in l or 'comment "containers"' in l])
@@ -99,7 +99,7 @@ class NetStatus(NetCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("outbound closed except: internet, host ports 11435", r.stdout)
         self.assertIn(f"companion  {comp}", r.stdout)
-        self.assertIn('counter packets 12 bytes 840 drop comment "refused"', r.stdout)
+        self.assertIn('counter packets 12 bytes 840 reject with icmpx type admin-prohibited comment "refused"', r.stdout)
         self.assertEqual([a for a in self.argvs() if a[0] == "exec"], [["exec", comp, "nft", "list", "table", "inet", "openjail"]])
 
     def test_a_table_that_opens_nothing(self):

@@ -12,15 +12,17 @@
 # Each line says what happened to one TCP connection:
 #   open      it connected: the rules let it through and something answered
 #   reached   "connection refused": the rules let it through, nothing listens on that port there
-#   closed    no answer in 4 s: dropped by the rules (or the address does not exist, or a firewall elsewhere)
+#   refused   refused at once by the jail's rules ("No route to host"; "Permission denied" over IPv6)
+#   closed    no answer in 4 s (the address does not exist, or a firewall elsewhere), or no route at all
 set -u
 
 try() {  # try LABEL ADDRESS PORT
     local out rc
     out=$(timeout 4 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1); rc=$?
     if [ $rc = 0 ]; then printf '%-8s %s\n' open "$1"
-    elif [ $rc = 124 ]; then printf '%-8s %s\n' closed "$1"
-    elif printf '%s' "$out" | grep -qi refused; then printf '%-8s %s\n' reached "$1"
+    elif [ $rc = 124 ]; then printf '%-8s %s\n' closed "$1 (no answer)"
+    elif printf '%s' "$out" | grep -qi 'connection refused'; then printf '%-8s %s\n' reached "$1"
+    elif printf '%s' "$out" | grep -qi 'no route to host\|permission denied'; then printf '%-8s %s\n' refused "$1"
     else printf '%-8s %s (%s)\n' closed "$1" "$(printf '%s' "$out" | sed 's/.*: //' | tail -1)"; fi
 }
 
