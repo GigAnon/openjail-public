@@ -13,6 +13,7 @@ docker exec -i openjail-jail-<hex>-net nft -f -
 #           ip6 daddr fd00::1 tcp dport { 443 } counter log group 1 prefix "allow lan" accept comment "lan"
 #           ip daddr != { 0.0.0.0/8, <IP>/8, <IP>/10, <IP>/8, <IP>/16, <IP>/12, <IP>/16, <IP>/4, <IP>/4 } counter log group 1 prefix "allow internet" accept comment "internet"
 #           ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8 } counter log group 1 prefix "allow internet" accept comment "internet"
+#           icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop comment "ipv6 multicast reports"
 #           counter log group 1 prefix "refuse refused" drop comment "refused"
 #       }
 #   }

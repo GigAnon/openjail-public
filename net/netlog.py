@@ -9,6 +9,9 @@ RULE"`); it appends one line per packet to a file the jail cannot see:
 
     time, allow or refuse, protocol, destination address, destination port (- when the protocol has none), the rule
 
+One line per attempt: the kernel's retries of an unanswered connection (same source port, within a minute) are not
+repeated.
+
 Lines that start with # are its own notes (start, rotation, stop). No payload is ever written.
 
 It is the companion's main process on purpose: if it cannot run or cannot write, it exits, the companion ends with
@@ -95,9 +98,9 @@ def attrs_of(data, start, end):
     return out
 
 
-def describe(packet):
-    """(protocol, destination address, destination port or "-") of an IP packet's first bytes; None when it is
-    neither IPv4 nor IPv6."""
+def parse(packet):
+    """(protocol, destination address, destination port or "-", source port bytes) of an IP packet's first bytes;
+    None when it is neither IPv4 nor IPv6."""
     if not packet:
         return None
     version = packet[0] >> 4
@@ -114,14 +117,41 @@ def describe(packet):
             proto, off = packet[off], off + (8 if proto == 44 else (packet[off + 1] + 1) * 8)
     else:
         return None
-    port = "-"
+    port, source = "-", b""
     if proto in (6, 17, 132) and off + 4 <= len(packet):
-        port = str(struct.unpack_from("!H", packet, off + 2)[0])
-    return PROTOS.get(proto, str(proto)), dst, port
+        port, source = str(struct.unpack_from("!H", packet, off + 2)[0]), packet[off:off + 2]
+    return PROTOS.get(proto, str(proto)), dst, port, source
 
 
-def lines_of(data):
-    """The log lines (without their time) for one datagram read from the socket."""
+def describe(packet):
+    """(protocol, destination address, destination port or "-"): what a log line says of a packet."""
+    p = parse(packet)
+    return p and p[:3]
+
+
+class Repeats:
+    """The same attempt seen again: a connection that gets no answer is retried by the kernel (the same packet, a
+    few seconds apart, for up to a minute), and every try reaches the rules. One line per attempt is enough. Two
+    connections to the same place differ by their source port, so each still gets its line."""
+
+    WINDOW, MAX = 60, 4096
+
+    def __init__(self):
+        self.seen = {}
+
+    def again(self, key, when):
+        last = self.seen.get(key)
+        self.seen[key] = when
+        if len(self.seen) > self.MAX:
+            self.seen = {k: t for k, t in self.seen.items() if when - t < self.WINDOW}
+            if len(self.seen) > self.MAX:
+                self.seen = {key: when}
+        return last is not None and when - last < self.WINDOW
+
+
+def lines_of(data, repeats=None, when=0.0):
+    """The log lines (without their time) for one datagram read from the socket; with `repeats`, without the tries
+    it has already seen."""
     out, pos = [], 0
     while pos + 16 <= len(data):
         n, mtype, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, pos)
@@ -129,10 +159,12 @@ def lines_of(data):
             break
         if mtype == (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_PACKET:
             a = attrs_of(data, pos + 20, pos + n)  # 16 of header, 4 of nfgenmsg
-            what = describe(a.get(NFULA_PAYLOAD, b""))
+            what = parse(a.get(NFULA_PAYLOAD, b""))
             verdict, _, rule = a.get(NFULA_PREFIX, b"").split(b"\0")[0].decode("ascii", "replace").strip().partition(" ")
             if what:
-                out.append(f"{verdict or '?'} {what[0]} {what[1]} {what[2]} {rule.strip() or '-'}")
+                line = f"{verdict or '?'} {what[0]} {what[1]} {what[2]} {rule.strip() or '-'}"
+                if repeats is None or not repeats.again((line, what[3]), when):
+                    out.append(line)
         pos += (n + 3) & ~3
     return out
 
@@ -178,6 +210,7 @@ def main(argv):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     log.write(f"# {now()} started{': ' + note if note else ''}")
+    repeats = Repeats()
     while True:
         try:
             data = sock.recv(65536)
@@ -187,7 +220,7 @@ def main(argv):
                 continue
             raise
         stamp = now()
-        for line in lines_of(data):
+        for line in lines_of(data, repeats, time.monotonic()):
             log.write(f"{stamp} {line}")
 
 

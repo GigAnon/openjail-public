@@ -699,8 +699,9 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   later command *without* them (or with others) says the configuration changed and that `openjail reload` applies it;
   `openjail --net internet reload` applies them. `net status` adds `in force since its start: ...` when the running
   companion's rules differ from what the table and the command line give now.
-- **The connection log.** One line per new connection, no payload (a refused attempt that the program retries gives a
-  line per try, since nothing was established):
+- **The connection log.** One line per connection attempt, no payload. The kernel's own retries of an unanswered
+  attempt (the same packet again, for up to a minute) are not repeated; a program that tries again opens a new
+  connection and gets a new line:
 
   ```
   2026-12-21T09:14:03+00:00 refuse tcp 192.168.1.20 22 lan

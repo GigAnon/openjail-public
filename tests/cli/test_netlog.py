@@ -133,6 +133,48 @@ class LinesOf(unittest.TestCase):
         self.assertTrue(line.startswith("refuse tcp 10.0.0.5 22 lan"))
 
 
+class Retries(unittest.TestCase):
+    """An unanswered connection is retried by the kernel with the same packet: one line per attempt, not per try."""
+
+    def sport(self, dport, source):
+        return struct.pack("!HH", source, dport) + b"\0" * 16
+
+    def test_the_same_attempt_seen_again_is_not_repeated(self):
+        seen = nl.Repeats()
+        syn = message("refuse host", ipv4(6, "10.0.0.5", self.sport(22, 40000)))
+        self.assertEqual(nl.lines_of(syn, seen, 100.0), ["refuse tcp 10.0.0.5 22 host"])
+        self.assertEqual(nl.lines_of(syn, seen, 101.0), [])
+        self.assertEqual(nl.lines_of(syn, seen, 104.0), [])
+        self.assertEqual(nl.lines_of(syn, seen, 135.0), [])  # each try extends the window: still the same attempt
+
+    def test_another_connection_to_the_same_place_gets_its_line(self):
+        seen = nl.Repeats()
+        first = message("allow internet", ipv4(6, "192.0.2.7", self.sport(443, 40000)))
+        second = message("allow internet", ipv4(6, "192.0.2.7", self.sport(443, 40001)))
+        self.assertEqual(len(nl.lines_of(first, seen, 1.0) + nl.lines_of(second, seen, 1.5)), 2)
+
+    def test_after_the_window_it_is_a_new_attempt(self):
+        seen = nl.Repeats()
+        syn = message("refuse host", ipv4(6, "10.0.0.5", self.sport(22, 40000)))
+        nl.lines_of(syn, seen, 0.0)
+        self.assertEqual(nl.lines_of(syn, seen, nl.Repeats.WINDOW + 1.0), ["refuse tcp 10.0.0.5 22 host"])
+
+    def test_a_different_verdict_or_rule_is_another_line(self):
+        seen = nl.Repeats()
+        p = ipv4(6, "10.0.0.5", self.sport(22, 40000))
+        self.assertEqual(len(nl.lines_of(message("refuse host", p), seen, 1.0) + nl.lines_of(message("allow host", p), seen, 1.1)), 2)
+
+    def test_what_it_remembers_stays_bounded(self):
+        seen = nl.Repeats()
+        for i in range(nl.Repeats.MAX * 3):
+            seen.again(("line", i), float(i) / 1000)
+        self.assertLessEqual(len(seen.seen), nl.Repeats.MAX + 1)
+
+    def test_without_it_every_packet_is_a_line(self):
+        syn = message("refuse host", ipv4(6, "10.0.0.5", self.sport(22, 40000)))
+        self.assertEqual(nl.lines_of(syn) + nl.lines_of(syn), ["refuse tcp 10.0.0.5 22 host"] * 2)
+
+
 class LogFile(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

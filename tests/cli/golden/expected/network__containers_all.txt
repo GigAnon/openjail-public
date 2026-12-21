@@ -9,6 +9,7 @@ docker exec -i openjail-jail-<hex>-net nft -f -
 #           oifname "lo" accept
 #           ct state established,related accept
 #           icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"
+#           icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop comment "ipv6 multicast reports"
 #           counter log group 1 prefix "refuse refused" drop comment "refused"
 #       }
 #   }

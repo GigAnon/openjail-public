@@ -383,9 +383,10 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
 ## Implemented so far (step 4)
 
 - `[network] log` (`"all"` by default, `"refused"`, `"off"`) and `log_max_mib` (integer, 1 to 1024, default 16); a bad
-  value is an error naming the key with an example. `net_cfg()` returns them as `log` and `log_max_mib`. A refused
-  attempt that the program retries is logged once per try (a dropped packet leaves no connection behind); not seen on a
-  real engine, from how the rules are ordered.
+  value is an error naming the key with an example. `net_cfg()` returns them as `log` and `log_max_mib`. Every
+  packet of a connection that is not established reaches the rules, so the kernel's retries of an unanswered attempt
+  do too; the listener writes one line per attempt (same verdict, rule, destination and source port within a
+  minute).
 - The rules (`net_rules`): `log group 1 prefix "allow|refuse COMMENT"` between `counter` and the verdict, the prefix cut
   to 120 characters. `all`: every accept and drop (the DNS accepts, which have no counter, get the statement before
   `accept`); `refused`: the drops only; `off`: the rules are exactly what they were. Loopback, replies and IPv6
@@ -433,6 +434,12 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   in the log; a 120-character prefix in the kernel (nft accepts it; only the syntax was loaded); that `stop -t 3` leaves
   the listener time for its last line; SELinux hosts (no relabelling of the mount); `inspect` failing, rather than
   reporting `false`, for a `--rm` container that already ended (both are handled); Debian 12 and Docker 20.10.
+
+- First run on a real engine (rootless Podman 5.4, the new image built there): the listener starts as the
+  companion's main process, every attempt of the check script appears with its verdict and rule, `stop` leaves a
+  "stopped" line, `net log` and `net log -f` read it. Two changes came out of it: the retries were logged one by
+  one (now one line per attempt), and each start logged the kernel's own IPv6 group reports as refused connections
+  (now dropped by a rule of their own, neither counted nor logged). Not yet run with Docker as the jail's engine.
 
 ## Implemented so far (step 5)
 

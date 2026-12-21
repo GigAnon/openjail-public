@@ -2268,6 +2268,10 @@ def net_rules(cfg, facts):
     if cfg["internet"]:
         add(f"ip daddr != {net_set(NET_PRIVATE4)}", "accept", "internet")
         add(f"ip6 daddr != {net_set(NET_PRIVATE6)}", "accept", "internet")
+    # the kernel's own IPv6 group reports (sent whenever an interface comes up) stay on the link and say nothing of
+    # what the agents do: dropped like the rest, but not counted or logged as a refused connection
+    rules.append('icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop '
+                 'comment "ipv6 multicast reports"')
     add("", "drop", "refused")
     return ('table inet openjail {\n'
             '    chain out {\n'

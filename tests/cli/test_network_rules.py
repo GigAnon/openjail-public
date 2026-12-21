@@ -19,6 +19,7 @@ EMPTY = {"host4": [], "host6": [], "subnets4": [], "subnets6": [], "dns": []}
 
 
 ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"'
+MLD = 'icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop comment "ipv6 multicast reports"'
 
 
 class Base(OpenjailUnit):
@@ -178,7 +179,7 @@ class Rules(Base):
             'ip6 daddr { fd00::20 } counter drop comment "host"',
             'ip daddr { 10.89.0.0/24 } counter drop comment "containers"',
             'ip6 daddr { fd00:1::/64 } counter drop comment "containers"',
-            'counter drop comment "refused"'])
+            MLD, 'counter drop comment "refused"'])
 
     def test_the_table_and_the_chain(self):
         text = self.mod.net_rules(self.cfg(), FACTS)
@@ -190,7 +191,7 @@ class Rules(Base):
         r = self.rules(facts=None)
         self.assertEqual(r[0], "# host addresses, the engine's subnets and the resolvers are read from the companion at start")
         self.assertEqual(r[1:], ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                                 "ct state established,related accept", ND, 'counter drop comment "refused"'])
+                                 "ct state established,related accept", ND, MLD, 'counter drop comment "refused"'])
 
     def test_empty_facts_leave_no_empty_set(self):
         for table in ({}, {"internet": True, "lan": True, "host": True}, {"host": [22]}):
@@ -200,14 +201,14 @@ class Rules(Base):
                 self.assertNotIn("{  }", text)
         r = self.rules(facts=EMPTY)
         self.assertEqual(r, ['ip daddr 127.0.0.11 counter drop comment "engine resolver"', 'oifname "lo" accept',
-                             "ct state established,related accept", ND, 'counter drop comment "refused"'])
+                             "ct state established,related accept", ND, MLD, 'counter drop comment "refused"'])
 
     def test_everything_open_in_order(self):
         r = self.rules(internet=True, lan=True, host=True)
         kinds = [x.rsplit('comment "', 1)[1][:-1] if "comment" in x else x for x in r]
         self.assertEqual(kinds, ["engine resolver", 'oifname "lo" accept', "ct state established,related accept", "ipv6 neighbours",
                                  "dns", "dns", "host", "host", "host", "host", "containers", "containers", "lan", "lan",
-                                 "internet", "internet", "refused"])
+                                 "internet", "internet", "ipv6 multicast reports", "refused"])
         self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter accept comment "host"', r)
         self.assertIn('ip6 daddr { fd00::20 } counter accept comment "host"', r)
 
@@ -371,7 +372,9 @@ class LogStatements(Base):
             if line.startswith("#"):
                 continue
             with self.subTest(line=line):
-                if " drop " in line:
+                if line == MLD:  # the kernel's own group reports: dropped, never logged
+                    self.assertNotIn("log group", line)
+                elif " drop " in line:
                     self.assertRegex(line, r'counter log group 1 prefix "refuse [^"]+" drop comment')
                 else:
                     self.assertNotIn("log group", line)
