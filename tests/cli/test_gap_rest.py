@@ -145,6 +145,19 @@ def free_port():
         return so.getsockname()[1]
 
 
+def free_ports(n):
+    """n distinct free ports: all the sockets are held until the last one is bound, or the kernel can hand the same
+    port out twice."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for so in socks:
+            so.bind(("127.0.0.1", 0))
+        return [so.getsockname()[1] for so in socks]
+    finally:
+        for so in socks:
+            so.close()
+
+
 def seed_script():
     """The SEED string of openjail (a concatenation of literals: read by ast, not by pattern)."""
     tree = ast.parse(OJ.read_text())
@@ -213,8 +226,9 @@ class RCase(BCase):
                        "&& : > squashfs-root/resources/app.asar\n")
         app.chmod(0o755)
         toml = cfg / "openjail.toml"
+        port, pi_port = free_ports(2)
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\n'
-                        f"openchamber_port = {free_port()}\nopenchamber_pi_port = {free_port()}\n" + toml.read_text())
+                        f"openchamber_port = {port}\nopenchamber_pi_port = {pi_port}\n" + toml.read_text())
 
 
 # ------------------------------------------------------------------------------------------------- info, several tools

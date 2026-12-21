@@ -98,12 +98,10 @@ class ChamberBase(BCase):
                        "mkdir -p squashfs-root/resources && : > squashfs-root/openchamber "
                        "&& : > squashfs-root/resources/app.asar\n")
         app.chmod(0o755)
-        with socket.socket() as so:
+        with socket.socket() as so, socket.socket() as so2:  # both held: the kernel cannot hand out the same port twice
             so.bind(("127.0.0.1", 0))
-            port = so.getsockname()[1]
-        with socket.socket() as so:
-            so.bind(("127.0.0.1", 0))
-            pi_port = so.getsockname()[1]
+            so2.bind(("127.0.0.1", 0))
+            port, pi_port = so.getsockname()[1], so2.getsockname()[1]
         toml = cfg / "openjail.toml"
         toml.write_text(f'openchamber = "OpenChamber.AppImage"\nweb_password = "pw"\nopenchamber_port = {port}\n'
                         f"openchamber_pi_port = {pi_port}\n" + toml.read_text())
