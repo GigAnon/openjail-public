@@ -139,6 +139,21 @@ class Refusals(ContCase):
         msg = self.refused("some-db: container not found in docker; start it first")
         self.assertIn("the jail was not started", msg)
 
+    def test_reload_refuses_before_it_stops_the_running_jail(self):
+        """A name that cannot be reached must not cost the jail that runs: the table is checked first."""
+        self.add_container("db")
+        self.table('containers = ["db"]')
+        self.assertEqual(self.oj("serve").returncode, 0)
+        before = sorted(c["name"] for c in self.state_containers())
+        toml = self.jail / "config" / "openjail.toml"
+        toml.write_text(toml.read_text().replace('containers = ["db"]', 'containers = ["nope"]'))
+        self.clear_log()
+        r = self.oj("reload")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nope: container not found in docker", r.stderr)
+        self.assertEqual([c for c in self.calls() if c.split()[1] in ("stop", "rm")], [])
+        self.assertEqual(sorted(c["name"] for c in self.state_containers()), before)
+
     def test_a_container_that_exists_under_the_other_engine(self):
         (self.bindir / "podman").symlink_to(FAKE_DIR / "docker")
         other = Path(self.state.parent) / "podman-state.json"

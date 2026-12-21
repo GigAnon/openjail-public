@@ -363,7 +363,13 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
 - Seen on a real engine (rootless Podman 5.4): the server restarted on its own network with its host ports still
   answering; a jail whose table names it reaches it by name on the listed port only, with the companion created on
   that network; everything else stays closed.
-- Not done / not verified: the rest of this step has not run on a real Docker or Podman. Assumed, not seen: the field names of
+  Also seen (rootless Podman 5.4 and rootful Docker 29): a target that stops or comes back with another address is
+  reported by `net status` and at the next start, and `reload` clears it; a missing name and a container of the
+  other engine are refused, in both directions; `containers = true` under Podman opens the containers of the
+  host's Docker bridges; with Docker as the jail's engine, a target on the default bridge and one on a user network
+  (joined by the companion after its start) are reached on their listed ports only.
+- `reload` checks the table (named containers included) before it stops the running jail.
+- Not verified on a real engine: the remaining assumptions below. Assumed, not seen: the field names of
   `inspect` (`.State.Running`, `.NetworkSettings.Networks.<net>.IPAddress`) for a user-network container on both
   engines and for a rootless Podman container on its default network (taken to have none); repeated `--network` on one
   Podman `run`, together with `--add-host` and `--userns keep-id`; `network connect` on a running container under Docker;

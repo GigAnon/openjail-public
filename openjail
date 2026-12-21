@@ -2738,6 +2738,10 @@ def cmd_reload(a):
     service end with the old one (said before). Not running: start it."""
     note_agent_flag(a)
     cur, _, nets = project_all()
+    if cur:  # refuse a [network] table that cannot be applied before the running container is stopped, not after
+        net = net_cfg()
+        if net is not None:
+            net_targets(net)
     for name, _ in cur:
         tools = [t for t in container_labels(name).get("openjail.tools", "").split(",") if t in TOOL_NAMES]
         if tools and not a.tool_flag and a.tool not in tools:  # a Pi-only image: `reload` restarts what is there
