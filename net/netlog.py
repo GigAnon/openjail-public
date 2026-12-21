@@ -158,7 +158,9 @@ class Log:
             self.f.close()
             os.replace(self.path, self.path + ".1")
             self.open()
-            self.f.write(f"# {now()} the older lines are in {os.path.basename(self.path)}.1\n")
+            note = f"# {now()} the older lines are in {os.path.basename(self.path)}.1\n"
+            self.f.write(note)
+            self.size += len(note)  # counted, or the two files could end up over the cap by the length of a note
         self.f.write(line)
         self.size += len(line)
 

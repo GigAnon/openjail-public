@@ -301,8 +301,10 @@ class TestC35OneContainerForEveryAgent(Scen):
         self.clone_container("openjail-jail-beef")
         r = self.oj("stop", "openjail-jail-beef")
         self.assertEqual(r.returncode, 0, r.stderr)
-        # the stop, then its network companion if it had one (always tried: the config may have changed since)
-        self.assertEqual(self.calls()[-2:], ["docker stop openjail-jail-beef", "docker rm -f openjail-jail-beef-net"])
+        # the stop, then its network companion if it had one (always tried: the config may have changed since): `stop -t 3`,
+        # and `rm -f` when that fails, which it does here since there is none
+        self.assertEqual(self.calls()[-3:], ["docker stop openjail-jail-beef", "docker stop -t 3 openjail-jail-beef-net",
+                                             "docker rm -f openjail-jail-beef-net"])
         self.assertEqual([c["name"] for c in self.containers()], [first])
 
 

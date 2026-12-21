@@ -1,9 +1,11 @@
 # Outbound network filtering per jail: audit and plan (no code yet)
 
-Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1, 2 and 3 of "Order of work" are
+Branch `network-filter`, started from main `6a6fe5d` (2026-12-20). Status: steps 1 to 4 of "Order of work" are
 implemented (the `openjail/net` image and the companion; the `internet`, `lan` and `host` openings, DNS and `net
-status`; `containers`, by name); step 3 departs from the plan below in two ways (see "Implemented so far (step 3)")
-and was checked against the fake engine only; the rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
+status`; `containers`, by name; the connection log and `net log`); step 3 departs from the plan below in two ways (see
+"Implemented so far (step 3)"), step 4 in one (see its section); all of it was checked against the fake engine only,
+apart from what each section says was seen on a real engine. The listener of step 4 was also run in a network namespace
+on a development machine (IPv4 only, outside any container). The rest of this document is the plan. `tests/net/probe.sh` checks what the mechanism needs from a host
 (section "Probe").
 
 ## Goal
@@ -243,8 +245,7 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   on a loopback address (127.0.0.11), and that resolver forwards other names to the host's DNS from outside the
   namespace. With loopback accepted, a jail with nothing open could still resolve outside names, which is a small
   channel out. Expected fix: a rule that closes that address unless DNS is opened; the probe reports what it sees.
-- **The listener**: `tcpdump` on the nflog group is what the probe uses; the real one must write the line format
-  above and rotate, in the smallest thing that does it.
+- **The listener**: `tcpdump` on the nflog group is what the probe uses; the real one is `net/netlog.py` (step 4).
 
 ## Implemented so far (step 1)
 
@@ -379,12 +380,65 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   join (refused), live rewriting of the rules, `doctor` lines for `containers`, `containers = true` on rootless Podman
   (the companion's own networks are the default one: only the host's container bridges are known).
 
+## Implemented so far (step 4)
+
+- `[network] log` (`"all"` by default, `"refused"`, `"off"`) and `log_max_mib` (integer, 1 to 1024, default 16); a bad
+  value is an error naming the key with an example. `net_cfg()` returns them as `log` and `log_max_mib`.
+- The rules (`net_rules`): `log group 1 prefix "allow|refuse COMMENT"` between `counter` and the verdict, the prefix cut
+  to 120 characters. `all`: every accept and drop (the DNS accepts, which have no counter, get the statement before
+  `accept`); `refused`: the drops only; `off`: the rules are exactly what they were. Loopback, replies and IPv6
+  neighbour discovery are never logged. Everything below `ct state established,related accept` only sees connections that
+  are not established yet, so no `ct state new` is needed. Every shape (all three modes; internet, lan, host and
+  containers; a 120-character prefix) was loaded with `nft -f` in a throwaway network namespace: syntax only.
+- The image: `python3-minimal` and the listener as `/usr/local/bin/openjail-netlog`, label `openjail.net=2`.
+  `check_net_image` reads the label before any start: with the log on, anything but `2` is refused with `openjail
+  build` (or `log = "off"`); with `log = "off"` any `openjail/net` image is accepted.
+- The companion (`net_up`): with the log on, its main process is `python3 /usr/local/bin/openjail-netlog
+  /log/connections.log 1 MAX_BYTES WHAT-THE-RULES-OPEN` and `<data dir>/<project hash>/net` is mounted at `/log`, into
+  the companion only (the jail never gets it). The folder is created and set to 1777 explicitly (umask does not matter):
+  under rootful Docker the companion's root keeps only `NET_ADMIN`, no `CAP_DAC_OVERRIDE`, so it can create files only
+  in a folder "other" may write; the folders above it are the user's private ones, and the sticky bit leaves deleting to
+  the folder's owner and the file's owner. No SELinux suffix is added to the mount: openjail has none on any other mount.
+- **Departure from the plan: the start waits for the listener's first line.** A single `inspect` after `run -d` would
+  nearly always see a container that is still running, since the listener fails a few tens of milliseconds later (it
+  cannot write, or cannot bind). `net_up` therefore polls `inspect -f '{{.State.Running}}'` and the log file until
+  the listener has written its `# ... started` line (at most 10 s); a companion that is not running, or silent for 10
+  s, ends the start: the companion is stopped, the jail is not started, and the message says the connection log could
+  not start, shows the last line of `connections.log` when it is the listener's `# ... fatal: ...` note, and names the
+  folder and `openjail build`. **No log, no network** is intended: the listener is the main process, so if it dies later
+  the companion ends and the jail has no network.
+- Stopping a companion: `stop -t 3`, then `rm -f` when that fails (the companion runs with `--rm`), so the listener can
+  write its `# ... stopped` line. In `stop`, `reload`, a failed start (`net_down`) and the sweep of a companion left
+  behind; printed under `--dry-run`.
+- `openjail net log [-f] [-n N]`: the last N lines (default 100; 0: everything), `connections.log.1` then
+  `connections.log`; `-f` follows the file (two polls a second), and when it is rotated (another inode, or shorter than
+  where it was read) reads what is left of the old one and goes on with the new. No table, `log = "off"` or no file yet:
+  one plain line, exit 0. It reads the host's files and needs no running jail.
+- `net status` has a line for the log (mode, path, size of both files, cap); `info` has `log` and `log_file` in
+  `network` and a few words in its text line; audit has one INFO line next to R3 (logged or not, and where); the
+  `openjail init` template has the two keys, commented. `gc` (with and without `--all` and `--days`) never touches the
+  `net` folder (it cleans `tmp/` and image tags only); `uninstall` removes it with the data dir. Both are tested.
+- One fix in the listener (`net/netlog.py`): the note it writes at the top of a rotated file was not counted in the
+  file's size, so the two files could end up over the cap by the length of a note.
+- The fake engine plays the listener's start line (or, with the state key `netlog`, a failure line and an exit), since the
+  start waits for it. The listener itself (netlink binding, parsing of real logged packets, rotation, clean stop) was run
+  in a network namespace on a development machine, IPv4 only, outside any container; its pure parts are unit-tested
+  (`tests/cli/test_netlog.py`).
+- Not done / not verified: the image was not built here (that `python3-minimal` has the modules the listener imports,
+  `socket` among them); the listener has not run in a companion under Docker or rootless Podman (that `CAP_NET_ADMIN`
+  alone lets it bind the nflog group in the container's namespace, that `nfnetlink_log` is available or loads on
+  demand there); the 1777 folder and the file the companion's root creates, under rootful Docker, rootless Docker and
+  rootless Podman (where the companion's root is the user); a rotation with the file owned by another uid; IPv6 packets
+  in the log; a 120-character prefix in the kernel (nft accepts it; only the syntax was loaded); that `stop -t 3` leaves
+  the listener time for its last line; SELinux hosts (no relabelling of the mount); `inspect` failing, rather than
+  reporting `false`, for a `--rm` container that already ended (both are handled); Debian 12 and Docker 20.10.
+
 ## Order of work (after the probe)
 
 1. The `openjail/net` image; companion and deny-all (`[network]` empty), ports and aliases moved to it, `stop`/`reload`/`list`/`gc` aware of it.
 2. `internet`, `lan`, `host` rules; DNS; `net status`; `info`, `doctor`, `audit`.
 3. `containers`: lookup by name, then links, the LLM server first. Done, without the links (see "Implemented so far (step 3)").
-4. Logs: listener, file, `net log`, rotation.
+4. Logs: listener, file, `net log`, rotation. Done (see "Implemented so far (step 4)").
 5. Command-line rules (`--net`, `--net-only`).
 6. Later batch: openings at run time (`net allow`); rules by domain; deny as the default without a table.
 

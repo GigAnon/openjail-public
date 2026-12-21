@@ -110,10 +110,14 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   `internet = true`. A named container must run in the same engine; openjail never modifies it: the companion joins a
   network it is already on (Docker: `network connect`; Podman: created on the targets' networks), the name resolves
   through the hosts file, and the address is taken at start (`net status` and a warning say when it moved:
-  `openjail reload`). The connection log is not in this version (refused). Without the table
+  `openjail reload`). **Connection log**: `log = "all"` (default; `"refused"`, `"off"`) writes one line per new
+  connection, allowed or refused, to a file on the host the jail cannot reach, capped by `log_max_mib` (16); `openjail
+  net log [-f] [-n N]` prints it. The listener is the companion's main process: no log, no network. `net status`, `info`
+  and `audit` report it. Without the table
   nothing changes, except one warning line at each start saying that outbound traffic is open (a later version
   closes it by default). Checked against a fake engine and, for the mechanism, with `tests/net/probe.sh`; not yet on a real
-  engine end to end (`containers`: fake engine only). README, "Network: closing outbound traffic".
+  engine end to end (`containers`, the log: fake engine only; the listener itself was run in a network namespace,
+  outside any container). README, "Network: closing outbound traffic".
 - `tests/net/probe.sh`: checks, without openjail, that a host's engine supports it.
 
 ### Image
@@ -168,6 +172,8 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`. Podman users also run
   `openjail llm restart` once to put the server on the `openjail-llm` network, which is what makes it reachable by name
   (`containers = ["openjail-llm:11435"]`) from a jail with a `[network]` table.
+- A project with a `[network]` table: `openjail build` once (new `openjail/net` image, with the connection log's
+  listener), because the log is on by default; an old image is refused with that hint. Or `log = "off"`.
 - One container per project: nothing to prepare. The first start of each project stops its old containers and merges
   its homes; logins are kept. If the image holds opencode and Pi and you use OpenChamber, add `openchamber_pi_port`
   to `openjail.toml` first. A Pi OpenChamber instance left running from before needs `openjail reload`.

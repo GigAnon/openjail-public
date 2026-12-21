@@ -25,7 +25,7 @@ ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }
 class NetCase(GapCase):
     def setUp(self):
         super().setUp()
-        self.edit_state(lambda st: st["images"].update({NET: {"labels": {"openjail.net": "1"}, "id": "sha256:" + "d" * 64}}))
+        self.edit_state(lambda st: st["images"].update({NET: {"labels": {"openjail.net": "2"}, "id": "sha256:" + "d" * 64}}))
 
     def table(self, text=""):
         toml = self.jail / "config" / "openjail.toml"  # after the template's tables
@@ -39,6 +39,17 @@ class NetCase(GapCase):
 
     def runs(self):
         return [a for a in self.argvs() if a[:1] == ["run"]]
+
+    def project_hash(self):
+        return json.loads(self.oj("info", "--json").stdout)["project"]["hash"]
+
+    def log_keys(self, mode="all"):
+        """What `info --json` says about the connection log of a table that does not set it."""
+        return {"log": mode, "log_file": str(self.net_dir() / "connections.log")}
+
+    def net_dir(self):
+        """The folder of the connection log on the host (the project's `net` folder)."""
+        return self.data / self.project_hash() / "net"
 
 
 class NoTable(NetCase):
@@ -82,8 +93,10 @@ class DenyAll(NetCase):
         self.assertIn("--read-only", comp)
         self.assertEqual(values(comp, "--pull"), ["never"])
         self.assertIn(NET, comp)
-        self.assertEqual(comp[comp.index(NET) + 1:], ["sleep", "infinity"])
-        self.assertEqual(values(comp, "-v"), [])  # no workspace, no home, no credentials
+        # with the connection log on (the default) the listener is the main process, and the log's folder the one mount:
+        # no workspace, no home, no credentials (log = "off": `sleep infinity` and no mount, see test_network_log)
+        self.assertEqual(comp[comp.index(NET) + 1:comp.index(NET) + 3], ["python3", "/usr/local/bin/openjail-netlog"])
+        self.assertEqual(values(comp, "-v"), [f"{self.net_dir()}:/log"])
         self.assertEqual(values(jail, "--cap-drop"), ["ALL"])
         self.assertEqual(values(jail, "--cap-add"), [])
 
@@ -118,7 +131,8 @@ class DenyAll(NetCase):
         accepts = [l for l in body if "accept" in l]
         self.assertEqual(accepts, ['oifname "lo" accept', "ct state established,related accept", ND])
         # the engine's resolver address is closed before loopback is accepted
-        self.assertLess(body.index('ip daddr 127.0.0.11 counter drop comment "engine resolver"'), body.index('oifname "lo" accept'))
+        self.assertLess(body.index('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" drop comment '
+                                   '"engine resolver"'), body.index('oifname "lo" accept'))
 
     def test_a_second_start_reuses_the_running_jail(self):
         self.oj("serve")
@@ -135,7 +149,7 @@ class DenyAll(NetCase):
         r = self.oj("stop")
         self.assertEqual(r.returncode, 0, r.stderr)
         ends = [a for a in self.argvs() if a[0] in ("stop", "rm")]
-        self.assertEqual(ends, [["stop", roles["server"]["name"]], ["rm", "-f", roles["net"]["name"]]])
+        self.assertEqual(ends, [["stop", roles["server"]["name"]], ["stop", "-t", "3", roles["net"]["name"]]])
         self.assertEqual(self.state_containers(), [])
 
     def test_stop_by_name_removes_its_companion(self):
@@ -296,11 +310,10 @@ class Config(NetCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.runs()), 2)
 
-    def test_log_keys_are_refused_for_now(self):
-        self.table('log = "all"')
+    def test_log_keys_are_accepted(self):  # step 3 refused them ("not in this version yet"); the bad values: test_network_rules
+        self.table('log = "refused"\nlog_max_mib = 4')
         r = self.oj("serve")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("[network] log in openjail.toml: the connection log is not in this version yet", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_not_a_table(self):
         toml = self.jail / "config" / "openjail.toml"
@@ -328,7 +341,7 @@ class Config(NetCase):
         self.assertIn("network    outbound closed ([network] table)", r.stdout)
         j = json.loads(self.oj("info", "--json").stdout)
         self.assertEqual(j["network"], {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False,
-                                  "containers": False})
+                                  "containers": False, **self.log_keys()})
 
     def test_info_does_not_count_the_companion_as_a_container(self):
         self.table()
@@ -352,7 +365,7 @@ class DryRun(NetCase):
     def test_dry_run_stop_names_the_companion(self):
         self.table()
         r = self.oj("--dry-run", "stop")
-        self.assertEqual(r.stdout.splitlines(), ["docker stop <container>", "docker rm -f <container>-net"])
+        self.assertEqual(r.stdout.splitlines(), ["docker stop <container>", "docker stop -t 3 <container>-net"])
 
 
 if __name__ == "__main__":

@@ -254,6 +254,25 @@ internet = true
 """
 args = ["net", "status"]
 
+[[case]]
+name = "network__log_refused"
+toml = """
+[network]
+internet = true
+log = "refused"
+log_max_mib = 2
+"""
+args = ["serve"]
+
+[[case]]
+name = "network__log_off"
+toml = """
+[network]
+internet = true
+log = "off"
+"""
+args = ["serve"]
+
 # ---------------------------------------------------------------- chamber
 [[case]]
 name = "chamber__no_config"

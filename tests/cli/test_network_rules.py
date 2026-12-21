@@ -2,6 +2,7 @@
 ruleset (net_rules, a pure function of the two). What the rules do in a kernel is checked by hand and by
 tests/net/probe.sh, never here: the suite does not need nft."""
 import json
+import re
 import subprocess
 import sys
 import types
@@ -22,7 +23,9 @@ ND = 'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }
 
 class Base(OpenjailUnit):
     def cfg(self, **table):
-        self.mod.PRJ = types.SimpleNamespace(cfg={"network": table})
+        """net_cfg() of a [network] table with these keys; the connection log is off unless the test says otherwise:
+        most tests here are about the openings, and the log statements are in LogStatements."""
+        self.mod.PRJ = types.SimpleNamespace(cfg={"network": {"log": "off", **table}})
         return self.mod.net_cfg()
 
     def refused(self, **table):
@@ -41,15 +44,16 @@ class Parser(Base):
         self.assertIsNone(self.mod.net_cfg())
 
     def test_empty_table_opens_nothing(self):
-        self.assertEqual(self.cfg(), {"internet": False, "lan": False, "host": False, "containers": False})
+        self.assertEqual(self.cfg(), {"internet": False, "lan": False, "host": False, "containers": False, "log": "off",
+                                      "log_max_mib": 16})
 
     def test_empty_lists_mean_false(self):
         self.assertEqual(self.cfg(lan=[], host=[], containers=[]),
-                         {"internet": False, "lan": False, "host": False, "containers": False})
+                         {"internet": False, "lan": False, "host": False, "containers": False, "log": "off", "log_max_mib": 16})
 
     def test_booleans(self):
         self.assertEqual(self.cfg(internet=True, lan=True, host=True, containers=True),
-                         {"internet": True, "lan": True, "host": True, "containers": True})
+                         {"internet": True, "lan": True, "host": True, "containers": True, "log": "off", "log_max_mib": 16})
         self.assertEqual(self.cfg(containers=False)["containers"], False)
 
     def test_lan_entries(self):
@@ -126,8 +130,13 @@ class Parser(Base):
             ({"containers": ["db:80-9"]}, "[network] containers", "ports go from 1 to 65535"),
             ({"containers": ["db:http"]}, "[network] containers", "ports are numbers"),
             ({"containers": ["db:53/icmp"]}, "[network] containers", "must be tcp or udp"),
-            ({"log": "all"}, "[network] log", "not in this version yet"),
-            ({"log_max_mib": 16}, "[network] log_max_mib", "not in this version yet"),
+            ({"log": "everything"}, "[network] log", '"all", "refused" or "off"'),
+            ({"log": True}, "[network] log", '"all", "refused" or "off"'),
+            ({"log_max_mib": 0}, "[network] log_max_mib", "from 1 to 1024"),
+            ({"log_max_mib": 1025}, "[network] log_max_mib", "from 1 to 1024"),
+            ({"log_max_mib": "16"}, "[network] log_max_mib", "from 1 to 1024"),
+            ({"log_max_mib": 1.5}, "[network] log_max_mib", "from 1 to 1024"),
+            ({"log_max_mib": True}, "[network] log_max_mib", "from 1 to 1024"),
         ]
         for table, key, text in cases:
             with self.subTest(table=table):
@@ -136,7 +145,7 @@ class Parser(Base):
                 self.assertIn(text, msg)
                 self.assertNotIn("\n", msg)
                 self.assertIn("openjail.toml", msg)
-                if "each entry" not in msg and "not in this version" not in msg:
+                if "each entry" not in msg:
                     self.assertIn("e.g.", msg)
 
     def test_an_unbracketed_ipv6_address_is_an_address_not_ports(self):
@@ -291,6 +300,123 @@ class Rules(Base):
                 text = self.mod.net_rules(self.cfg(**table), facts)
                 self.assertNotIn("{ }", text)
                 self.assertNotIn("{  }", text)
+
+
+class LogSettings(Base):
+    """The log keys of the table: defaults, values, refusals (the refused values are in Parser)."""
+
+    def table(self, **table):
+        self.mod.PRJ = types.SimpleNamespace(cfg={"network": table})
+        return self.mod.net_cfg()
+
+    def test_defaults(self):
+        cfg = self.table()
+        self.assertEqual((cfg["log"], cfg["log_max_mib"]), ("all", 16))
+
+    def test_values(self):
+        for mode in ("all", "refused", "off"):
+            for mib in (1, 16, 1024):
+                with self.subTest(mode=mode, mib=mib):
+                    cfg = self.table(log=mode, log_max_mib=mib)
+                    self.assertEqual((cfg["log"], cfg["log_max_mib"]), (mode, mib))
+
+    def test_the_log_keys_are_known_to_the_unknown_key_check(self):
+        self.assertTrue({"log", "log_max_mib"} <= self.mod.NET_KEYS)
+
+
+class LogStatements(Base):
+    """net_rules with the connection log: a statement between `counter` and the verdict, by mode."""
+
+    ALL = {"internet": True, "lan": ["10.0.0.5:443", "fd00::/8"], "host": [22, "8000-8100"], "containers": True}
+    LOG = re.compile(r' log group 1 prefix "([^"]*)"')
+
+    def text(self, mode, facts=FACTS, **table):
+        return self.mod.net_rules(self.cfg(**{**self.ALL, **table, "log": mode}), facts)
+
+    def lines(self, mode, **kw):
+        return [l.strip() for l in self.text(mode, **kw).splitlines()[3:-2]]
+
+    def test_every_rule_that_opens_or_closes_something_is_logged_in_all(self):
+        for line in self.lines("all"):
+            if line.startswith("#") or any(w in line for w in ('oifname "lo"', "ct state", "icmpv6")):
+                continue
+            with self.subTest(line=line):
+                self.assertRegex(line, r'^.* (counter )?log group 1 prefix "(allow|refuse) [^"]+" (accept|drop) comment "[^"]+"$')
+
+    def test_the_statement_sits_between_the_counter_and_the_verdict(self):
+        r = self.lines("all")
+        self.assertIn('ip daddr 10.0.0.5 tcp dport { 443 } counter log group 1 prefix "allow lan" accept comment "lan"', r)
+        self.assertIn('ip daddr { 10.89.0.1, 192.168.1.20 } counter log group 1 prefix "refuse host" drop comment "host"', r)
+        self.assertIn('ip daddr 127.0.0.11 counter log group 1 prefix "refuse engine resolver" drop comment "engine resolver"', r)
+        self.assertEqual(r[-1], 'counter log group 1 prefix "refuse refused" drop comment "refused"')
+
+    def test_dns_has_no_counter_and_the_statement_goes_before_accept(self):
+        r = self.lines("all", facts=dict(FACTS, dns=["10.89.0.1", "fd00::53"]))
+        self.assertIn('ip daddr 10.89.0.1 udp dport 53 log group 1 prefix "allow dns" accept comment "dns"', r)
+        self.assertIn('ip6 daddr fd00::53 tcp dport 53 log group 1 prefix "allow dns" accept comment "dns"', r)
+
+    def test_the_prefix_is_allow_or_refuse_and_the_comment(self):
+        cfg = self.cfg(**{**self.ALL, "containers": ["openjail-llm:11435", "db"], "log": "all"})
+        by = {e["text"]: e for e in cfg["containers"]}
+        targets = [{"name": "openjail-llm", "network": "n", "ip": "172.20.0.5", "entry": by["openjail-llm:11435"]},
+                   {"name": "db", "network": "n", "ip": "172.20.0.6", "entry": by["db"]}]
+        text = self.mod.net_rules(cfg, dict(FACTS, targets=targets))
+        for want in ("allow container openjail-llm", "allow container db", "allow internet", "allow lan", "allow host",
+                     "refuse host", "refuse containers", "refuse refused"):
+            with self.subTest(prefix=want):
+                self.assertIn(f'prefix "{want}"', text)
+
+    def test_refused_logs_the_drops_only(self):
+        for line in self.lines("refused"):
+            if line.startswith("#"):
+                continue
+            with self.subTest(line=line):
+                if " drop " in line:
+                    self.assertRegex(line, r'counter log group 1 prefix "refuse [^"]+" drop comment')
+                else:
+                    self.assertNotIn("log group", line)
+
+    def test_refused_without_the_engine_networks_drop_logs_the_other_drops(self):
+        r = self.lines("refused")  # containers = true turns that drop into an accept: not logged
+        self.assertFalse([l for l in r if 'comment "containers"' in l and "log group" in l])
+        self.assertTrue([l for l in r if 'comment "host"' in l and "drop" in l and "log group" in l])
+
+    def test_loopback_replies_and_neighbours_are_never_logged(self):
+        for mode in ("all", "refused"):
+            for line in self.lines(mode):
+                if any(w in line for w in ('oifname "lo"', "ct state established", "icmpv6")):
+                    with self.subTest(mode=mode, line=line):
+                        self.assertNotIn("log", line)
+
+    def test_off_is_what_it_was_before_the_log(self):
+        off = self.text("off")
+        self.assertNotIn("log", off.replace('comment "', "").replace("table inet openjail", ""))
+        # the same rules as `all`, minus the statement: the log adds nothing else
+        self.assertEqual(self.LOG.sub("", self.text("all")), off)
+        self.assertEqual(self.LOG.sub("", self.text("refused")), off)
+        self.assertIn('ip daddr 127.0.0.11 counter drop comment "engine resolver"', off)
+        self.assertIn('\n        counter drop comment "refused"\n', off)
+
+    def test_a_config_without_log_keys_is_off(self):
+        cfg = self.cfg(internet=True)
+        del cfg["log"], cfg["log_max_mib"]
+        self.assertEqual(self.mod.net_rules(cfg, FACTS), self.text("off", internet=True, lan=False, host=False, containers=False))
+
+    def test_the_prefix_is_cut_to_120_characters_and_the_comment_is_not(self):
+        name = "n" * 105
+        cfg = self.cfg(containers=[name], log="all")
+        targets = [{"name": name, "network": "n", "ip": "172.20.0.5", "entry": cfg["containers"][0]}]
+        text = self.mod.net_rules(cfg, dict(FACTS, targets=targets))
+        (line,) = [l for l in text.splitlines() if "172.20.0.5" in l]
+        (prefix,) = self.LOG.findall(line)
+        self.assertEqual(len(prefix), 120)
+        self.assertTrue(prefix.startswith("allow container nnnn"))
+        self.assertTrue(line.endswith(f'comment "container {name}"'))
+
+    def test_a_short_prefix_is_not_padded(self):
+        self.assertEqual(self.mod.net_log_stmt("all", "drop", "lan"), 'log group 1 prefix "refuse lan" ')
+        self.assertEqual(self.mod.net_log_stmt("off", "drop", "lan"), "")
+        self.assertEqual(self.mod.net_log_stmt("refused", "accept", "lan"), "")
 
 
 class Targets(Base):

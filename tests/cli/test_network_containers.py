@@ -219,8 +219,9 @@ class DockerNetworks(ContCase):
         steps = [a for a in self.argvs() if a[0] in ("run", "network", "inspect") and "--type" not in a]
         comp = values(self.companion_run(), "--name")[0]
         self.assertEqual(steps[0][0], "run")
-        self.assertEqual(steps[1], ["network", "connect", "appnet", comp])
-        self.assertEqual(steps[2], ["inspect", "-f", "{{json .NetworkSettings.Networks}}", comp])
+        self.assertEqual(steps[1], ["inspect", "-f", "{{.State.Running}}", comp])  # the connection log's listener is up
+        self.assertEqual(steps[2], ["network", "connect", "appnet", comp])
+        self.assertEqual(steps[3], ["inspect", "-f", "{{json .NetworkSettings.Networks}}", comp])
         self.assertNotIn("--network", self.companion_run())  # created on the default bridge, as today
 
     def test_a_target_on_the_default_bridge_needs_no_connect(self):
@@ -471,7 +472,8 @@ class InfoAndTemplate(ContCase):
         self.table('containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]')
         self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": False, "lan": False,
                                        "host": False,
-                                       "containers": ["openjail-llm:11435", "some-db:5432,5433", "cache"]})
+                                       "containers": ["openjail-llm:11435", "some-db:5432,5433", "cache"],
+                                       **self.log_keys()})
 
     def test_json_true_and_false(self):
         self.table("containers = true")

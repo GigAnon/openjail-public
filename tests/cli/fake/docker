@@ -20,8 +20,13 @@ Supported calls (anything else exits 2 with "fake engine: unsupported ..."):
                                  mode and no network of its own); --network NAME (repeatable) puts the container on
                                  those created networks (see network create), each with an address; without a named
                                  network it keeps the single "bridge" one; -d adds a running container; foreground records an exited one (removed with --rm);
-                                 the command is NOT executed. Options: see RUN_BOOL / RUN_VAL below.
-  start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted
+                                 the command is NOT executed, except one: the connection log's listener (a companion
+                                 started with `python3 /usr/local/bin/openjail-netlog FILE GROUP MAX NOTE` and a
+                                 mount at /log): its start line is appended to the file in the mounted folder, or,
+                                 with the state key "netlog": {"fatal": "msg"}, its failure line, and the container
+                                 ends (see listen). Options: see RUN_BOOL / RUN_VAL below.
+  start|stop|kill NAME...        stop/kill: rm'd containers (--rm) are removed; -t/-s accepted (`stop -t 3` is how
+                                 openjail ends a companion: tests make it fail with a "fail" rule)
   rm [-f] NAME...
   exec [-d] [-i] [-t] [-e K=V] [-w DIR] [-u USER] NAME CMD...    answered from the exec rules (tests add one for
                                  `getent hosts ...` and `cat /etc/resolv.conf`, which the network facts read; no
@@ -597,6 +602,23 @@ def cmd_rm(args):
     return out
 
 
+def listen(f, c, command):
+    """The connection log's listener (openjail-netlog, the main process of a companion): the fake runs no command, but
+    this one it plays, since the companion's start depends on it: its start line goes into the file in the folder that
+    is mounted at /log (state key "netlog": {"fatal": "message"} plays a listener that cannot write: its last line, and
+    the container is not running, nor kept when it has --rm)."""
+    if command[:2] != ["python3", "/usr/local/bin/openjail-netlog"] or len(command) < 6:
+        return
+    host = next((m["Source"] for m in c["mounts"] if m["Destination"] == "/log"), None)
+    if host is None or not c["running"]:
+        return
+    fatal = (ST.get("netlog") or {}).get("fatal")
+    with open(os.path.join(host, os.path.basename(command[2])), "a") as out:
+        out.write(f"# {now()} " + (f"fatal: {fatal}\n" if fatal else f"started: {command[5]}\n"))
+    if fatal:
+        c["running"] = False
+
+
 def cmd_run(args):
     bools = {"--detach", "--interactive", "--tty", "--rm", "--init", "--read-only", "--privileged"}
     vals = {"--name", "--label", "--env", "--volume", "--publish", "--workdir", "--user", "--pull", "--entrypoint",
@@ -646,6 +668,7 @@ def cmd_run(args):
          "ports": ports, "env": env, "mounts": mounts, "created": now()}
     if f.get("--rm"):
         c["rm"] = True
+    listen(f, c, pos[1:])
     nets = f.get("--network") or []
     named = [n for n in nets if not n.startswith(("container:", "pasta", "slirp4netns", "private")) and n not in BUILTIN_NETWORKS]
     for n in nets:
@@ -658,7 +681,8 @@ def cmd_run(args):
         if n not in ST["networks"]:
             raise Rc(125, ("Error: network not found: " if PODMAN else "docker: Error response from daemon: network ") + f"{n}" + ("" if PODMAN else " not found"))
         attach(c, n)
-    if not (f.get("--rm") and not detach):  # foreground --rm: the command is not run, so nothing is kept
+    if not (f.get("--rm") and (not detach or not c["running"])):  # not kept: a foreground --rm run (the command is
+        # not run), a --rm container whose command ended at once
         ST["containers"].append(c)
     return c["id"] + "\n" if detach else ""
 

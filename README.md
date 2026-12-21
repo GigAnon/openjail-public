@@ -143,6 +143,7 @@ openjail info [--json] [--sizes]  # where this project's state, config, mounts a
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail gc --all [--orphans] # the same for every project of this host, on Docker and Podman (listed, then removed on confirmation)
+openjail net status|log [-f] [-n N]   # [network]: what is open and the companion's rules; the connection log, see Network
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # load into the engine in use (+ re-tag the project image for this jail dir)
 openjail list [-a]
@@ -611,6 +612,8 @@ internet = true           # bool only
 lan  = true               # bool, or a list (below)
 host = [11435, "8000-8100", "53/udp"]   # bool, or a list of ports of services on this host
 containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]   # bool, or a list of containers by name
+log = "all"               # connection log: "all" (default), "refused" or "off"
+log_max_mib = 16          # its size on disk, in MiB (1 to 1024)
 ```
 
 An empty `[network]` closes everything: no internet, no local network, no host service, no other container, no DNS.
@@ -670,14 +673,46 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   `openjail llm up` prints) and the provider URL `http://openjail-llm:11435/v1`. Under Docker the server is on the
   default bridge already; under Podman `openjail llm up` puts it on a network of its own (`openjail-llm`), so a server
   started by an earlier version needs `openjail llm restart` once.
-- **`openjail net status`** prints what the table opens and, while the jail runs, the companion's rules with their
-  packet counters (what each opening let through, how much was refused). Not running: it says so; a jail that
-  started without the table: it says it is on the engine's network and that `openjail reload` applies the table.
-  `info` (text and `--json`) and audit R3 name the openings too.
+- **`openjail net status`** prints what the table opens, the log's mode, file and size and, while the jail runs, the
+  companion's rules with their packet counters (what each opening let through, how much was refused). Not running: it
+  says so; a jail that started without the table: it says it is on the engine's network and that `openjail reload`
+  applies the table. `info` (text and `--json`) and audit R3 name the openings and the log too.
+- **The connection log.** One line per new connection (not per packet), no payload:
+
+  ```
+  2026-12-21T09:14:03+00:00 refuse tcp 192.168.1.20 22 lan
+  2026-12-21T09:14:05+00:00 allow tcp 140.82.112.3 443 internet
+  ```
+
+  Time (UTC), `allow` or `refuse`, protocol, destination address, destination port (`-` when the protocol has none),
+  and the rule that decided it (`lan`, `host`, `container NAME`, `dns`, `internet`, `engine resolver`, `containers`;
+  `refused` when nothing opened it). Lines that start with `#` are the listener's own notes (start, rotation, stop).
+  - `log = "all"` (the default when the table exists) records every new connection, allowed or refused; `"refused"`
+    only what was dropped; `"off"` nothing, and the companion is the plain `sleep` of before. Loopback, replies and
+    IPv6 neighbour discovery are never logged.
+  - The file is `<data dir>/<project hash>/net/connections.log` on the host (`net status` and `info` print the path),
+    next to `connections.log.1`. At half of `log_max_mib` the file is renamed to `.1`, replacing the previous one, so
+    the two together stay under the cap and the oldest lines go first.
+  - `openjail net log [-n N] [-f]` prints the last N lines (100; `-n 0`: all, the older file first); `-f` then follows
+    the file until Ctrl-C, across rotations. It reads the files on the host: no jail has to run.
+  - **No log, no network.** The listener (`openjail-netlog`, in the `openjail/net` image) is the companion's main
+    process. If it cannot run or cannot write (a full disk, a folder that is not writable), it exits, the companion ends
+    with it and the jail loses its network. At start the jail is not started and the message says why. `log = "off"`
+    is the way out.
+  - The folder is mounted into the companion only: the jail can neither read, change nor delete the log. Its mode
+    is 1777 (sticky, writable by anyone): under rootful Docker the companion's root has no right to override file
+    permissions, so it can create files only in a folder that others may write; the folders above it are yours alone,
+    and the sticky bit leaves deleting to you and to the file's owner.
+  - It cannot say **which agent** made a connection (opencode, Claude Code and Pi share the jail's namespace and user),
+    nor the **domain name** (the firewall sees addresses).
+  - `openjail gc` and `gc --all` leave the folder alone; `uninstall` removes it with the rest of the data dir.
+  - A project with a table needs `openjail build` once: the log needs the new `openjail/net` image (label
+    `openjail.net=2`); with the old one the start is refused, with the command to run (or `log = "off"`).
 - **How.** A second container per jail, the companion (`<jail>-net`, image `openjail/net`), owns the network
   namespace and holds an nftables ruleset there, with `CAP_NET_ADMIN` as its only capability. The jail joins that
   namespace with no capability at all, so the agents can neither read nor change the rules. The companion holds no
-  workspace, no home and no credentials; it runs `sleep`.
+  workspace, no home and no credentials; its only process is the connection log's listener (`sleep` with
+  `log = "off"`), and its only mount is the log's folder.
 - **Order of start.** The companion starts, openjail reads from it the host's addresses, the engine's subnets and the
   resolvers, the rules load, then the jail starts. If the rules do not load, the jail is not started.
 - **Claude Code** needs the internet: `openjail claude` (and `--claude run` or `join`) is refused in a project whose
@@ -688,8 +723,12 @@ Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`)
   removing or changing the table takes `openjail reload`.
 - **Without the table** a start prints one warning line saying the jail's outbound traffic is open. A later version
   will close it by default.
-- **Not there yet:** the connection log, openings while the jail runs, rules by domain name.
-- **What was checked.** The rule syntax and the mechanism (companion, jail joining its namespace, rules the jail
+- **Not there yet:** openings while the jail runs, rules by domain name.
+- **What was checked.** The listener (netlink binding, parsing of real logged packets, rotation, clean stop) was run in
+  a network namespace on a development machine, IPv4 only, outside any container; its parts are unit-tested. Nothing of
+  the log was run in a container on a real engine: the companion's command, mount and folder mode, the image label and
+  the start check were checked against the fake engine only, and the `log` statements were loaded with `nft -f` in a
+  throwaway namespace (syntax only). The rule syntax and the mechanism (companion, jail joining its namespace, rules the jail
   cannot read or change, a rule added while it runs) on rootful Docker 29 and rootless Podman 5.4 (Debian 13) with
   `tests/net/probe.sh`. This code, the openings and the facts it reads were checked against a fake engine only, not
   yet on a real one; the generated rules were loaded in a throwaway network namespace. **`containers` in particular

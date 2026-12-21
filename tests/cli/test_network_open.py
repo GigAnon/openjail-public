@@ -23,12 +23,13 @@ class Facts(NetCase):
         argvs = [a for a in self.argvs() if a[0] in ("run", "inspect", "exec")]
         steps = argvs[:argvs.index(next(a for a in argvs[1:] if a[0] == "run")) + 1]  # up to the jail's run
         comp = values(steps[0], "--name")[0]
-        self.assertEqual([s[0] for s in steps], ["run", "inspect", "exec", "exec", "exec", "run"])
-        self.assertEqual(steps[1], ["inspect", "-f", "{{json .NetworkSettings.Networks}}", comp])
-        self.assertEqual(steps[2][2:], ["getent", "hosts", "host.docker.internal", "host.containers.internal"])
-        self.assertEqual(steps[3][2:], ["cat", "/etc/resolv.conf"])
-        self.assertEqual(steps[4], ["exec", "-i", comp, "nft", "-f", "-"])
-        self.assertEqual(values(steps[5], "--network"), [f"container:{comp}"])
+        self.assertEqual([s[0] for s in steps], ["run", "inspect", "inspect", "exec", "exec", "exec", "run"])
+        self.assertEqual(steps[1], ["inspect", "-f", "{{.State.Running}}", comp])  # the connection log's listener is up
+        self.assertEqual(steps[2], ["inspect", "-f", "{{json .NetworkSettings.Networks}}", comp])
+        self.assertEqual(steps[3][2:], ["getent", "hosts", "host.docker.internal", "host.containers.internal"])
+        self.assertEqual(steps[4][2:], ["cat", "/etc/resolv.conf"])
+        self.assertEqual(steps[5], ["exec", "-i", comp, "nft", "-f", "-"])
+        self.assertEqual(values(steps[6], "--network"), [f"container:{comp}"])
 
     def test_facts_are_read_even_when_nothing_is_open(self):
         self.table()
@@ -68,7 +69,7 @@ class DryRun(NetCase):
         return [l[4:].strip() for l in r.stdout.splitlines() if l.startswith("#   ")]
 
     def test_the_rules_with_the_openings_and_a_note_about_the_facts(self):
-        self.table('internet = true\nlan = ["10.0.0.0/8:22,443"]\nhost = [11435]')
+        self.table('internet = true\nlan = ["10.0.0.0/8:22,443"]\nhost = [11435]\nlog = "off"')  # the log: test_network_log
         rules = self.rules("")
         self.assertIn("# host addresses, the engine's subnets and the resolvers are read from the companion at start", rules)
         self.assertIn('ip daddr 10.0.0.0/8 tcp dport { 22, 443 } counter accept comment "lan"', rules)
@@ -196,23 +197,23 @@ class Info(NetCase):
         return next(l for l in self.oj("info").stdout.splitlines() if l.startswith("network "))
 
     def test_no_table(self):
-        self.assertEqual(self.info(), {"filtered": False, "outbound": "open"})
+        self.assertEqual(self.info(), {"filtered": False, "outbound": "open", "log": None, "log_file": None})
 
     def test_closed(self):
         self.table()
         self.assertEqual(self.info(), {"filtered": True, "outbound": "closed", "internet": False, "lan": False, "host": False,
-                                       "containers": False})
+                                       "containers": False, **self.log_keys()})
 
     def test_filtered_json_keeps_the_entries_as_written(self):
         self.table('internet = true\nlan = ["10.0.0.0/8:22,443", "192.168.1.0/24"]\nhost = [11435, "8000-8100"]')
         self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": True,
                                        "lan": ["10.0.0.0/8:22,443", "192.168.1.0/24"], "host": ["11435", "8000-8100"],
-                                       "containers": False})
+                                       "containers": False, **self.log_keys()})
 
     def test_filtered_booleans(self):
         self.table("lan = true\nhost = true")
         self.assertEqual(self.info(), {"filtered": True, "outbound": "filtered", "internet": False, "lan": True, "host": True,
-                                       "containers": False})
+                                       "containers": False, **self.log_keys()})
 
     def test_text_says_what_is_open(self):
         self.table('internet = true\nlan = ["10.0.0.5:443"]\nhost = [11435]')
