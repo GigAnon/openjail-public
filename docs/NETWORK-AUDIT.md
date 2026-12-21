@@ -392,7 +392,7 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   neighbour discovery are never logged. Everything below `ct state established,related accept` only sees connections that
   are not established yet, so no `ct state new` is needed. Every shape (all three modes; internet, lan, host and
   containers; a 120-character prefix) was loaded with `nft -f` in a throwaway network namespace: syntax only.
-- The image: `python3-minimal` and the listener as `/usr/local/bin/openjail-netlog`, label `openjail.net=2`.
+- The image: `python3` (without recommended packages) and the listener as `/usr/local/bin/openjail-netlog`, label `openjail.net=2`.
   `check_net_image` reads the label before any start: with the log on, anything but `2` is refused with `openjail
   build` (or `log = "off"`); with `log = "off"` any `openjail/net` image is accepted.
 - The companion (`net_up`): with the log on, its main process is `python3 /usr/local/bin/openjail-netlog
@@ -426,8 +426,7 @@ output: the FAIL lines carry the engine's or the kernel's error. The script has 
   start waits for it. The listener itself (netlink binding, parsing of real logged packets, rotation, clean stop) was run
   in a network namespace on a development machine, IPv4 only, outside any container; its pure parts are unit-tested
   (`tests/cli/test_netlog.py`).
-- Not done / not verified: the image was not built here (that `python3-minimal` has the modules the listener imports,
-  `socket` among them); the listener has not run in a companion under Docker or rootless Podman (that `CAP_NET_ADMIN`
+- Not done / not verified: the image was not built here; the listener has not run in a companion under Docker or rootless Podman (that `CAP_NET_ADMIN`
   alone lets it bind the nflog group in the container's namespace, that `nfnetlink_log` is available or loads on
   demand there); the 1777 folder and the file the companion's root creates, under rootful Docker, rootless Docker and
   rootless Podman (where the companion's root is the user); a rotation with the file owned by another uid; IPv6 packets
