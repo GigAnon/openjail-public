@@ -3,6 +3,7 @@
 """openjail: run opencode v2 (or Claude Code with --claude, Pi with --pi) in a hardened, per-project container."""
 import argparse
 import base64
+import collections
 import contextlib
 import difflib
 import glob
@@ -15,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -540,7 +542,16 @@ def cmd_build(a):
             if cv:
                 build(f"openjail.claude.version={cv}")
             print(f"Claude Code {cv or 'version unknown'}")
+    build_net()
     docker("run", "--rm", "--pull", "never", tags[0], *(["opencode", "--version"] if with_opencode else ["pi", "--version"]))
+
+
+def build_net():
+    """openjail/net, next to the agents' image: what a jail with a [network] table needs (see net_up). Small, and
+    built from the same Debian base, so it adds one layer to the store and to a bundle."""
+    if not (HERE / "net" / "Dockerfile").is_file():
+        return print(f"note: no net/Dockerfile next to this script: {NET_IMAGE} not built (a bundle carries the image)")
+    docker("build", "-t", f"{NET_IMAGE}:latest", str(HERE / "net"), check=True)
 
 
 def slug(p):
@@ -586,6 +597,14 @@ GIT_COMMITTER_EMAIL = "{email}"
 # memory_swap = "{mem}"                # RAM + swap; equal to memory = no swap; "-1" = unlimited swap
 # cpus = {cpus}
 # pids = 4096
+# [network]                           # present, even empty: nothing leaves the jail except what follows (README)
+# internet = true                     # every address that is not private, link-local or this host's (and DNS)
+# lan = ["192.168.1.0/24", "10.0.0.5:443"]   # true (private ranges) or a list: ADDRESS[/BITS][:PORTS][/udp]
+# host = [11435]                      # true or a list of ports of services on this host (e.g. an LLM server)
+# containers = ["openjail-llm:11435"] # true, or running containers by name, optionally with ports: "some-db:5432,5433"
+# log = "all"                         # connection log (`openjail net log`): "all" (every new connection, allowed or
+#                                     # refused), "refused", or "off"
+# log_max_mib = 16                    # its size cap on disk, in MiB (1 to 1024)
 # [[mounts]]
 # src = "~/models"
 # dst = "/models"                      # read-only unless rw = true
@@ -612,7 +631,7 @@ def template():
 # limit_args (an unknown key there is an error), [env] takes any variable name.
 TOML_KEYS = {"gpu", "engine", "path", "config_dir", "claude_config_dir", "pi_config_dir", "pi_tmux_prefix",
              "web_password", "openchamber", "openchamber_bind", "openchamber_port", "openchamber_pi_port",
-             "openchamber_autostart", "ports", "env", "limits", "mounts", "hardening"}
+             "openchamber_autostart", "ports", "env", "limits", "mounts", "hardening", "network"}
 MOUNT_KEYS = {"src", "dst", "rw"}  # the [[mounts]] entries
 
 
@@ -677,6 +696,10 @@ def check_toml_keys(cfg, where):
     for k in hard if isinstance(hard, dict) else []:
         if k not in HARDENING_KEYS:
             print(f"warning: unknown key 'hardening.{k}' in {where}", file=sys.stderr)
+    net = cfg.get("network")
+    for k in net if isinstance(net, dict) else []:
+        if k not in NET_KEYS:
+            print(f"warning: unknown key 'network.{k}' in {where}", file=sys.stderr)
     check_toml_types(cfg)
 
 
@@ -1245,6 +1268,8 @@ def fingerprint(a):
     if root and (root / "settings.json").is_file():  # not mounted: written into the home at each start
         h.update((root / "settings.json").read_bytes())
     h.update(hardening_digest(a).encode())
+    if net_cli_active():  # only when some are given: the fingerprints of commands without them do not change
+        h.update(f"\0net-cli\0{net_cli_text()}".encode())
     return h.hexdigest()[:10]
 
 
@@ -1297,18 +1322,26 @@ def labelled(label, all_=False, eng=None):
 def is_legacy(name, lab):
     """A container made by an older openjail, when each agent had its own: it carries `openjail.tool` (now
     `openjail.tools`), or is a throwaway TUI (role=tui), or has an agent's name prefix and no `openjail.tools`."""
+    if is_net(lab):
+        return False
     return ("openjail.tool" in lab or lab.get("openjail.role") == "tui"
             or (name.startswith(("openjail-claude-", "openjail-pi-")) and "openjail.tools" not in lab))
 
 
-def project_split():
-    """This project's containers: (current, legacy) as [(name, labels)] (legacy: see is_legacy)."""
+def project_all():
+    """This project's containers: (current, legacy, companions) as [(name, labels)] (legacy: see is_legacy;
+    companions: the containers that hold a jail's outbound rules, see net_up)."""
     if DRY:
-        return [], []
-    cur, old = [], []
+        return [], [], []
+    cur, old, nets = [], [], []
     for n, lab, _ in labelled(f"openjail.project={PRJ.hash}"):
-        (old if is_legacy(n, lab) else cur).append((n, lab))
-    return cur, old
+        (nets if is_net(lab) else old if is_legacy(n, lab) else cur).append((n, lab))
+    return cur, old, nets
+
+
+def project_split():
+    """This project's containers: (current, legacy) as [(name, labels)]."""
+    return project_all()[:2]
 
 
 def project_containers(a):
@@ -1894,6 +1927,892 @@ def check_harness(a, tools):
                               "for Pi, or `openjail build` (opencode; add --pi for both)"}[a.tool])
 
 
+# ------------------------------------------------------------------------------------------------------ network
+# A [network] table in openjail.toml closes the jail's outbound traffic. The rules are not in the jail: a second
+# container, the companion (image openjail/net), owns the network namespace and holds an nftables ruleset there, with
+# CAP_NET_ADMIN as its only capability; the jail joins that namespace (--network container:) with no capability, so
+# it can neither read nor change the rules. Published ports and the host alias are the companion's, since the
+# engines refuse them on a container that joins another's namespace. Without the table: the engine's network.
+NET_IMAGE = "openjail/net"
+NET_TARGETS = ("internet", "lan", "host", "containers")
+NET_KEYS = {*NET_TARGETS, "log", "log_max_mib"}
+# Ranges that are not "the internet": internet = true opens every address outside them (the host's own addresses and
+# the engine's networks are closed ahead of it, see net_rules). lan = true opens the private ones among them.
+NET_PRIVATE4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+                "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
+NET_PRIVATE6 = ("::1", "fc00::/7", "fe80::/10", "ff00::/8")
+NET_LAN4 = ("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
+NET_LAN6 = ("fc00::/7", "fe80::/10")
+
+
+def net_ports(text, key, example):
+    """(ranges, proto) of `22,443`, `8000-8100`, `53/udp`: ranges as [(first, last)], proto tcp unless `/udp`."""
+    def bad(why):
+        sys.exit(f"[network] {key} in openjail.toml: {why} in {text!r}; e.g. {example}")
+    body, _, proto = text.partition("/")
+    if proto not in ("", "tcp", "udp"):
+        bad("the protocol after / must be tcp or udp")
+    ranges = []
+    for part in body.split(","):
+        first, dash, last = part.strip().partition("-")
+        if not (first.isdigit() and (not dash or last.isdigit())):
+            bad("ports are numbers or first-last ranges, comma-separated")
+        lo, hi = int(first), int(last) if dash else int(first)
+        if not 1 <= lo <= hi <= 65535:
+            bad("ports go from 1 to 65535, and a range from its smaller end to its larger")
+        ranges.append((lo, hi))
+    return ranges, proto or "tcp"
+
+
+def net_lan_entry(text):
+    """One entry of `lan = [...]`: ADDRESS or CIDR, then optionally `:PORTS` ([addr] when it is IPv6) and `/udp`."""
+    example = '"192.168.1.0/24", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.53:53/udp", "[fd00::1]:443"'
+    if not isinstance(text, str) or not text.strip():
+        sys.exit(f"[network] lan in openjail.toml: each entry is a string, e.g. {example}")
+    text = text.strip()
+    if text.startswith("["):
+        addr, close, rest = text[1:].partition("]")
+        if not close or (rest and not rest.startswith(":")):
+            sys.exit(f"[network] lan in openjail.toml: {text!r} is not [ADDRESS] or [ADDRESS]:PORTS; e.g. {example}")
+        ports = rest[1:] if rest else ""
+    elif text.count(":") == 1:
+        addr, _, ports = text.partition(":")
+    else:
+        addr, ports = text, ""  # no colon, or an IPv6 address: its ports, if any, need brackets
+    try:
+        net = ipaddress.ip_network(addr, strict=False)
+    except ValueError:
+        sys.exit(f"[network] lan in openjail.toml: {addr!r} is not an IPv4/IPv6 address or range (in {text!r}; an IPv6 "
+                 f"address followed by ports goes in brackets); e.g. {example}")
+    ranges, proto = net_ports(ports, "lan", example) if ports else (None, "tcp")
+    return {"text": text, "net": net, "ports": ranges, "proto": proto}
+
+
+def net_host_entry(item):
+    """One entry of `host = [...]`: a port (int) or a string `8000-8100`, `22,443`, `53/udp`."""
+    example = '[11435, "8000-8100", "53/udp"]'
+    if isinstance(item, bool) or not isinstance(item, (int, str)):
+        sys.exit(f"[network] host in openjail.toml: each entry is a port number or a string, e.g. {example}")
+    ranges, proto = net_ports(str(item).strip(), "host", example)
+    return {"text": str(item), "ports": ranges, "proto": proto}
+
+
+def net_container_entry(item):
+    """One entry of `containers = [...]`: a container NAME, then optionally `:PORTS` (as for `host`, `/udp` included).
+    No ports: every port and protocol."""
+    example = '"openjail-llm:11435", "some-db:5432,5433", "cache"'
+    if not isinstance(item, str) or not item.strip():
+        sys.exit(f"[network] containers in openjail.toml: each entry is a string, e.g. {example}")
+    text = item.strip()
+    name, colon, ports = text.partition(":")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+        sys.exit(f"[network] containers in openjail.toml: {name!r} is not a container name (letters, digits, _ . -) "
+                 f"in {text!r}; e.g. {example}")
+    ranges, proto = net_ports(ports, "containers", example) if colon else (None, "tcp")
+    return {"text": text, "name": name, "ports": ranges, "proto": proto}
+
+
+NET_LOG_MODES = ("all", "refused", "off")
+
+
+def net_cfg():
+    """The [network] rules in force for this command, None when there are none (the jail is on the engine's network):
+    {"internet": bool, "lan": False | True | [entries], "host": False | True | [entries], "containers": False | True |
+    [entries], "log": "all" | "refused" | "off", "log_max_mib": int} (an empty list is False; entries as net_lan_entry,
+    net_host_entry and net_container_entry return them). That is the project's table (net_table_cfg) with the
+    command-line rules (--net, --net-only, see net_merge) applied; a project with no table and no such option has
+    none. A bad value is an error naming the key, never ignored."""
+    return net_merge(net_table_cfg(), NET_CLI)
+
+
+def net_table_cfg():
+    """The [network] table of openjail.toml alone, as net_cfg describes it (the log keys default to "all" and 16);
+    None when the project has no table."""
+    n = PRJ.cfg.get("network")
+    if n is None:
+        return None
+    if not isinstance(n, dict):
+        sys.exit("network in openjail.toml: a table, e.g. [network] on a line of its own")
+    if not isinstance(n.get("internet", False), bool):
+        sys.exit("[network] internet in openjail.toml: true or false, e.g. internet = true")
+    cfg = {"internet": n.get("internet", False)}
+    for k, entry, example in (("lan", net_lan_entry, 'lan = true, or lan = ["192.168.1.0/24", "10.0.0.5:443"]'),
+                              ("host", net_host_entry, 'host = true, or host = [11435, "8000-8100"]'),
+                              ("containers", net_container_entry,
+                               'containers = true, or containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]')):
+        v = n.get(k, False)
+        if isinstance(v, list):
+            v = [entry(x) for x in v] or False
+        elif not isinstance(v, bool):
+            sys.exit(f"[network] {k} in openjail.toml: true, false or a list, e.g. {example}")
+        cfg[k] = v
+    cfg["log"] = n.get("log", "all")
+    if cfg["log"] not in NET_LOG_MODES:
+        sys.exit('[network] log in openjail.toml: "all", "refused" or "off", e.g. log = "refused"')
+    cfg["log_max_mib"] = n.get("log_max_mib", NET_LOG_MIB)
+    if isinstance(cfg["log_max_mib"], bool) or not isinstance(cfg["log_max_mib"], int) or not 1 <= cfg["log_max_mib"] <= 1024:
+        sys.exit("[network] log_max_mib in openjail.toml: a whole number of MiB from 1 to 1024, e.g. log_max_mib = 16")
+    return cfg
+
+
+# The --net / --net-only rules of this command (net_cli_parse, set once by main): {"add": [rule], "only": [rule] | None}
+# where a rule is (key, True | entry, the text as typed). None: no such option (a script that imports this file).
+NET_CLI = None
+NET_LOG_MIB = 16
+
+
+def net_cli_rule(text, option):
+    """One RULE of --net / --net-only: (key, True | an entry as the toml lists give it, text). `internet`, `lan`, `host`,
+    `containers` mean what `KEY = true` does; `lan=ENTRY`, `host=ENTRY`, `containers=ENTRY` one entry of that list, in
+    the same syntax (the same parsers, so the same errors, naming the option); `none` (--net-only only, alone)."""
+    text = text.strip()
+    key, eq, value = text.partition("=")
+    key, value = key.strip(), value.strip()
+    if key == "none" and not eq:
+        return ("none", True, text)
+    if key not in NET_TARGETS:
+        sys.exit(f"{option} {text!r}: the rule is internet, lan, host or containers, optionally =ENTRY "
+                 "(lan=10.0.0.5:443, host=11435, containers=openjail-llm:11435); --net-only none opens nothing")
+    if not eq:
+        return (key, True, text)
+    if key == "internet":
+        sys.exit(f"{option} {text!r}: internet takes no entry; use --net internet")
+    parse = {"lan": net_lan_entry, "host": net_host_entry, "containers": net_container_entry}[key]
+    try:
+        entry = parse(value)
+    except SystemExit as e:  # the toml parsers say "[network] KEY in openjail.toml: ..."
+        sys.exit(str(e.code).replace(f"[network] {key} in openjail.toml", f"{option} {key}=ENTRY ({text!r})", 1))
+    return (key, {**entry, "cli": True}, text)  # "cli": where a refusal says it comes from (net_targets)
+
+
+def net_cli_parse(add, only):
+    """NET_CLI from the values of --net (add) and --net-only (only), both lists of RULE text or None; exits on a bad one."""
+    rules_add = [net_cli_rule(t, "--net") for t in add or []]
+    rules_only = None if only is None else [net_cli_rule(t, "--net-only") for t in only]
+    if any(k == "none" for k, _, _ in rules_add):
+        sys.exit("--net none: `none` only goes with --net-only (--net-only none: nothing leaves the jail)")
+    if rules_only and any(k == "none" for k, _, _ in rules_only) and len(rules_only) > 1:
+        sys.exit("--net-only none: `none` stands alone (it opens nothing); put the openings on other --net-only options "
+                 "or on --net")
+    if rules_only is not None:
+        rules_only = [r for r in rules_only if r[0] != "none"]
+    return {"add": rules_add, "only": rules_only}
+
+
+def net_cli_active():
+    """Whether this command carries --net or --net-only rules."""
+    return bool(NET_CLI) and bool(NET_CLI["add"] or NET_CLI["only"] is not None)
+
+
+def net_cli_text():
+    """The command-line rules as one string (what the fingerprint holds): --net-only first, then --net."""
+    if not net_cli_active():
+        return ""
+    only = "" if NET_CLI["only"] is None else "only:" + ",".join(t for _, _, t in NET_CLI["only"]) + ";"
+    return only + "add:" + ",".join(t for _, _, t in NET_CLI["add"])
+
+
+def net_merge(table, cli):
+    """The effective rules: what the table opens (nothing when --net-only is given or there is no table) plus every
+    --net-only rule plus every --net rule. internet: true if any says so. lan, host, containers: true wins, else the
+    lists are joined without duplicates (same text). The log settings are the table's (or the defaults)."""
+    if not (cli and (cli["add"] or cli["only"] is not None)):
+        return table
+    out = {"internet": False, "lan": False, "host": False, "containers": False,
+           "log": (table or {}).get("log", "all"), "log_max_mib": (table or {}).get("log_max_mib", NET_LOG_MIB)}
+    if table is not None and cli["only"] is None:
+        out.update({k: table[k] for k in NET_TARGETS})
+        out.update({k: list(v) for k, v in out.items() if isinstance(v, list)})
+    for key, entry, _text in [*(cli["only"] or []), *cli["add"]]:
+        if key == "internet":
+            out["internet"] = True
+        elif entry is True:
+            out[key] = True
+        elif out[key] is not True:
+            have = out[key] or []
+            out[key] = have if any(e["text"] == entry["text"] for e in have) else have + [entry]
+    return out
+
+
+def net_internet(cfg):
+    """Whether a [network] table (net_cfg) opens the internet. No table: the engine's network, open."""
+    return cfg is None or cfg["internet"] is True
+
+
+def net_opens(cfg):
+    """What a [network] table (net_cfg) opens, in words: a list of short phrases, empty when nothing."""
+    out = ["internet"] if cfg["internet"] else []
+    for k, what in (("lan", "lan"), ("host", "host ports"), ("containers", "containers")):
+        v = cfg[k]
+        if v is True:
+            out.append({"lan": "lan (all private ranges)", "host": "host (all ports)", "containers": "containers (all)"}[k])
+        elif v:
+            out.append(f"{what} " + ", ".join(e["text"] for e in v))
+    return out
+
+
+def net_opens_text(cfg):
+    """net_opens as one string, "nothing" when it opens nothing: what a companion's `openjail.net.opens` label and the
+    connection log's start line say."""
+    return ", ".join(net_opens(cfg)) or "nothing"
+
+
+def claude_needs_internet(a):
+    """Claude Code talks to its provider over the internet: refuse to start it in a jail whose [network] table
+    closes that, before any container is started, instead of leaving it to fail on its first request."""
+    if a.tool == "claude" and not net_internet(net_cfg()):
+        sys.exit("Claude Code needs internet access and this project's [network] table closes it "
+                 "(openjail.toml): set `internet = true` in [network], then `openjail reload`, or remove the table; "
+                 "for one start, `--net internet`")
+
+
+def net_name(jail):
+    return f"{jail}-net"
+
+
+def is_net(labels):
+    return labels.get("openjail.role") == "net"
+
+
+def net_set(items):
+    return "{ " + ", ".join(items) + " }"
+
+
+def net_ranges(ranges):
+    return net_set(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges)
+
+
+# What a refused packet gets. Not a silent drop: the program that sent it is told at once (TCP: "No route to host",
+# or "Permission denied" over IPv6) instead of waiting for its own timeout, which for a tool an agent runs can be
+# minutes. The answer is made inside the jail's namespace and tells nobody outside anything. "Administratively
+# prohibited" and not a TCP reset, so that a refusal by these rules does not read as a closed port on a machine
+# that was reached ("Connection refused").
+NET_REFUSE = "reject with icmpx type admin-prohibited"
+
+
+def net_log_stmt(mode, verdict, comment):
+    """The nft statement (with a trailing space) that hands one packet to the connection log's listener (group 1), or
+    "" when the log is not to hold this rule: `off` holds nothing, `refused` only the drops. The prefix is `allow ` or
+    `refuse ` and the rule's comment, at most 120 characters (the listener splits it at the first space)."""
+    if mode in (None, "off") or (mode == "refused" and verdict == "accept"):
+        return ""
+    prefix = f"{'allow' if verdict == 'accept' else 'refuse'} {comment}"[:NET_PREFIX_MAX]
+    return f'log group 1 prefix "{prefix}" '
+
+
+NET_PREFIX_MAX = 120
+
+
+def net_rules(cfg, facts):
+    """The companion's ruleset (nft text), a pure function of the config (net_cfg) and the facts read from the
+    companion (net_facts; None under --dry-run). Outbound is closed; the rules, in this order, open only what is
+    listed: loopback and replies to connections made from outside (a published port); DNS (internet only); the host's
+    ports; then the host's addresses are closed; the named containers (`containers = [...]`, resolved to addresses
+    by net_targets and passed as facts["targets"]) are opened; the engine's networks are closed (or, with
+    `containers = true`, opened), so that `lan` and `internet`, which come after, never reach another container; the
+    LAN; the internet (every address outside the private ranges); the rest is counted and dropped.
+    127.0.0.11 is where Docker puts its resolver on user-created networks; it forwards names to the host's DNS from
+    outside this namespace, so it is closed ahead of the loopback rule unless internet opens DNS.
+    The connection log (cfg["log"], see net_log_stmt): every rule that opens or closes something hands one packet per
+    new connection to the listener, between its counter and its verdict (everything below `ct state established,
+    related accept` only sees connections that are not established yet); loopback, replies and IPv6 neighbours never."""
+    dns = (facts or {}).get("dns", [])
+    h4, h6 = (facts or {}).get("host4", []), (facts or {}).get("host6", [])
+    c4, c6 = (facts or {}).get("subnets4", []), (facts or {}).get("subnets6", [])
+    rules = []
+    log = cfg.get("log") or "off"
+
+    def add(rule, verdict, comment, counter=True):
+        parts = [rule, "counter" if counter else "", net_log_stmt(log, verdict, comment).strip(), verdict, f'comment "{comment}"']
+        rules.append(" ".join(p for p in parts if p))
+
+    def per_family(addr4, addr6, dports, verdict, comment, counter=True, plain=False):
+        """The same rule for the IPv4 and the IPv6 addresses: dports is None (any port) or {proto: ranges}; plain: one
+        address or range, written without a set."""
+        for fam, addrs in (("ip", addr4), ("ip6", addr6)):
+            if not addrs:
+                continue
+            for proto, ranges in sorted((dports or {None: None}).items()):
+                port = f" {proto} dport {net_ranges(ranges)}" if proto else ""
+                add(f"{fam} daddr {addrs[0] if plain else net_set(addrs)}{port}", verdict, comment, counter)
+
+    if facts is None:
+        rules.append("# host addresses, the engine's subnets and the resolvers are read from the companion at start")
+        if isinstance(cfg.get("containers"), list):
+            rules.append("# the named containers' addresses are read from the engine at start")
+    if not (cfg["internet"] and "127.0.0.11" in dns):
+        add("ip daddr 127.0.0.11", NET_REFUSE, "engine resolver")
+    rules += ['oifname "lo" accept', "ct state established,related accept",
+              # IPv6 finds its next hop with ICMPv6 on the link (IPv4's ARP is not filtered here): without these no
+              # IPv6 packet leaves at all, replies to a published port included
+              'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept comment "ipv6 neighbours"']
+    if cfg["internet"]:
+        for ns in dns:
+            fam = "ip6" if ":" in ns else "ip"
+            rules += [f'{fam} daddr {ns} {proto} dport 53 {net_log_stmt(log, "accept", "dns")}accept comment "dns"'
+                      for proto in ("udp", "tcp")]
+    if cfg["host"] is True:
+        per_family(h4, h6, None, "accept", "host")
+    elif cfg["host"]:
+        ports = {}
+        for e in cfg["host"]:
+            ports.setdefault(e["proto"], []).extend(e["ports"])
+        per_family(h4, h6, ports, "accept", "host")
+    per_family(h4, h6, None, NET_REFUSE, "host")
+    for t in (facts or {}).get("targets", []):
+        e = t["entry"]
+        ports = {e["proto"]: e["ports"]} if e["ports"] else None
+        v6 = ":" in t["ip"]
+        per_family([] if v6 else [t["ip"]], [t["ip"]] if v6 else [], ports, "accept", f"container {t['name']}", plain=True)
+    per_family(c4, c6, None, "accept" if cfg.get("containers") is True else NET_REFUSE, "containers")
+    if cfg["lan"] is True:
+        per_family(list(NET_LAN4), list(NET_LAN6), None, "accept", "lan")
+    else:
+        for e in cfg["lan"] or []:
+            net = e["net"]
+            addr = str(net.network_address if net.prefixlen == net.max_prefixlen else net)
+            per_family([addr] if net.version == 4 else [], [addr] if net.version == 6 else [],
+                       {e["proto"]: e["ports"]} if e["ports"] else None, "accept", "lan", plain=True)
+    if cfg["internet"]:
+        add(f"ip daddr != {net_set(NET_PRIVATE4)}", "accept", "internet")
+        add(f"ip6 daddr != {net_set(NET_PRIVATE6)}", "accept", "internet")
+    # the kernel's own IPv6 group reports (sent whenever an interface comes up) stay on the link and say nothing of
+    # what the agents do: dropped like the rest, but not counted or logged as a refused connection
+    rules.append('icmpv6 type { mld-listener-report, mld-listener-done, mld2-listener-report } drop '
+                 'comment "ipv6 multicast reports"')
+    add("", NET_REFUSE, "refused")
+    return ('table inet openjail {\n'
+            '    chain out {\n'
+            '        type filter hook output priority 0; policy drop;\n'
+            + "".join(f"        {r}\n" for r in rules)
+            + '    }\n'
+            '}\n')
+
+
+def net_facts(net):
+    """What the rules need to know about this host and the engine, read from the running companion `net`: the
+    host's addresses as the jail sees them (the networks' gateways, the engine's host aliases, this host's own
+    addresses), the subnets of the networks the companion is on (where other containers live), and the resolvers.
+    None under --dry-run (nothing is read). The companion is the project's, so the jail sees the same."""
+    if DRY:
+        return None
+    r = subprocess.run([engine(), "inspect", "-f", "{{json .NetworkSettings.Networks}}", net], capture_output=True, text=True)
+    if r.returncode:
+        err = ((r.stderr or "").strip().splitlines() or ["no output"])[-1]
+        sys.exit(f"could not read the networks of {net} ({engine()} inspect: {err}): the jail was not started")
+    try:
+        nets = json.loads(r.stdout or "null")
+    except ValueError:
+        nets = None
+    if not isinstance(nets, dict):  # null: a container without an engine network (rootless Podman's default, pasta)
+        nets = {}
+    host, subnets = set(), set()
+    for n in nets.values():
+        n = n or {}
+        host.update(n.get(k) for k in ("Gateway", "IPv6Gateway") if n.get(k))
+        for ip, plen in (("IPAddress", "IPPrefixLen"), ("GlobalIPv6Address", "GlobalIPv6PrefixLen")):
+            if n.get(ip) and n.get(plen):
+                subnets.add(ipaddress.ip_interface(f"{n[ip]}/{n[plen]}").network)
+    subnets.update(bridge_subnets())
+    r = subprocess.run([engine(), "exec", net, "getent", "hosts", "host.docker.internal", "host.containers.internal"],
+                       capture_output=True, text=True)
+    # getent exits 2 when one of the names is unknown (each engine has only its own alias) and still prints the other
+    host.update(l.split()[0] for l in (r.stdout or "").splitlines() if l.split())
+    host.update(ip for ip in local_ips() if not ip.startswith("127."))
+    host.update(local_ips6())  # so that `lan` (fc00::/7, fe80::/10) and `internet` never open this host over IPv6
+    addrs = set()
+    for h in host:
+        try:
+            addrs.add(ipaddress.ip_address(h.split("%")[0]))
+        except ValueError:
+            pass
+    r = subprocess.run([engine(), "exec", net, "cat", "/etc/resolv.conf"], capture_output=True, text=True)
+    dns = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        w = line.split()
+        if len(w) >= 2 and w[0] == "nameserver":
+            try:
+                ns = str(ipaddress.ip_address(w[1].split("%")[0]))
+            except ValueError:
+                continue
+            if ns not in dns:
+                dns.append(ns)
+
+    def by_version(items, v):
+        return [str(x) for x in sorted(x for x in items if x.version == v)]
+    return {"host4": by_version(addrs, 4), "host6": by_version(addrs, 6),
+            "subnets4": by_version(subnets, 4), "subnets6": by_version(subnets, 6), "dns": dns}
+
+
+NET_TARGETS_LABEL = "openjail.net.targets"
+
+
+def net_inspect(name, eng=None):
+    """(running, networks) of the container `name` in the engine, networks being what the engine reports under
+    .NetworkSettings.Networks ({network: {"IPAddress": ...}}); None when the engine has no such container.
+    A name that is also an image is not taken for the container (--type)."""
+    r = subprocess.run([eng or engine(), "inspect", "--type", "container", "-f",
+                        "{{.State.Running}}\t{{json .NetworkSettings.Networks}}", name], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    running, _, raw = r.stdout.partition("\t")
+    try:
+        nets = json.loads(raw or "null")
+    except ValueError:
+        nets = None
+    return running.strip() == "true", nets if isinstance(nets, dict) else {}
+
+
+def net_addrs(networks):
+    """{network: address} of what net_inspect reports (IPv4, else global IPv6; "" when it has none)."""
+    return {n: (i or {}).get("IPAddress") or (i or {}).get("GlobalIPv6Address") or "" for n, i in networks.items()}
+
+
+def net_pick(networks):
+    """(network, address) a jail's companion reaches a container on: one network, one address. Docker: the default
+    bridge when the container is on it, else the first network by name; Podman: the first by name. None when the
+    container has no network with an address (a rootless Podman container on its default network has none)."""
+    addrs = {n: a for n, a in net_addrs(networks).items() if a}
+    if not addrs:
+        return None
+    n = "bridge" if "bridge" in addrs and not podman() else sorted(addrs)[0]
+    return n, addrs[n]
+
+
+def net_in_other_engine(name):
+    """Whether the other engine (when installed separately) has a container of that name."""
+    o = other_engine()
+    if not o:
+        return False
+    try:
+        return subprocess.run([o, "inspect", "--type", "container", "-f", "{{.Name}}", name],
+                              capture_output=True, text=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def net_targets(cfg):
+    """The containers a [network] table names (`containers = [...]`), looked up in the engine before anything is
+    started: [{"name", "network", "ip", "entry"}], one per entry. The container is never modified: the companion
+    will join a network it is already on. A name that cannot be reached is a refusal, with what to do about it.
+    Nothing is read under --dry-run."""
+    if DRY or not isinstance(cfg["containers"], list):
+        return []
+    def refuse(name, why, e):
+        src = f"--net/--net-only containers={e['text']}" if e.get("cli") else "[network] containers in openjail.toml"
+        sys.exit(f"{src}: {name}: {why}; the jail was not started")
+
+    where, out = {}, []
+    for e in cfg["containers"]:
+        name = e["name"]
+        if name not in where:
+            found = net_inspect(name)
+            if found is None:
+                if net_in_other_engine(name):
+                    refuse(name, f"it runs under {other_engine()}, and a jail under {engine()} cannot reach it as a "
+                                 "container; if it publishes a port on this host, use host = [PORT]", e)
+                refuse(name, f"container not found in {engine()}; start it first", e)
+            running, networks = found
+            if not running:
+                refuse(name, "container is not running; start it first", e)
+            where[name] = net_pick(networks)
+            if where[name] is None:
+                refuse(name, "container has no network with an address, so it cannot be reached as a container"
+                       + ("; `openjail llm restart` with this version puts it on a network" if name == LLM_NAME else ""), e)
+        net, ip = where[name]
+        out.append({"name": name, "network": net, "ip": ip, "entry": e})
+    return out
+
+
+def net_target_args(targets):
+    """The companion's options for the named containers: --add-host for each (the jail shares the companion's hosts
+    file, so the name resolves with no DNS), the label that records them (net_stale), and under Podman one
+    --network per distinct network of the targets (a container cannot mix its default rootless network with
+    engine networks, and cannot join one later). Docker joins them after the start (net_up)."""
+    if not targets:
+        return []
+    names = {}
+    for t in targets:
+        names.setdefault(t["name"], (t["ip"], t["network"]))
+    out = []
+    if podman():
+        for n in sorted({net for _ip, net in names.values()}):
+            out += ["--network", n]
+    for name, (ip, _net) in names.items():
+        out += ["--add-host", f"{name}:{ip}"]
+    return out + ["--label", f"{NET_TARGETS_LABEL}=" + ",".join(f"{n}={ip}" for n, (ip, _net) in names.items())]
+
+
+def net_stale(labels):
+    """What became of the containers a companion was started for (its `openjail.net.targets` label): [(name, ip,
+    new)], new being None when the container is gone, stopped or has no address, and == ip when nothing moved. No
+    label: [] and no engine call."""
+    out = []
+    for item in (labels.get(NET_TARGETS_LABEL) or "").split(","):
+        name, _, ip = item.partition("=")
+        if not (name and ip):
+            continue
+        found = net_inspect(name)
+        pick = net_pick(found[1]) if found and found[0] else None
+        if pick is None:
+            new = None
+        else:  # still on the address the rule names (on any of its networks), or another one
+            new = ip if ip in net_addrs(found[1]).values() else pick[1]
+        out.append((name, ip, new))
+    return out
+
+
+def net_stale_lines(labels, only_stale=False):
+    """One line per target of a companion: reachable, moved, gone (only_stale: just the last two)."""
+    out = []
+    for name, ip, new in net_stale(labels):
+        if new == ip and only_stale:
+            continue
+        if new is None:
+            out.append(f"container {name} is gone or stopped: `openjail reload` once it runs again")
+        elif new != ip:
+            out.append(f"container {name} now has address {new} (the rule and the name still point at {ip}): "
+                       "`openjail reload`")
+        else:
+            out.append(f"container {name} at {ip}: reachable rule in place")
+    return out
+
+
+def warn_net_stale(nets):
+    """A command found the jail running: say on stderr when a named container is no longer where the rules
+    were made for. `nets`: the project's companions as project_all gives them; no engine call without targets."""
+    if DRY:
+        return
+    for _comp, labels in nets:
+        for line in net_stale_lines(labels, only_stale=True):
+            print(f"warning: {line}", file=sys.stderr)
+
+
+NET_IMAGE_LABEL = "2"  # the image's openjail.net label: 2 has the connection log's listener (net/netlog.py)
+
+
+def check_net_image(cfg):
+    """The companion's image must be there and, with the connection log on, new enough to hold the listener (label
+    openjail.net=2). With log = "off" any openjail/net image will do."""
+    ref = f"{NET_IMAGE}:latest"
+    r = subprocess.run([engine(), "image", "inspect", "-f", '{{index .Config.Labels "openjail.net"}}', ref],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"{ref} not found in {engine()}: a [network] table needs it (the container that holds "
+                 "the jail's outbound rules); openjail build, or openjail import with a bundle that has it")
+    have = r.stdout.strip()
+    if cfg["log"] != "off" and have != NET_IMAGE_LABEL:
+        sys.exit(f"{ref} is from an older openjail (label openjail.net={have or 'none'}, it has no connection log): "
+                 'openjail build rebuilds it; or set log = "off" in [network]')
+
+
+def split_publish(args):
+    """(-p pairs, the rest) of a list of engine options."""
+    pub, rest, i = [], [], 0
+    while i < len(args):
+        if args[i] == "-p":
+            pub += args[i:i + 2]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    return pub, rest
+
+
+def net_log_dir():
+    """Where the connection log lives on the host: the project's `net` folder, mounted into the companion only."""
+    return data_dir() / PRJ.hash / "net"
+
+
+NET_LOG_FILE = "connections.log"
+NET_LOG_WAIT = 10.0  # seconds the listener has to write its start line
+
+
+def net_log_prepare(folder):
+    """Create the log's folder, writable by anyone whatever the umask, and open the log files it already holds to
+    every writer. The listener is the companion's root, and who that is on the host depends on the engine: the user
+    under rootless Podman, real root WITHOUT CAP_DAC_OVERRIDE under rootful Docker (the companion keeps NET_ADMIN
+    only). Without the right to override permissions, that root can create, rename and append only where "other"
+    may; and a project can be started under one engine after the other, so a file one wrote must stay writable for
+    the next. No sticky bit, for the same reason (it would keep one from rotating the other's file). The parents are
+    the user's own private folders (the project's state folder is 0700): nobody else reaches any of it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o777)
+    for f in (folder / NET_LOG_FILE, folder / (NET_LOG_FILE + ".1")):
+        try:
+            f.chmod(0o666)  # ours to change only when we own it; one we do not own was created 0666 by the listener
+        except OSError:
+            pass
+
+
+def net_log_last(logfile):
+    """The last line of the log when it is one of the listener's own notes about a failure (`# ... fatal: ...`), else ""."""
+    try:
+        with open(logfile, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    return lines[-1] if lines and lines[-1].startswith("# ") and "fatal" in lines[-1] else ""
+
+
+def net_log_wait(net, logfile, before):
+    """Wait until the listener of the companion `net` says it started (a new `# ... started` line in the log, past the
+    `before` bytes the file had) or the companion is gone. None when it started, else why not."""
+    end = time.monotonic() + NET_LOG_WAIT
+    while True:
+        r = subprocess.run([engine(), "inspect", "-f", "{{.State.Running}}", net], capture_output=True, text=True)
+        if r.returncode or r.stdout.strip() != "true":
+            return "the companion is not running"
+        try:
+            with open(logfile, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                f.seek(before if size >= before else 0)  # smaller: the file was rotated since
+                if re.search(rb"^# \S+ started", f.read(), re.M):
+                    return None
+        except OSError:
+            pass
+        if time.monotonic() > end:
+            return f"the listener wrote no start line in {NET_LOG_WAIT:.0f} s"
+        time.sleep(0.2)
+
+
+def net_up(jail, cfg, args, targets=()):
+    """Start the jail's companion with `args` (the host alias, the published ports) and the named containers
+    (net_targets, net_target_args), join the targets' networks, read the facts the rules need from it (net_facts),
+    load the rules; the jail's network option. The jail is started only after the rules loaded: it never runs with
+    an open network by accident.
+    With the connection log on (cfg["log"]) the companion's main process is the listener (net/netlog.py) instead of
+    `sleep infinity`, with the project's `net` folder on the host mounted at /log, into the companion only. If the
+    listener cannot run or cannot write it exits and the companion ends with it: no log, no network. The jail is then
+    not started, and the message says so."""
+    net = net_name(jail)
+    command, log_args, logfile, before = ["sleep", "infinity"], [], net_log_dir() / NET_LOG_FILE, 0
+    if cfg["log"] != "off":
+        if not DRY:
+            net_log_prepare(logfile.parent)
+            before = logfile.stat().st_size if logfile.exists() else 0
+        log_args = ["-v", f"{logfile.parent}:/log"]
+        command = ["python3", "/usr/local/bin/openjail-netlog", f"/log/{NET_LOG_FILE}", "1",
+                   str(cfg["log_max_mib"] * 1024 * 1024), net_opens_text(cfg)]
+    r = docker("run", "-d", "--rm", "--init", "--pull", "never", "--name", net,
+               "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}", "--label", "openjail.role=net",
+               "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.jail={jail}",
+               "--label", f"{NET_OPENS_LABEL}={net_opens_text(cfg)}",
+               "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges:true",
+               *args, *log_args, *net_target_args(targets), f"{NET_IMAGE}:latest", *command, capture_output=not DRY, text=True)
+    if r.returncode:
+        sys.exit(f"{engine()} could not start {net}, the container that holds the jail's outbound rules: "
+                 + ((r.stderr or "").strip().splitlines() or ["no output"])[-1])
+    if log_args and not DRY:
+        why = net_log_wait(net, logfile, before)
+        if why:
+            fatal = net_log_last(logfile)
+            net_down(jail)
+            sys.exit(f"the connection log could not start ({why}), so the jail has no network and was not started"
+                     + (f"; the listener says: {fatal}" if fatal else "")
+                     + f". The log is in {logfile.parent}; the {NET_IMAGE} image may be older than this openjail "
+                       'or the folder not writable: openjail build; or set log = "off" in [network]')
+    try:
+        if not podman():  # Podman's companion was created on them; Docker's starts on the default bridge
+            for n in sorted({t["network"] for t in targets} - {"bridge"}):
+                r = docker("network", "connect", n, net, capture_output=True, text=True)
+                if r.returncode:
+                    err = ((r.stderr or "").strip().splitlines() or ["no output"])[-1]
+                    sys.exit(f"{engine()} could not connect {net} to the network {n} of a container named in "
+                             f"[network] containers ({err}): the jail was not started")
+        facts = net_facts(net)
+        if facts is not None:
+            facts["targets"] = list(targets)
+    except SystemExit:
+        net_down(jail)
+        raise
+    rules = net_rules(cfg, facts)
+    r = docker("exec", "-i", net, "nft", "-f", "-", input=rules, capture_output=not DRY, text=True)
+    if DRY:
+        print("".join(f"#   {l}\n" for l in rules.splitlines()), end="")
+    if r.returncode:
+        err = " ".join((r.stderr or "").split())[:300] or "no output"
+        net_down(jail)
+        sys.exit(f"the outbound rules did not load in {net} ({err}); the jail was not started. "
+                 "tests/net/probe.sh in the openjail repository checks what this host supports")
+    return ["--network", f"container:{net}"]
+
+
+NET_OPENS_LABEL = "openjail.net.opens"  # what the rules of a companion opened when it started (net_opens_text)
+
+
+def net_stop(name):
+    """Stop a companion and leave nothing: `stop -t 3` lets the listener write its last line (a SIGKILL would lose
+    it), `rm -f` when that fails. The companion runs with --rm, so a stop removes it. Under --dry-run: printed."""
+    if DRY:
+        return print(engine(), "stop", "-t", "3", name)
+    if subprocess.run([engine(), "stop", "-t", "3", name], capture_output=True).returncode:
+        subprocess.run([engine(), "rm", "-f", name], capture_output=True)
+
+
+def net_down(jail):
+    """Remove a jail's companion, if it has one (the config may have changed since it started: always tried)."""
+    if DRY:
+        if net_filtered():
+            net_stop(net_name(jail))
+        return
+    net_stop(net_name(jail))
+
+
+def net_filtered():
+    """Whether this command's jail has a companion: a [network] table or --net/--net-only rules. (Does not check
+    the values: a bad one is refused where the rules are read.)"""
+    return isinstance(PRJ.cfg.get("network"), dict) or net_cli_active()
+
+
+def net_log_state(cfg):
+    """(mode, path or None, bytes on disk) of the connection log: connections.log and connections.log.1 together."""
+    if cfg is None or cfg["log"] == "off":
+        return "off", None, 0
+    path = net_log_dir() / NET_LOG_FILE
+    size = 0
+    for p in (path, Path(str(path) + ".1")):
+        with contextlib.suppress(OSError):
+            size += p.stat().st_size
+    return cfg["log"], path, size
+
+
+def net_log_line(cfg):
+    """The `log` line of `net status`."""
+    mode, path, size = net_log_state(cfg)
+    if path is None:
+        return "log        off" if cfg is not None else "log        none (no [network] table)"
+    older = f", {NET_LOG_FILE}.1 included" if (Path(path).parent / (NET_LOG_FILE + ".1")).is_file() else ""
+    return (f"log        {mode}: {path} ({human(size)} on disk{older}), cap {cfg['log_max_mib']} MiB; "
+            "`openjail net log` prints it")
+
+
+def cmd_net(a):
+    """`net status`: what this project's [network] rules open and, while a jail runs with its companion, the rules
+    the companion holds, with their packet counters (what was refused, what each opening let through); `net log`: the
+    connection log."""
+    if a.action == "log":
+        return cmd_net_log(a)
+    cfg = net_cfg()
+    cli = " (with --net/--net-only from the command line)" if net_cli_active() else ""
+    if cfg is None:
+        print("[network]  no table in openjail.toml: the jail is on the engine's network, outbound open")
+    else:
+        opens = net_opens(cfg)
+        nothing = "the rules open nothing" if cli else "the table opens nothing"
+        print("[network]  outbound " + (f"closed except: {', '.join(opens)}" if opens else f"closed ({nothing})") + cli)
+        print(net_log_line(cfg))
+    if DRY:
+        if cfg is not None:
+            docker("exec", net_name("<container>"), "nft", "list", "table", "inet", "openjail")
+        return
+    cur, _, nets = project_all()
+    if not cur and not nets:
+        print("nothing runs for this project")
+    elif not nets:
+        print(f"{cur[0][0]} is on the engine's network (it started without a [network] table)"
+              + ("; `openjail reload` applies the table" if cfg is not None else ""))
+    for comp, labels in nets:
+        r = subprocess.run([engine(), "exec", comp, "nft", "list", "table", "inet", "openjail"], capture_output=True, text=True)
+        if r.returncode:
+            engine_failed(comp, "exec nft list table inet openjail", r)
+        print(f"companion  {comp}: the rules in force (counters: packets and bytes since the start)")
+        print(r.stdout, end="")
+        started = labels.get(NET_OPENS_LABEL)
+        now = net_opens_text(cfg) if cfg is not None else None
+        if started is not None and started != now:
+            print(f"in force since its start: {started}; the rules now give {now or 'none'}: "
+                  "`openjail reload` applies the current ones")
+        for line in net_stale_lines(labels):
+            print(line)
+
+
+def net_log_paths():
+    """connections.log.1 (the older half) and connections.log, oldest first."""
+    path = net_log_dir() / NET_LOG_FILE
+    return [Path(str(path) + ".1"), path]
+
+
+def net_log_lines(f):
+    """The complete lines (bytes) after the position of the open file `f`; a line the listener is still writing stays
+    for the next poll."""
+    pos = f.tell()
+    data = f.read()
+    cut = data.rfind(b"\n") + 1
+    f.seek(pos + cut)
+    return data[:cut]
+
+
+def net_log_follow_step(path, f):
+    """One poll of `net log -f`: the new complete lines (bytes) and the file to go on with. `f` is the open file (binary),
+    None while `path` does not exist. When `path` is another file than `f` (the listener rotated it: another inode) or
+    is shorter than where `f` is (it was truncated), what is left in `f` is read first, then `path` is read from its
+    start."""
+    out = net_log_lines(f) if f is not None else b""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return out, f
+    if f is not None and st.st_ino == os.fstat(f.fileno()).st_ino and st.st_size >= f.tell():
+        return out, f
+    if f is not None:
+        out += f.read()
+        f.close()
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return out, None
+    return out + net_log_lines(f), f
+
+
+def cmd_net_log(a):
+    """`net log [-f] [-n N]`: the last N lines (default 100; 0: all) of the connection log, connections.log.1 then
+    connections.log; -f then follows the file until Ctrl-C. It reads the host's files: no jail has to run."""
+    cfg = net_cfg()
+    path = net_log_state(cfg)[1]
+    if cfg is None:
+        return print("no connection log: this project has no [network] table")
+    if path is None:
+        return print('no connection log: log = "off" in [network]')
+    if a.lines < 0:
+        sys.exit("net log -n: a number of lines, 0 for all of them")
+    older, main_file = net_log_paths()
+    if not older.exists() and not main_file.exists():
+        return print(f"no connection log yet: {main_file} does not exist (the jail has not started with the log on)")
+    keep = collections.deque(maxlen=a.lines or None)
+    f = None
+    for p in (older, main_file):
+        try:
+            fh = open(p, "rb")
+        except OSError:
+            continue
+        for line in fh:
+            keep.append(line)
+        if p == main_file:
+            f = fh  # at its end: -f goes on from here, so that no line falls between the tail and the follow
+        else:
+            fh.close()
+    out = sys.stdout.buffer
+    for line in keep:
+        out.write(line if line.endswith(b"\n") else line + b"\n")
+    out.flush()
+    if not a.follow:
+        if f:
+            f.close()
+        return
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell may have left it ignored (a background job)
+    try:
+        while True:
+            data, f = net_log_follow_step(main_file, f)
+            if data:
+                out.write(data)
+                out.flush()
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+
+
 def run_args(a, role, detach=False):
     # One container per project for every agent the image holds, and one home: a tool installed from one agent is
     # there for the others. /tmp is shared.
@@ -1905,30 +2824,42 @@ def run_args(a, role, detach=False):
     mounts += hardening_mounts(a)
     mounts += gpu_args(a.gpu or PRJ.cfg.get("gpu"))
     mounts += chamber_run_args(a) + port_args()
+    net = net_cfg()
+    publish = []
+    if net is not None:
+        publish, mounts = split_publish(mounts)
     limits = limit_args()
     security = userns_args() + seccomp_args()
     if not DRY:
         other_engine_guard(a)
         check_image(a.image)
+        if net is not None:
+            check_net_image(net)
+    targets = net_targets(net) if net is not None else []  # refuses a container that cannot be reached, before any start
     a.image = image_for(a)
     tools = image_tools(a)  # the image the container starts from (the project's own, when it has a Dockerfile)
     if not DRY:
         check_harness(a, tools)
     home, tmp = state_dirs(a)
     prepare_home(a, home)  # only safe while no container of this project runs (callers check)
+    env = [*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env]
+    env_flags = path_env(a.image, env) + env_args(env)
+    fp = fingerprint(a)
+    # last, once nothing above can refuse: with a [network] table this starts the companion (callers remove it with
+    # net_down when the jail does not start, and when it stops)
+    network = host_alias_args() if net is None else net_up(name, net, host_alias_args() + publish, targets)
     # --pull never: a missing image is an error, never a download of whatever a registry has under that name
     r = ["run", "--rm", "--init", "--pull", "never", "--name", name,
          "--label", "openjail=1", "--label", f"openjail.project={PRJ.hash}",
          "--label", f"openjail.role={role}", "--label", f"openjail.path={PRJ.root}", "--label", f"openjail.tools={','.join(tools)}",
-         "--label", f"openjail.fp={fingerprint(a)}",
+         "--label", f"openjail.fp={fp}",
          "--user", uid, "--read-only", "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges:true", *security, *limits,
-         *host_alias_args(),
+         *network,
          "-e", f"HOME={HOME}", "-w", PRJ.workdir,
          "-v", f"{PRJ.workspace}:/workspace", "-v", f"{home}:{HOME}", "-v", f"{tmp}:/tmp"]
     r += mounts
-    env = [*(f"{k}={v}" for k, v in PRJ.cfg.get("env", {}).items()), *a.env]
-    r += path_env(a.image, env) + env_args(env)
+    r += env_flags
     r += ["-d"] if detach else ["-it" if sys.stdin.isatty() else "-i"]
     return r
 
@@ -2003,21 +2934,30 @@ def start_server(a, autostart=True):
     here, the command starts it itself)."""
     stop_legacy()
     migrate_homes(data_dir() / PRJ.hash)  # once per project: the per-agent homes of an older openjail become one
-    running = project_containers(a)
+    cur, _, nets = project_all()
+    running = [n for n, _ in cur]
     if running:
         print(f"already running: {running[0]}")
         check_fingerprint(a, running[0])
+        warn_net_stale(nets)
         check_harness_running(a, running[0])
         if autostart:
             chamber_autostart(a, running[0], created=False)
         return running[0]
+    for n, _ in nets:  # left by a jail that ended without `openjail stop`
+        net_stop(n)
     for msg in git_identity_problems(PRJ.cfg.get("env", {})):
         print(f"warning: openjail.toml [env]: {msg}", file=sys.stderr)
     args = run_args(a, "server", detach=True)
     name = args[args.index("--name") + 1]
     if docker(*args, a.image, "sleep", "infinity", stdout=subprocess.DEVNULL).returncode:
+        net_down(name)
         sys.exit(f"{engine()} could not start the container (error above); a missing image is never pulled: "
                  "openjail build, or openjail import")
+    if net_cfg() is None:  # for now a warning; a later version closes outbound traffic by default
+        print(f"warning: {name}: no [network] table in openjail.toml, so its outbound traffic is open (internet, local "
+              "network, this host's services); a [network] table closes it, with openings (README, Network)",
+              file=sys.stderr)
     if "opencode" in image_tools(a):
         docker("exec", name, "sh", "-c", SEED + "true")
         docker("exec", name, "opencode", "service", "start", check=True)
@@ -2030,6 +2970,7 @@ def start_server(a, autostart=True):
 
 def cmd_claude(a):
     """Claude Code in this project's container (started if needed); arguments after `claude` go to it."""
+    claude_needs_internet(a)
     exec_opencode(a, start_server(a), a.rest)
 
 
@@ -2092,6 +3033,7 @@ def cmd_serve(a):
 
 
 def cmd_join(a):
+    claude_needs_internet(a)
     name = pick(a, a.name)
     check_fingerprint(a, name)
     check_harness_running(a, name)
@@ -2099,6 +3041,7 @@ def cmd_join(a):
 
 
 def cmd_run(a):
+    claude_needs_internet(a)
     exec_opencode(a, start_server(a), [])
 
 
@@ -2143,20 +3086,30 @@ def cmd_stop(a):
     if a.name:
         name = pick(a, a.name)
         warn_pi_windows(name)
-        return docker("stop", name, check=True)
-    names = [n for n, _, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else ["<container>"]
-    if not names:
+        docker("stop", name, check=True)
+        return net_down(name)
+    found = [(n, lab) for n, lab, _ in labelled(f"openjail.project={PRJ.hash}")] if not DRY else [("<container>", {})]
+    if not found:
         sys.exit("nothing running for this project")
-    for n in names:
+    for n in [n for n, lab in found if not is_net(lab)]:
         warn_pi_windows(n)
         docker("stop", n, check=True)
+    for n in [n for n, lab in found if is_net(lab)]:  # after their jails
+        net_stop(n)
+    if DRY:
+        net_down("<container>")
 
 
 def cmd_reload(a):
     """Restart the project's container with the current config: Pi windows, Claude Code sessions and the opencode
     service end with the old one (said before). Not running: start it."""
     note_agent_flag(a)
-    for name in project_containers(a):
+    cur, _, nets = project_all()
+    if cur:  # refuse a [network] table that cannot be applied before the running container is stopped, not after
+        net = net_cfg()
+        if net is not None:
+            net_targets(net)
+    for name, _ in cur:
         tools = [t for t in container_labels(name).get("openjail.tools", "").split(",") if t in TOOL_NAMES]
         if tools and not a.tool_flag and a.tool not in tools:  # a Pi-only image: `reload` restarts what is there
             a.tool = tools[0]
@@ -2165,6 +3118,8 @@ def cmd_reload(a):
         warn_container_ends(name, "opencode" in tools)
         if docker("stop", name).returncode:
             sys.exit(f"{engine()} stop {name} failed (error above)")
+    for n, _ in nets:
+        net_stop(n)
     start_server(a)
 
 
@@ -2241,6 +3196,8 @@ def cmd_web(a):
         return r.stdout + r.stderr
     status = oc("service", "status")
     ip = docker("inspect", "-f", IPFMT, name, capture_output=True, text=True).stdout.strip()
+    if not ip:  # a jail with a [network] table has no address of its own: its companion's
+        ip = docker("inspect", "-f", IPFMT, net_name(name), capture_output=True, text=True).stdout.strip()
     port = (re.search(r"0\.0\.0\.0:(\d+)", status) or re.search(r":(\d{4,5})\b", status) or [None, "49374"])[1]
     todo = [("hostname", "0.0.0.0")] if "0.0.0.0" not in status else []
     if pw and (todo or not web_accepts(ip, port, pw)):
@@ -2999,6 +3956,40 @@ def gateway_ip(name=None):
     return r.stdout.strip() or iface_ipv4("docker0") or "172.17.0.1"
 
 
+BRIDGE_IFACE = re.compile(r"docker\d+|br-[0-9a-f]+|podman\d+|cni-.+|virbr\d+")
+
+
+def bridge_subnets():
+    """The IPv4 subnets of this host's container bridges (Docker's docker0 and br-*, a rootful Podman's, libvirt's),
+    from /proc/net/route. A jail that goes out through the host (rootless Podman) reaches the containers on them by
+    routing, so they are closed with the engine's own networks."""
+    nets = set()
+    try:
+        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+            f = line.split()
+            if len(f) >= 8 and BRIDGE_IFACE.fullmatch(f[0]) and f[1] != "00000000":
+                dest, mask = (ipaddress.ip_address(bytes.fromhex(x)[::-1]) for x in (f[1], f[7]))
+                nets.add(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
+    except (OSError, ValueError):
+        pass
+    return nets
+
+
+def local_ips6():
+    """This host's own IPv6 addresses, loopback excluded, from /proc/net/if_inet6 (no tools needed)."""
+    ips = set()
+    try:
+        for line in Path("/proc/net/if_inet6").read_text().splitlines():
+            h = line.split()[0] if line.split() else ""
+            if len(h) == 32:
+                ip = ipaddress.ip_address(":".join(h[i:i + 4] for i in range(0, 32, 4)))
+                if not ip.is_loopback:
+                    ips.add(str(ip))
+    except (OSError, ValueError):
+        pass
+    return ips
+
+
 def local_ips():
     """This host's own IPv4 addresses, from /proc/net/fib_trie (no tools needed)."""
     ips, last = {"127.0.0.1"}, None
@@ -3185,6 +4176,7 @@ def probe_container(a, role):
     name = args[args.index("--name") + 1]
     r = docker(*args, a.image, "sleep", "300", capture_output=True, text=True)
     if r.returncode:
+        net_down(name)
         err = [l for l in r.stderr.strip().splitlines() if l.strip() and "docker run --help" not in l]
         raise ProbeError("cannot start one: " + (err or ["?"])[-1])
     try:
@@ -3192,6 +4184,8 @@ def probe_container(a, role):
         yield name, True
     finally:
         subprocess.run([engine(), "rm", "-f", name], capture_output=True)
+        if "--network" in args:
+            net_down(name)
 
 
 def doctor_container(d, a):
@@ -3436,13 +4430,32 @@ def audit_container(au, a, name, temp, info):
     # 2.2 namespaces and network
     if netmode == "host":
         au.say("R3", "FAIL", "host network")
+    elif netmode.startswith("container:"):  # a [network] table: the namespace is its companion's (net_up)
+        comp = net_name(name)
+        rules = subprocess.run([engine(), "exec", comp, "nft", "list", "table", "inet", "openjail"], capture_output=True, text=True)
+        if rules.returncode == 0 and "policy drop" in rules.stdout:
+            opens = net_opens(net_cfg() or {"internet": False, "lan": False, "host": False})
+            au.say("R3", "PASS", f"own network namespace, held by {comp}: outbound closed by its rules ([network] table)"
+                   + (f", except: {', '.join(opens)}" if opens else ""))
+        else:
+            au.say("R3", "FAIL", f"network namespace of {comp}, but its outbound rules could not be read",
+                   " ".join((rules.stderr or "").split())[:200], "openjail reload")
     elif netmode in ("default", "bridge") or "bridge" in nets:
         au.say("R3", "FAIL", "on Podman's default network (podman)" if podman() else "on Docker's default bridge (docker0)", "",
-               "openjail has no per-project network yet; the daemon-side fix (--bridge=none) needs the host's admin")
+               "a [network] table in openjail.toml gives the jail its own network namespace with outbound traffic closed "
+               "(it opens nothing yet, model servers included)")
     elif netmode == "none":
         au.say("R3", "PASS", "no network")
     else:
         au.say("R3", "PASS", f"network {', '.join(nets) or netmode}")
+    logged = net_cfg() if netmode.startswith("container:") else None
+    if logged is not None and logged["log"] != "off":
+        au.say("R3", "INFO", "outbound connections are logged " + ("(refused ones only)" if logged["log"] == "refused" else "(allowed and refused)"),
+               f"{net_log_dir() / NET_LOG_FILE}, at most {logged['log_max_mib']} MiB; the jail cannot read it; "
+               "`openjail net log`; not recorded: which agent, and the domain name")
+    else:
+        au.say("R3", "INFO", "outbound connections are not logged", "log = \"off\" in [network]" if logged is not None else
+               "no [network] table: no companion holds a log")
     au.say("R4", "FAIL" if netmode == "host" else "PASS", "host network shared" if netmode == "host" else
            "own network interface (not --network host)")
     ports = {k: v for k, v in (hc.get("PortBindings") or {}).items() if v}
@@ -3699,6 +4712,8 @@ def project_running(a, eng=None):
     older openjail, one per agent, is `legacy` and has no verdict: it is stopped at the next start)."""
     out = []
     for n, lab, st in labelled(f"openjail.project={PRJ.hash}", eng=eng):
+        if is_net(lab):  # a jail's companion: not a jail
+            continue
         r = subprocess.run([eng or engine(), "inspect", "-f", "{{.State.StartedAt}}", n], capture_output=True, text=True)
         legacy = is_legacy(n, lab)
         tools = [lab.get("openjail.tool") or "opencode"] if legacy else (lab.get("openjail.tools") or "").split(",")
@@ -3770,6 +4785,16 @@ def cmd_info(a):
         info["limits"] = {k.lstrip("-"): v for k, v in zip(lim[::2], lim[1::2])}
     except SystemExit as e:
         info["limits"] = {"error": str(e)}
+    try:
+        nc = net_cfg()
+        info["network"] = ({"filtered": False, "outbound": "open", "log": None, "log_file": None, "cli": False} if nc is None else
+                           {"filtered": True, "outbound": "filtered" if net_opens(nc) else "closed",
+                            "log": nc["log"], "log_file": str(net_log_state(nc)[1]) if nc["log"] != "off" else None,
+                            "cli": net_cli_active(), "internet": nc["internet"], "lan": [e["text"] for e in nc["lan"]] if isinstance(nc["lan"], list) else nc["lan"],
+                            "host": [e["text"] for e in nc["host"]] if isinstance(nc["host"], list) else nc["host"],
+                            "containers": [e["text"] for e in nc["containers"]] if isinstance(nc["containers"], list) else nc["containers"]})
+    except SystemExit as e:
+        info["network"] = {"error": str(e)}
     sec = []
     if ei:
         sec = userns_args() + [x for x in seccomp_args() if x != "--security-opt"]
@@ -3867,6 +4892,22 @@ def info_text(i, a):
                   f"pids {lim['pids-limit']}" if "pids-limit" in lim else "pids: no limit",
                   f"/dev/shm {lim['shm-size']}" if "shm-size" in lim else "/dev/shm: engine default (64m)"]
         print("limits     " + ", ".join(parts) + ("   (defaults from this host)" if not PRJ.cfg.get("limits") else ""))
+    net = i.get("network") or {"filtered": False}
+    if "error" in net:
+        what = net["error"]
+    elif not net["filtered"]:
+        what = "the engine's network, outbound open (no [network] table)"
+    elif net["outbound"] == "closed":
+        what = "outbound closed ([network] table): nothing leaves the jail; published ports still answer"
+    else:
+        opens = net_opens({"internet": net["internet"], **{k: [{"text": t} for t in net[k]] if isinstance(net[k], list) else net[k]
+                                                         for k in ("lan", "host", "containers")}})
+        what = "outbound closed ([network] table) except: " + ", ".join(opens) + (
+            "" if net["containers"] is True else "; other containers stay closed")
+    if "error" not in net and net["filtered"]:
+        what += ("; connection log " + (f"{net['log']} ({net['log_file']})" if net["log"] != "off" else "off")
+                 + (" (with --net/--net-only from the command line)" if net.get("cli") else ""))
+    print("network    " + what)
     print(f"security   {', '.join(i['security'])}")
 
     im = i["image"]
@@ -4235,6 +5276,9 @@ def image_summary(tags):
     r = subprocess.run([engine(), "image", "inspect", "-f", "{{json .Config.Labels}}", tag],
                        capture_output=True, text=True)
     labels = json.loads(r.stdout or "null") or {}
+    if labels.get("openjail.net") == "1":
+        return (f"- {', '.join(f'`{t}`' for t in tags)} (network image): holds the outbound rules of a jail whose "
+                "openjail.toml has a [network] table")
     if labels.get("openjail.llm") == "1":
         b = labels.get("openjail.llm.backend", "?")
         gpus = {"rocm": f"AMD {labels.get('openjail.llm.gpu_targets', '?')}"
@@ -4311,6 +5355,9 @@ def cmd_export(a):
         if r is not None and (r.returncode or r.stdout.strip() != "1"):
             sys.exit(f"--llm {img}: not an openjail LLM image (`openjail llm build`; `docker image ls openjail/llm`)")
         base.append(img)
+    r = engine_run("image", "inspect", "-f", "{{.Id}}", f"{NET_IMAGE}:latest")
+    if r is not None and r.returncode == 0:  # what a project with a [network] table needs on the other host
+        base.append(f"{NET_IMAGE}:latest")
     by_id = {}
     for t in base:  # tags of the same image share one line
         r = engine_run("image", "inspect", "-f", "{{.Id}}", t)
@@ -4519,7 +5566,7 @@ def cmd_uninstall(a):
         for ref, iid, size in rows(lines("image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):
             # Podman lists local images as localhost/<name> and loaded ones as docker.io/<name>; remove by the listed ref
             short = ref.removeprefix("localhost/").removeprefix("docker.io/")
-            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
+            if re.match(rf"({re.escape(IMAGE)}|{re.escape(LLM_IMAGE)}|{re.escape(NET_IMAGE)}|openjail-proj-[0-9a-f]+):", short):
                 images.setdefault(iid, [size, []])[1].append(ref)
         for ref, iid, size in rows(lines("image", "ls", "--filter", "label=openjail.llm=1", "--format",
                                          "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"), 3):  # LLM images under other names
@@ -4529,9 +5576,11 @@ def cmd_uninstall(a):
             refs[:] = [r for r in refs if "<none>" not in r] or [iid]
         volumes = sorted(set(l for l in lines("volume", "ls", "--format", "{{.Name}}") if l.startswith("openjail-"))
                          | set(lines("volume", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}")))
-        return containers, images, volumes
+        # the server's own network (Podman: openjail llm up creates it); only one that carries openjail's label
+        networks = [n for n in lines("network", "ls", "--filter", "label=openjail=1", "--format", "{{.Name}}") if n == LLM_NAME]
+        return containers, images, volumes, networks
 
-    found = {}  # engine -> (containers, images, volumes)
+    found = {}  # engine -> (containers, images, volumes, networks)
     unreachable = {}  # engine -> why it could not be queried
     for e in filter(None, (engine(), other_engine())):
         try:
@@ -4547,7 +5596,7 @@ def cmd_uninstall(a):
     dirs = [(p, what, keep) for p, what, keep in dirs if p.exists()]
 
     print("openjail uninstall: what openjail put on this host\n")
-    for e, (containers, images, volumes) in found.items():
+    for e, (containers, images, volumes, networks) in found.items():
         if multi:
             print(f"{e}:")
         print(f"containers ({len(containers)}" + ("; all users' on this Docker host" if e == "docker" else "") + "):")
@@ -4557,6 +5606,8 @@ def cmd_uninstall(a):
         for iid, (size, refs) in images.items():
             print(f"  {', '.join(refs)}  {size}")
         print(f"volumes ({len(volumes)}):" + "".join(f"\n  {v}" for v in volumes))
+        if networks:
+            print(f"networks ({len(networks)}):" + "".join(f"\n  {n}" for n in networks))
     print("directories (yours):")
     for p, what, keep in dirs:
         print(f"  {p}  ", end="", flush=True)  # the path first: measuring a large home takes a moment
@@ -4574,7 +5625,7 @@ def cmd_uninstall(a):
         print(f"  {e}'s containers, images and volumes: it could not be queried ({why}); fix that and run this again")
     print("  Docker's build cache, shared with everything else on this host: `docker builder prune` (all of it)")
     print("  changes made as root for openjail, if any: firewall rules for docker0, the NVIDIA container toolkit / CDI spec")
-    if not (any(c or i or v for c, i, v in found.values()) or any(not keep for _p, _w, keep in dirs)):
+    if not (any(c or i or v or n for c, i, v, n in found.values()) or any(not keep for _p, _w, keep in dirs)):
         return print("\nnothing to remove")
     if DRY:
         return print("\n(dry run: nothing removed)")
@@ -4584,8 +5635,8 @@ def cmd_uninstall(a):
         if input("\nRemove all of the above (except what is marked [kept])? [y/N] ").strip().lower() not in ("y", "yes"):
             return print("nothing removed")
     failed = 0
-    for e, (containers, images, volumes) in found.items():
-        if multi and (containers or images or volumes):
+    for e, (containers, images, volumes, networks) in found.items():
+        if multi and (containers or images or volumes or networks):
             print(f"{e}:")
         for name, _image, _status in containers:
             r = subprocess.run([e, "rm", "-f", name], capture_output=True, text=True)
@@ -4599,6 +5650,10 @@ def cmd_uninstall(a):
             r = subprocess.run([e, "volume", "rm", v], capture_output=True, text=True)
             failed += bool(r.returncode)
             print(("removed volume " if not r.returncode else "FAILED volume ") + v + (f": {r.stderr.strip()}" if r.returncode else ""))
+        for n in networks:
+            r = subprocess.run([e, "network", "rm", n], capture_output=True, text=True)
+            failed += bool(r.returncode)
+            print(("removed network " if not r.returncode else "FAILED network ") + n + (f": {r.stderr.strip()}" if r.returncode else ""))
     for p, _what, keep in dirs:
         if keep:
             continue
@@ -4617,7 +5672,7 @@ def cmd_list(a):
     rows = [("NAMES", "ENGINE", "TOOLS", "ROLE", "PATH", "STATUS")]
     for e in filter(None, (engine(), other_engine())):
         # an older openjail's container has one agent (`openjail.tool`; none: opencode); the LLM server has its own label
-        rows += [(n, e, lab["openjail.tools"] if "openjail.tools" in lab else lab.get("openjail.tool") if lab.get("openjail.role") == "llm"
+        rows += [(n, e, "-" if is_net(lab) else lab["openjail.tools"] if "openjail.tools" in lab else lab.get("openjail.tool") if lab.get("openjail.role") == "llm"
                   else f"{lab.get('openjail.tool') or 'opencode'} (old)",
                   lab.get("openjail.role", ""), lab.get("openjail.path", ""), st)
                  for n, lab, st in labelled("openjail=1", a.all, eng=None if e == engine() else e)]
@@ -5147,7 +6202,28 @@ def log_args():
     return ["--log-opt", "max-size=20m", "--log-opt", "max-file=5"] if driver in ("json-file", "local") else []
 
 
-def llm_run_args(path, c):
+def llm_network():
+    """The server's own engine network under Podman, as run options: `--network openjail-llm`, created when missing.
+    Rootless Podman gives each container a network of its own, so a jail's companion can reach the server by name
+    only when the server is on a named network the companion can join (a [network] `containers` entry). Docker's
+    default bridge is where a Docker jail's companion already is: nothing to do. When the network cannot be created
+    the server starts as before, with a warning. Under --dry-run the commands are printed and nothing is created."""
+    if not podman():
+        return []
+    if DRY:
+        print(f"podman network exists {LLM_NAME} || podman network create --label openjail=1 {LLM_NAME}")
+        return ["--network", LLM_NAME]
+    if subprocess.run([engine(), "network", "exists", LLM_NAME], capture_output=True).returncode:
+        r = subprocess.run([engine(), "network", "create", "--label", "openjail=1", LLM_NAME], capture_output=True, text=True)
+        if r.returncode:
+            err = ((r.stderr or "").strip().splitlines() or [f"exit {r.returncode}"])[-1]
+            print(f"warning: could not create the network {LLM_NAME} ({err}): jails will not be able to reach the "
+                  "server by container name", file=sys.stderr)
+            return []
+    return ["--network", LLM_NAME]
+
+
+def llm_run_args(path, c, network=()):
     if not c["models_dir"].is_dir():
         sys.exit(f"models_dir not found: {c['models_dir']}")
     ids = container_ids()
@@ -5181,7 +6257,7 @@ def llm_run_args(path, c):
             "--label", f"openjail.path={path}", "--label", f"openjail.fp={fp}", "--label", f"openjail.llm.conf={c['conf']}",
             "--user", f"{ids[0]}:{ids[1]}", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", *userns_args(), *seccomp_args(),
-            *log_args(), *limits, *gpu, *ports,
+            *log_args(), *limits, *gpu, *network, *ports,
             "-v", f"{c['models_dir']}:/models:ro", *llm_conf_mount(c, path),
             *env_args(f"{k}={v}" for k, v in env.items()), c["image"]]
 
@@ -5228,7 +6304,8 @@ def cmd_llm_up(a):
     if not DRY and subprocess.run([engine(), "image", "inspect", c["image"]], capture_output=True).returncode:
         sys.exit(f"image {c['image']} not found: `openjail llm build` (or `openjail import`)")
     llm_gate_check(c["image"])
-    r = docker(*llm_run_args(path, c), capture_output=not DRY, text=True)
+    network = llm_network()
+    r = docker(*llm_run_args(path, c, network), capture_output=not DRY, text=True)
     if r.returncode:
         err = (r.stderr or "").strip()
         hint = " (another service on that port?)" if "address already in use" in err else ""
@@ -5254,6 +6331,10 @@ def cmd_llm_up(a):
         for b in c["bind"]:
             host = "host.docker.internal" if b == "docker0" else b
             print(f"  inference: http://{host}:{port}/v1" + ("  (from jails)" if b == "docker0" else "")
+                  + (f"  [{name}]" if c["explicit"] else ""))
+    if not podman() or network:  # Podman without the network: a jail cannot reach the server as a container
+        for name, (_host_port, port) in c["instances"].items():
+            print(f"  by name:   http://{LLM_NAME}:{port}/v1  (jails with [network] containers = [\"{LLM_NAME}:{port}\"])"
                   + (f"  [{name}]" if c["explicit"] else ""))
     print(f"  control:   http://127.0.0.1:{c['control_port']}/gate/status"
           + ("  (also on the inference port)" if c["control"] == "jail" else ""))
@@ -6175,6 +7256,13 @@ def build_parser():
     p.add_argument("--claude", action="store_true",
                    help="run Claude Code instead of opencode (image built with `openjail build --claude`)")
     p.add_argument("--pi", action="store_true", help="run Pi instead of opencode (image built with `openjail build --pi`)")
+    p.add_argument("--net", action="append", metavar="RULE", dest="net_add",
+                   help="[network]: open one more thing in the container this command creates: internet, lan, host, "
+                        "containers, or lan=ENTRY, host=ENTRY, containers=ENTRY as in the toml lists (repeatable); a "
+                        "project without a table is filtered by these alone")
+    p.add_argument("--net-only", action="append", metavar="RULE", dest="net_only",
+                   help="[network]: replace what the table opens by these rules (same syntax; `none` opens nothing); "
+                        "the table's log settings stay")
     p.add_argument("--dry-run", action="store_true", help="print docker commands instead of running them")
     p.add_argument("--version", action=VersionAction)
     p.set_defaults(tool="opencode", tool_flag=False)  # see set_tool
@@ -6214,6 +7302,10 @@ def build_parser():
     pp = add("plugin", cmd_plugin, "plugin add SPEC...: install into the container's cache, print the config entry")
     pp.add_argument("action", choices=["add"])
     pp.add_argument("specs", nargs="+", metavar="SPEC")
+    np = add("net", cmd_net, "net status: what [network] opens, the companion's rules and counters; net log: the connection log")
+    np.add_argument("action", choices=["status", "log"])
+    np.add_argument("-f", "--follow", action="store_true", help="log: keep following the file (Ctrl-C ends)")
+    np.add_argument("-n", "--lines", type=int, default=100, help="log: lines (default 100; 0: all of them)")
     ch = add("chamber", cmd_chamber, "OpenChamber web UI inside the jail, from the host's AppImage (openchamber = in "
              "openjail.toml)")
     ch.add_argument("action", nargs="?", default="start", choices=["start", "stop", "status", "logs"])
@@ -6267,7 +7359,7 @@ def build_parser():
 
 def complete_containers(prefix, **_):
     try:
-        return [n for n, _, _ in labelled("openjail=1") if n.startswith(prefix)]
+        return [n for n, lab, _ in labelled("openjail=1") if n.startswith(prefix) and not is_net(lab)]
     except Exception:
         return []
 
@@ -6301,6 +7393,14 @@ def complete_dirs(prefix, **_):
     return [p + "/" for p in glob.glob(base + "*") if os.path.isdir(p)]
 
 
+def complete_net_rules(prefix, **_):
+    return [w for w in NET_TARGETS if w.startswith(prefix)]
+
+
+def complete_net_only_rules(prefix, **_):
+    return [w for w in (*NET_TARGETS, "none") if w.startswith(prefix)]
+
+
 def set_completers(parser):
     """Attach completers by destination, through every subcommand (argcomplete reads `action.completer`)."""
     for act in parser._actions:
@@ -6313,6 +7413,10 @@ def set_completers(parser):
             act.completer = complete_models
         elif act.dest == "instance":
             act.completer = complete_instances
+        elif act.dest == "net_add":
+            act.completer = complete_net_rules
+        elif act.dest == "net_only":
+            act.completer = complete_net_only_rules
         elif act.dest in ("project", "config_dir", "dir"):
             act.completer = complete_dirs
 
@@ -6371,7 +7475,7 @@ def set_tool(a):
 
 
 def main():
-    global DRY, PRJ
+    global DRY, PRJ, NET_CLI
     p = build_parser()
     if os.environ.get("_ARGCOMPLETE"):  # the shell asks for completions (argcomplete exits here when it answers)
         try:
@@ -6383,6 +7487,7 @@ def main():
     a = p.parse_args(argv)
     a.rest = rest
     DRY = a.dry_run
+    NET_CLI = net_cli_parse(a.net_add, a.net_only)  # once: net_cfg() reads it everywhere
     set_tool(a)
     if a.needs_project and not getattr(a, "all_projects", False):
         start = Path(a.project).expanduser() if a.project else Path.cwd()

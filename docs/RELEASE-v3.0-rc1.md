@@ -99,6 +99,37 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 - **OpenChamber, one instance per agent** in the one container: opencode's on `openchamber_port`, Pi's on
   `openchamber_pi_port`, side by side; `openchamber_autostart` starts the one of the agent the command runs.
 
+### Network
+- **`[network]` table: outbound traffic closed, then opened as listed.** With the table in `openjail.toml` nothing
+  leaves the jail except what it opens:
+  - `internet = true`: every address that is not private, and DNS;
+  - `lan`: `true`, or a list of addresses, ranges and ports;
+  - `host`: `true`, or a list of ports of this host's services (`host = [11435]` for an LLM server);
+  - `containers`: `true`, or container names with optional ports (`["openjail-llm:11435"]`). A named container must
+    run in the same engine and is never modified; its address is taken at start, and `net status` says when it moved.
+  This host and other containers are closed ahead of `lan` and `internet`, whatever their ranges say.
+- **Refused connections fail at once** ("No route to host") instead of timing out, so tools do not hang.
+- **Connection log**, on by default with the table: one line per attempt (time, allow or refuse, protocol,
+  destination, port, rule) in a file on the host that the jail cannot reach, capped by `log_max_mib` (16).
+  `log = "refused"` or `"off"` change it; `openjail net log [-f] [-n N]` prints it. No log, no network: if the
+  listener cannot write, the jail loses its network.
+- **On the command line**: `--net RULE` adds to the table's openings, `--net-only RULE` replaces them
+  (`--net-only none`: nothing), for the container the command creates. A project without a table is filtered by
+  them alone.
+- **`openjail net status`**: what is open, the log, and the live rules with their packet counters.
+- **How**: a second container per jail (`<jail>-net`, new image `openjail/net`, built by `openjail build`) holds
+  nftables rules in the network namespace the jail joins; the agents can neither read nor change them. It is a
+  guardrail against careless agents, not a security boundary.
+- `openjail claude` needs `internet = true` (or `--net internet`) in a project with the table.
+- `openjail llm up` under Podman puts the server on a network of its own (`openjail-llm`) so that jails can reach it
+  by name; its published ports are unchanged.
+- **Without the table** nothing changes, except one warning line at each start saying that outbound traffic is open;
+  a later version closes it by default.
+- Run on rootful Docker 29 and rootless Podman 5.4 (Debian 13). Not run: Debian 12's Podman 4.3, Docker 20.10.
+  README, "Network: closing outbound traffic".
+- `tests/net/probe.sh` checks, without openjail, that a host's engine supports the mechanism; `tests/net/jail-check.sh`
+  reports, from inside a jail, what it can reach.
+
 ### Image
 - C/C++ toolchain: see Breaking changes.
 
@@ -148,7 +179,11 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
   configs when convenient. opencode's web login is still user `opencode` (its server's user).
 - To keep a telemetry or update check you relied on, set its variable in `[env]` (for example `DO_NOT_TRACK = ""`);
   Claude Code's switch is also in its managed settings, so it stays off there.
-- `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`.
+- `openjail llm`: `openjail llm build` (or import a new image), then `openjail llm restart`. Podman users also run
+  `openjail llm restart` once to put the server on the `openjail-llm` network, which is what makes it reachable by name
+  (`containers = ["openjail-llm:11435"]`) from a jail with a `[network]` table.
+- A project with a `[network]` table: `openjail build` once (new `openjail/net` image, with the connection log's
+  listener), because the log is on by default; an old image is refused with that hint. Or `log = "off"`.
 - One container per project: nothing to prepare. The first start of each project stops its old containers and merges
   its homes; logins are kept. If the image holds opencode and Pi and you use OpenChamber, add `openchamber_pi_port`
   to `openjail.toml` first. A Pi OpenChamber instance left running from before needs `openjail reload`.
@@ -157,4 +192,5 @@ opencode pinned to 2.2.7 with a checked download, telemetry off for every agent,
 
 ## Known issues
 
-- Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` yet.
+- Podman-only hosts (no `docker0`): jails cannot reach `openjail llm` through the host yet; a jail with a `[network]`
+  table reaches it by container name.

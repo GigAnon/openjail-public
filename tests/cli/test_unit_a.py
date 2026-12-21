@@ -85,7 +85,7 @@ class TestC1ParserAcceptsEverySubcommand(OpenjailUnit):
     def test_every_top_level_subcommand_shows_help(self):
         p = self.mod.build_parser()
         names = list(self.subcommands(p))
-        self.assertEqual(len(names), 28, names)  # inventory 1.1: 28 top-level commands (llm and completion included)
+        self.assertEqual(len(names), 29, names)  # inventory 1.1: 28 top-level commands (llm and completion included), plus `net`
         for name in names:
             with self.subTest(command=name):
                 self.help_exits_zero(p, name)

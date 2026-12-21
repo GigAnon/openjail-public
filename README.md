@@ -83,7 +83,9 @@ openjail llm status                     # state, loaded model, GPUs, last reques
 
 Then, in the project's opencode config, an OpenAI-compatible provider with `baseURL` =
 `http://host.docker.internal:11435/v1`; the model id is the `[models.<name>]` name. `openjail doctor` checks that
-the jail reaches it. Pause/unload, several instances per host, NVIDIA modes and benchmarks: `llm/README.md`.
+the jail reaches it. A jail with a `[network]` table reaches the server by name instead: `containers =
+["openjail-llm:11435"]` there and `http://openjail-llm:11435/v1` as the `baseURL` (`openjail llm up` prints both lines;
+under Podman the server needs one `openjail llm restart` with this version, see Network). Pause/unload, several instances per host, NVIDIA modes and benchmarks: `llm/README.md`.
 
 ## Offline image
 
@@ -141,6 +143,7 @@ openjail info [--json] [--sizes]  # where this project's state, config, mounts a
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
 openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
 openjail gc --all [--orphans] # the same for every project of this host, on Docker and Podman (listed, then removed on confirmation)
+openjail net status|log [-f] [-n N]   # [network]: what is open and the companion's rules; the connection log, see Network
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host
 openjail import images.tar.gz  # load into the engine in use (+ re-tag the project image for this jail dir)
 openjail list [-a]
@@ -161,7 +164,7 @@ openjail completion                                   # how to turn on Tab compl
 ```
 
 Global options go before the subcommand: `-C DIR` (default: current directory), `--config-dir DIR`, `--gpu amd`,
-`-e K[=V]`, `--image`, `--claude`, `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
+`-e K[=V]`, `--image`, `--claude`, `--net RULE`, `--net-only RULE` (see Network), `--dry-run`. Values from `-e K=V` and `[env]` reach the engine through its
 environment, not its command line (other users of the host cannot read them in the process list; `--dry-run` shows
 the names only). The engine is chosen per command (see Podman); `OPENJAIL_ENGINE=docker`
 or `podman` forces one.
@@ -447,8 +450,8 @@ Differences, rootless Podman:
 - Containers do not share a bridge: each has its own user-mode network, so audit R3 and R5 pass.
 - `host.docker.internal`: when the host also has Docker's `docker0` interface, its address (where the LLM server and
   services set up for Docker jails listen); else `--add-host ...:host-gateway` from Podman 4.7, and on older Podman
-  (Debian 12's 4.3) the host's own address. On a host without docker0 the LLM server cannot be reached from Podman
-  jails yet (open item).
+  (Debian 12's 4.3) the host's own address. On a host without docker0 the LLM server cannot be reached through the
+  host from Podman jails yet (open item); a jail with a `[network]` table reaches it by container name (`containers`).
 - `--restart unless-stopped` (the LLM server) does not survive a reboot unless `podman-restart.service` is enabled
   for your user (`systemctl --user enable podman-restart.service`).
 - Proxies come from your environment (Podman passes `HTTP(S)_PROXY` on), not from `~/.docker/config.json`.
@@ -597,12 +600,176 @@ deny_paths = ["/home/openjail/.ssh"]         # your own additions: absolute path
 - opencode: shell commands such as `cat` are not covered, and `deny_paths` inside `/workspace` are not matched.
 - `openjail doctor` and `info --json` say which agents got the rules, and why one did not.
 
+## Network: closing outbound traffic
+
+By default a jail is on the engine's network: its agents can reach the internet, the local network and the services
+of this host that listen beyond 127.0.0.1. A `[network]` table in `openjail.toml` closes all of it, then opens only
+what you list, and records what was tried.
+
+What it is for: keeping an agent from reaching what it has no business with (a careless `curl`, a tool that phones
+home, a scan of the local network). It is a guardrail against agents being careless, not a wall against one that is
+trying to get out: a container is not a security boundary.
+
+```toml
+[network]                 # present, even empty: nothing leaves the jail
+internet = true           # bool only
+lan  = true               # bool, or a list (below)
+host = [11435, "8000-8100", "53/udp"]   # bool, or a list of ports of services on this host
+containers = ["openjail-llm:11435", "some-db:5432,5433", "cache"]   # bool, or a list of containers by name
+log = "all"               # connection log: "all" (default), "refused" or "off"
+log_max_mib = 16          # its size on disk, in MiB (1 to 1024)
+```
+
+An empty `[network]` closes everything: no internet, no local network, no host service, no other container, no DNS.
+Connections made *to* the jail still work (`ports`, OpenChamber, `openjail web`).
+
+- **`internet = true`** opens every address that is not private, link-local, loopback, multicast or reserved
+  (0.0.0.0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/4, 240/4; `::1`, fc00::/7, fe80::/10,
+  ff00::/8), on every port and protocol, and the DNS resolvers the engine gave the companion (port 53). Without it
+  nothing resolves a name. A local network that uses public address ranges is opened by this key, not by `lan`.
+- **`lan = true`** opens the private ranges: 10.0.0.0/8, 100.64.0.0/10 (so also VPN-style addresses such as
+  Tailscale's), 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 and fe80::/10. **`lan = [...]`** opens only
+  what the entries say, one rule each:
+
+  ```toml
+  lan = ["192.168.1.0/24", "10.0.0.5", "10.0.0.5:443", "10.0.0.0/8:22,443", "10.0.0.7:8000-8100",
+         "10.0.0.53:53/udp", "fd00::/8", "[fd00::1]:443"]
+  ```
+
+  An entry is an IPv4/IPv6 address or CIDR range (an IPv6 address followed by ports goes in brackets), then
+  optionally `:` and ports: comma-separated numbers or `first-last` ranges, 1 to 65535, with `/udp` (or `/tcp`, the
+  default) after them for the whole entry. No ports: every port and protocol.
+- **`host = true`** opens every port of this host's addresses as the jail sees them; **`host = [...]`** opens
+  those ports (numbers, or strings such as `"8000-8100"`, `"22,443"`, `"53/udp"`). The host's addresses are the
+  engine networks' gateways, the engine's host aliases (`host.docker.internal`, `host.containers.internal`) and the
+  addresses of this host's interfaces, read when the jail starts. A service listening on 127.0.0.1 only is never
+  reachable. To reach the LLM server (`openjail llm up`) when it listens on the host's bridge address:
+  `host = [11435]`.
+- An empty list means `false`.
+- **`containers = [...]`** opens other containers, by name: `"NAME"` (every port and protocol) or `"NAME:PORTS"` with
+  the same ports syntax as `host` (`"some-db:5432,5433"`, `"name:8000-8100"`, `"dns:53/udp"`). **`containers = true`**
+  opens every container on the networks openjail knows as container networks: the networks the companion is on
+  and the host's container bridges (the subnets that are otherwise closed, see Order). The host stays closed.
+  How a name is reached:
+  - the container must run in this engine when the jail starts: it is looked up with `inspect` first, and the start is
+    refused, before anything starts, when it does not exist, is stopped, or has no network with an address. A container
+    of the **other** engine (Docker's, for a Podman jail, or the reverse) cannot be reached as a container: if it
+    publishes a port on this host, use `host = [PORT]`;
+  - openjail **never modifies** that container. The companion joins a network the container is already on (Docker:
+    `docker network connect` on the companion; Podman: the companion is created on the targets' networks instead of its
+    default one, since a rootless Podman container cannot mix the two and cannot join one later). When the container is
+    on several networks, Docker takes `bridge` if it is on it, else the first by name; Podman the first by name;
+  - the name resolves through the hosts file the jail shares with its companion (no DNS, so it works with nothing
+    else open), and the rule names the address the container had at that moment;
+  - **the address is taken when the jail starts.** A container that restarts can get another one: the rule and the name
+    then point at the old address (at nothing, or at another container). openjail does not rewrite them while the
+    jail runs. It says so: `openjail net status` prints one line per named container (`reachable`, `now has address X`,
+    `gone or stopped`) and a command that finds the jail already running prints a `warning:` line on stderr. `openjail
+    reload` takes the new address. A container started with a fixed address (`--ip`, on a network of its own) never
+    has the problem.
+- **Refused, not ignored.** A connection the rules do not allow is answered at once: the program gets "No route to
+  host" ("Permission denied" over IPv6) instead of waiting for its own timeout, so a tool fails fast. That error is
+  not the "Connection refused" of a closed port on a machine that was reached, which tells the two apart.
+- **Order.** The rules are evaluated in this order: loopback and replies; IPv6 neighbour discovery on the link; DNS
+  (only with `internet = true`); `host` ports; then this host's addresses are **closed**; the named `containers` are
+  opened; the engine's networks and the host's container bridges are **closed** (opened instead with
+  `containers = true`); then `lan`; then `internet`; the rest is refused and counted. So `lan` and `internet` never
+  open this host or another container, whatever their ranges say: a `lan` entry that names this host or a
+  container's address is closed, only `host` opens the host and only `containers` opens a container.
+- **The LLM server by name.** `containers = ["openjail-llm:11435"]` (the port inside the server's container, which
+  `openjail llm up` prints) and the provider URL `http://openjail-llm:11435/v1`. Under Docker the server is on the
+  default bridge already; under Podman `openjail llm up` puts it on a network of its own (`openjail-llm`), so a server
+  started by an earlier version needs `openjail llm restart` once.
+- **`openjail net status`** prints what the table opens, the log's mode, file and size and, while the jail runs, the
+  companion's rules with their packet counters (what each opening let through, how much was refused). Not running: it
+  says so; a jail that started without the table: it says it is on the engine's network and that `openjail reload`
+  applies the table. `info` (text and `--json`) and audit R3 name the openings and the log too.
+- **Rules on the command line.** Two global options, repeatable, for the container the command creates:
+
+  ```
+  openjail --net internet --net lan=10.0.0.5:443 serve    # the table's openings, plus these
+  openjail --net-only host=11435 serve                    # instead of the table's openings
+  openjail --net-only none serve                          # nothing leaves the jail
+  ```
+
+  A rule is `internet`, `lan`, `host` or `containers` (the same as `KEY = true`), or `lan=ENTRY`, `host=ENTRY`,
+  `containers=ENTRY`: one entry, in the syntax of the toml lists (`lan=10.0.0.5:443`, `host=8000-8100`,
+  `containers=openjail-llm:11435`), with the same errors, naming the option. `none` goes with `--net-only` only, alone
+  among the `--net-only` options (`--net none`, an unknown key and `internet=...` are errors).
+  The effective rules are what the table opens (nothing when `--net-only` is given, or when there is no table), plus
+  every `--net-only` rule, plus every `--net` rule: `internet` is on if any says so; for `lan`, `host` and `containers`
+  `true` wins, else the lists are joined without duplicates. The table's `log` settings stay. A project **without** a
+  `[network]` table is filtered by these rules alone (log on, defaults), and the "no table" warning is not printed.
+  `info`, `net status`, audit, `claude` (`--net internet` lets it start) and the `reload` check of named containers
+  all use the effective rules. They apply to the container the command **creates**: the companion records what it
+  was started with (label `openjail.net.opens`), and the fingerprint covers the options when some are given, so a
+  later command *without* them (or with others) says the configuration changed and that `openjail reload` applies it;
+  `openjail --net internet reload` applies them. `net status` adds `in force since its start: ...` when the running
+  companion's rules differ from what the table and the command line give now.
+- **The connection log.** One line per connection attempt, no payload. The kernel's own retries of an unanswered
+  attempt (the same packet again, for up to a minute) are not repeated; a program that tries again opens a new
+  connection and gets a new line:
+
+  ```
+  2026-12-21T09:14:03+00:00 refuse tcp 192.168.1.20 22 lan
+  2026-12-21T09:14:05+00:00 allow tcp 140.82.112.3 443 internet
+  ```
+
+  Time (UTC), `allow` or `refuse`, protocol, destination address, destination port (`-` when the protocol has none),
+  and the rule that decided it (`lan`, `host`, `container NAME`, `dns`, `internet`, `engine resolver`, `containers`;
+  `refused` when nothing opened it). Lines that start with `#` are the listener's own notes (start, rotation, stop).
+  - `log = "all"` (the default when the table exists) records every new connection, allowed or refused; `"refused"`
+    only what was refused; `"off"` nothing, and the companion is the plain `sleep` of before. Loopback, replies and
+    IPv6 neighbour discovery are never logged.
+  - The file is `<data dir>/<project hash>/net/connections.log` on the host (`net status` and `info` print the path),
+    next to `connections.log.1`. At half of `log_max_mib` the file is renamed to `.1`, replacing the previous one, so
+    the two together stay under the cap and the oldest lines go first.
+  - `openjail net log [-n N] [-f]` prints the last N lines (100; `-n 0`: all, the older file first); `-f` then follows
+    the file until Ctrl-C, across rotations. It reads the files on the host: no jail has to run.
+  - **No log, no network.** The listener (`openjail-netlog`, in the `openjail/net` image) is the companion's main
+    process. If it cannot run or cannot write (a full disk, a folder that is not writable), it exits, the companion ends
+    with it and the jail loses its network. At start the jail is not started and the message says why. `log = "off"`
+    is the way out.
+  - The folder is mounted into the companion only: the jail can neither read, change nor delete the log. The folder
+    and the log files are writable by anyone (777, 666): under rootful Docker the companion's root has no right to
+    override file permissions, and a project started under one engine and then the other is written by two different
+    users. The folders above it are yours alone, so nobody else reaches them.
+  - It cannot say **which agent** made a connection (opencode, Claude Code and Pi share the jail's namespace and user),
+    nor the **domain name** (the firewall sees addresses).
+  - `openjail gc` and `gc --all` leave the folder alone; `uninstall` removes it with the rest of the data dir.
+  - A project with a table needs `openjail build` once: the log needs the new `openjail/net` image (label
+    `openjail.net=2`); with the old one the start is refused, with the command to run (or `log = "off"`).
+- **How.** A second container per jail, the companion (`<jail>-net`, image `openjail/net`), owns the network
+  namespace and holds an nftables ruleset there, with `CAP_NET_ADMIN` as its only capability. The jail joins that
+  namespace with no capability at all, so the agents can neither read nor change the rules. The companion holds no
+  workspace, no home and no credentials; its only process is the connection log's listener (`sleep` with
+  `log = "off"`), and its only mount is the log's folder.
+- **Order of start.** The companion starts, openjail reads from it the host's addresses, the engine's subnets and the
+  resolvers, the rules load, then the jail starts. If the rules do not load, the jail is not started.
+- **Claude Code** needs the internet: `openjail claude` (and `--claude run` or `join`) is refused in a project whose
+  table does not have `internet = true`, before any container starts. opencode and Pi are not refused.
+- **Image.** `openjail build` also builds `openjail/net` (nftables and the listener's Python, as one layer on the
+  same Debian base as the agents' image); `export` puts it in the bundle when it exists. Without it a project with
+  the table refuses to start.
+- **Commands.** `stop` and `reload` end both containers, `list` shows the companion with role `net`. Adding,
+  removing or changing the table takes `openjail reload`.
+- **Without the table** a start prints one warning line saying the jail's outbound traffic is open. A later version
+  will close it by default.
+- **Not there yet:** openings while the jail runs, rules by domain name.
+- **What was checked.** Every key above, the log (its three modes, rotation at the cap, one log written under both
+  engines in turn), `--net` and `--net-only`, the refusals and the stale-address messages were run on rootful
+  Docker 29 and rootless Podman 5.4 (Debian 13, kernel 6.12), with `tests/net/jail-check.sh` inside the jail
+  (`tests/net/probe.sh` checks, without openjail, what a host's engine supports). Not checked on a real engine:
+  Debian 12's Podman 4.3, Docker 20.10, importing `openjail/net` on a host without network access, the error a
+  refused connection gets over IPv6, and `openjail web` or OpenChamber together with the table. Everything else
+  rests on the tests against a fake engine (`tests/cli/test_network*.py`).
+
 ## Limits
 
 - No user-level config file for privileged per-project settings.
 - `gc` does not prune old base images (`podman rmi` / `docker rmi openjail/opencode:<ver>`).
 - Rootless Podman: `openjail web` is not reachable from the host; without a `docker0` interface Podman jails cannot
-  reach the LLM server yet.
+  reach the LLM server through the host (by container name they can, with a `[network]` table).
 - Docker: the default bridge network is shared by every container on it (audit R3/R5); the `docker` group is
   root-equivalent on the host (audit `+sock`): rootless Podman avoids both.
 - Known issues: a baked plugin also listed in your own `opencode.jsonc` loads twice (keep it in one place); offline,

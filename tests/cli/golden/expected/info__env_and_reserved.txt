@@ -81,6 +81,13 @@ rc=0
     "pids-limit": "4096",
     "shm-size": "1g"
   },
+  "network": {
+    "filtered": false,
+    "outbound": "open",
+    "log": null,
+    "log_file": null,
+    "cli": false
+  },
   "security": [
     "--read-only",
     "--cap-drop ALL",
