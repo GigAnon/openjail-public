@@ -141,7 +141,7 @@ openjail logs [-f] [-n N] [name]  # opencode service log (startup errors, plugin
 openjail doctor                # check host, Docker, data dir, project config and model providers; prints fixes
 openjail info [--json] [--sizes]  # where this project's state, config, mounts and image are; read-only
 openjail audit [--json]        # check the project's container against ANSSI's Docker recommendations (ANSSI-FT-082)
-openjail gc [--days N]        # delete /tmp files older than N days (7), drop superseded project image tags
+openjail gc [--days N]        # delete /tmp files older than N days (7; sockets stay), drop superseded project image tags
 openjail gc --all [--orphans] # the same for every project of this host, on Docker and Podman (listed, then removed on confirmation)
 openjail net status|log [-f] [-n N]   # [network]: what is open and the companion's rules; the connection log, see Network
 openjail export [-o FILE] [--with-project]   # openjail + README + image(s) -> one .tar for an air-gapped host

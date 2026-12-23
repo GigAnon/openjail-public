@@ -18,6 +18,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -4968,13 +4969,16 @@ def info_text(i, a):
 
 
 def clean_tmp(tmp, days):
-    """Delete the files not modified for that many days under a project's /tmp, then the folders left empty."""
+    """Delete the files not modified for that many days under a project's /tmp, then the folders left empty.
+    Sockets and named pipes stay whatever their age: theirs is the day a server started, and without its socket a
+    running one (the tmux server of `openjail pi`, an agent's background service) can no longer be reached."""
     cutoff, n = time.time() - days * 86400, 0
     for root, dirs, files in os.walk(tmp, topdown=False) if tmp.is_dir() else ():
         for f in files:
             p = Path(root) / f
             try:
-                if p.lstat().st_mtime < cutoff:
+                st = p.lstat()
+                if st.st_mtime < cutoff and not (stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
                     p.unlink()
                     n += 1
             except OSError as e:

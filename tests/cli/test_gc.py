@@ -8,6 +8,7 @@ llm gc: LLM images that no container uses, that the config does not name and tha
 import json
 import os
 import re
+import socket
 import sys
 import time
 import unittest
@@ -108,6 +109,24 @@ class TestGcAll(GcCase):
         self.assertFalse(old.exists())
         self.assertTrue(new.exists())
         self.assertIn("1 file(s) older than 7 days deleted", r.stdout)
+
+    def test_old_sockets_and_pipes_in_tmp_stay(self):
+        """A server's socket keeps the date the server started: deleting it would cut a running tmux off."""
+        d = self.live / "tmp" / "tmux-1000"
+        d.mkdir()
+        sock, fifo, old = d / "openjail-pi", d / "pipe", d / "old.txt"
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(str(sock))
+        os.mkfifo(fifo)
+        old.write_text("x")
+        for f in (sock, fifo, old, d):
+            os.utime(f, (time.time() - 30 * 86400,) * 2)
+        for args in (("gc", "--all", "--yes"), ("gc",)):
+            r = self.oj(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(sock.is_socket() and fifo.is_fifo(), args)
+        self.assertFalse(old.exists())
 
     def test_works_outside_any_project_and_not_on_a_terminal_wants_yes(self):
         import subprocess
